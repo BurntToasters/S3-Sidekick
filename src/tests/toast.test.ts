@@ -177,4 +177,47 @@ describe("toast notifications", () => {
     expect(region()).not.toBeNull();
     expect(toasts()).toHaveLength(1);
   });
+
+  // Failure-mode inventory for repeated toasts (dedup branch of showToast):
+  // 1. Re-appending a repeat that is already newest restarts the toast-in
+  //    CSS animation, so the toast visibly replays its entrance.
+  // 2. Re-appending a toast that holds focus blurs its Dismiss/action button,
+  //    dropping keyboard focus.
+  // 3. Re-appending an older repeat must still move it to the end (newest).
+  it("does not re-insert a repeated toast that is already newest", () => {
+    showToast("Newest", { type: "info" });
+    const el = region()!;
+    const observer = new MutationObserver(() => {});
+    observer.observe(el, { childList: true });
+    showToast("Newest", { type: "info" });
+    const records = observer.takeRecords();
+    observer.disconnect();
+
+    expect(records).toHaveLength(0);
+    expect(
+      toasts()[0].querySelector<HTMLElement>(".toast__count")?.textContent,
+    ).toBe("×2");
+  });
+
+  it("keeps focus on a toast button when a repeat arrives", () => {
+    showToast("Focused", { type: "info" });
+    showToast("Other", { type: "info" });
+    const first = toasts()[0];
+    const close = first.querySelector<HTMLButtonElement>(".toast__close")!;
+    close.focus();
+
+    showToast("Focused", { type: "info" });
+
+    expect(document.activeElement).toBe(close);
+  });
+
+  it("still moves a repeated older toast to the end when nothing is focused", () => {
+    showToast("First", { type: "info" });
+    showToast("Second", { type: "info" });
+    const first = toasts()[0];
+
+    showToast("First", { type: "info" });
+
+    expect(region()!.lastElementChild).toBe(first);
+  });
 });

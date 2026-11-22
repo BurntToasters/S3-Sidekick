@@ -496,7 +496,10 @@ function wireOverlaysAndDrawer(): void {
       const target =
         drawer.querySelector<HTMLElement>(".bottom-drawer__tab--active") ??
         drawer.querySelector<HTMLElement>("button, [tabindex='0']");
-      target?.focus();
+      // The drawer is still mid slide-up (translated below .app-main) when
+      // this runs. A scrolling focus would push .app-main up to reveal the
+      // tab and the whole layout would bounce back as the animation ends.
+      target?.focus({ preventScroll: true });
     };
     new MutationObserver(() => {
       const open = !drawer.hidden;

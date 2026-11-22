@@ -124,6 +124,11 @@ function isSetupWizardVisible(): boolean {
   return !!overlay && !overlay.hasAttribute("hidden");
 }
 
+function isLockViewVisible(): boolean {
+  const view = document.getElementById("lock-view");
+  return !!view && !view.hasAttribute("hidden");
+}
+
 export function wireKeyboardShortcuts(handlers: KeyboardHandlers): () => void {
   const onKeyDown = (e: KeyboardEvent) => {
     // A more specific layer (for example a dialog or context menu) may have
@@ -230,7 +235,8 @@ export function wireKeyboardShortcuts(handlers: KeyboardHandlers): () => void {
     const modalOpen =
       isModalLayerActive() ||
       isSupportOverlayVisible() ||
-      isSetupWizardVisible();
+      isSetupWizardVisible() ||
+      isLockViewVisible();
     const accel = hasAccelModifier(e);
     const key = e.key.toLowerCase();
 

@@ -11,9 +11,14 @@
 // - The transfer list has no way to show only failed or completed rows.
 // - Reduced motion still animates the indeterminate progress bar.
 // - The resize handle is not exposed as a separator.
+// - Opening the drawer focuses its tab mid-animation and scrolls the whole
+//   main layout up, so the UI bounces.
 // - Hovering a selected transfer row swaps its selected fill for the hover fill.
 // - The load-more separator uses the strong control border instead of the
 //   decorative divider token.
+// - The activity log opens on its oldest entries. The drawer panel is the scroll
+//   container, but the tail-follow write targets the list, which never overflows,
+//   so the newest rows stay below the visible panel.
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import { saveArtifact as saveSuiteArtifact } from "./helpers";
 import {
@@ -131,6 +136,52 @@ async function openActivity(page: Page): Promise<void> {
     "aria-selected",
     "true",
   );
+}
+
+/** Log entries through the app's activity log module, as the app does. */
+async function logActivityEntries(page: Page, count: number): Promise<void> {
+  await page.evaluate(async (total) => {
+    const url =
+      performance
+        .getEntriesByType("resource")
+        .map((entry) => entry.name)
+        .find((name) => /\/activity-log\.ts(\?|$)/.test(name)) ??
+      new URL("/activity-log.ts", window.location.href).href;
+    const mod = (await import(/* @vite-ignore */ url)) as {
+      logActivity: (message: string) => void;
+    };
+    for (let i = 1; i <= total; i++) {
+      mod.logActivity(`Bulk entry ${i}`);
+    }
+  }, count);
+}
+
+/**
+ * The newest activity row is inside the visible part of the drawer panel. The
+ * panel (not #activity-list, which only grows with its rows) is the scroller.
+ */
+async function expectNewestEntryInView(page: Page): Promise<void> {
+  const panel = page.locator("#drawer-panel-activity");
+  await expect(page.locator("#activity-list .activity-entry")).not.toHaveCount(
+    0,
+  );
+  await expect
+    .poll(() =>
+      panel.evaluate((node) => {
+        const last = node.querySelector(
+          "#activity-list > .activity-entry:last-child",
+        );
+        if (!last || node.clientHeight === 0) return false;
+        const panelRect = node.getBoundingClientRect();
+        const entryRect = last.getBoundingClientRect();
+        return (
+          node.scrollTop + node.clientHeight >= node.scrollHeight - 2 &&
+          entryRect.top >= panelRect.top - 1 &&
+          entryRect.bottom <= panelRect.bottom + 1
+        );
+      }),
+    )
+    .toBe(true);
 }
 
 /**
@@ -532,6 +583,52 @@ test.describe("drawer, toasts, activity log and drop zone", () => {
     await saveSuiteArtifact(page, testInfo, SUITE, "reduced-motion-bar", calls);
   });
 
+  // Failure mode: opening the drawer moves focus to its active tab while the
+  // drawer-slide-up animation still holds it translateY(100%) below
+  // .app-main. A plain focus() scrolls .app-main (overflow: hidden, but still
+  // programmatically scrollable) to reveal the tab, which shoves the whole
+  // listing up by the drawer height. The scroll then unwinds as the transform
+  // shrinks, so the UI visibly bounces on every open.
+  test("opening the drawer never scrolls the main layout", async ({
+    page,
+  }, testInfo) => {
+    await page.setViewportSize({ width: 1728, height: 952 });
+    await openMockListing(page);
+    const toolbar = page.locator(".content-toolbar");
+    const restingTop = (await toolbar.boundingBox())?.y ?? -1;
+
+    for (const toggle of ["#activity-toggle", "#transfer-toggle"]) {
+      await page.evaluate(() => {
+        const main = document.getElementById("main-content");
+        const w = window as unknown as { __maxMainScroll: number };
+        w.__maxMainScroll = 0;
+        const start = performance.now();
+        const sample = (): void => {
+          w.__maxMainScroll = Math.max(w.__maxMainScroll, main?.scrollTop ?? 0);
+          if (performance.now() - start < 600) requestAnimationFrame(sample);
+        };
+        main?.addEventListener("scroll", sample);
+        requestAnimationFrame(sample);
+      });
+      await page.locator(toggle).click();
+      await expect(page.locator("#bottom-drawer")).toBeVisible();
+      await expect(page.locator(".bottom-drawer__tab--active")).toBeFocused();
+      await page.waitForTimeout(700);
+
+      const maxScroll = await page.evaluate(
+        () =>
+          (window as unknown as { __maxMainScroll: number }).__maxMainScroll,
+      );
+      expect(maxScroll, `${toggle} scrolled #main-content`).toBe(0);
+      expect((await toolbar.boundingBox())?.y).toBe(restingTop);
+
+      await page.locator("#drawer-close").click();
+      await expect(page.locator("#bottom-drawer")).toBeHidden();
+    }
+    const calls = await readMockCallLog(page);
+    await saveSuiteArtifact(page, testInfo, SUITE, "open-no-bounce", calls);
+  });
+
   test("the drawer resize handle is exposed as a separator", async ({
     page,
   }, testInfo) => {
@@ -541,6 +638,79 @@ test.describe("drawer, toasts, activity log and drop zone", () => {
     ).toHaveAttribute("role", "separator");
     const calls = await readMockCallLog(page);
     await saveSuiteArtifact(page, testInfo, SUITE, "resize-separator", calls);
+  });
+
+  // Failure mode: entries logged while the drawer is closed render into the
+  // list, and the tail-follow write on the list does not move the panel, so
+  // opening the Activity tab shows the oldest rows instead of the newest.
+  test("opening the Activity tab after a closed-drawer burst shows the newest entry", async ({
+    page,
+  }, testInfo) => {
+    await openMockListing(page);
+    await expect(page.locator("#bottom-drawer")).toBeHidden();
+    await logActivityEntries(page, 60);
+
+    await openActivity(page);
+    await expectNewestEntryInView(page);
+    const calls = await readMockCallLog(page);
+    await saveSuiteArtifact(page, testInfo, SUITE, "open-shows-newest", calls);
+  });
+
+  // Failure mode: the same missed tail-follow happens when the drawer is showing
+  // Transfers, so switching to the Activity tab must reveal the newest row.
+  test("switching from Transfers to Activity shows the newest entry", async ({
+    page,
+  }, testInfo) => {
+    await openMockListing(page);
+    await openTransfers(page);
+    await logActivityEntries(page, 60);
+
+    await page.locator("#drawer-tab-activity").click();
+    await expect(page.locator("#drawer-tab-activity")).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    await expectNewestEntryInView(page);
+    const calls = await readMockCallLog(page);
+    await saveSuiteArtifact(
+      page,
+      testInfo,
+      SUITE,
+      "switch-tab-shows-newest",
+      calls,
+    );
+  });
+
+  // Regression guard: a reader who scrolled up in a visible list keeps their
+  // place when a new entry arrives; the tail must not be forced back down.
+  test("a new entry does not pull a reader who scrolled up back to the tail", async ({
+    page,
+  }, testInfo) => {
+    await openMockListing(page);
+    await logActivityEntries(page, 60);
+    await openActivity(page);
+
+    const panel = page.locator("#drawer-panel-activity");
+    const entries = page.locator("#activity-list .activity-entry");
+    const before = await entries.count();
+    await panel.evaluate((node) => {
+      node.scrollTop = node.scrollHeight;
+    });
+    await expect
+      .poll(() => panel.evaluate((node) => node.scrollTop))
+      .toBeGreaterThan(0);
+    await panel.evaluate((node) => {
+      node.scrollTop = 0;
+    });
+    await expect
+      .poll(() => panel.evaluate((node) => node.scrollTop))
+      .toBeLessThan(2);
+
+    await logActivityEntries(page, 1);
+    await expect(entries).toHaveCount(before + 1);
+    expect(await panel.evaluate((node) => node.scrollTop)).toBeLessThan(2);
+    const calls = await readMockCallLog(page);
+    await saveSuiteArtifact(page, testInfo, SUITE, "scrolled-up-kept", calls);
   });
 });
 

@@ -194,7 +194,15 @@ export function showToast(message: string, options: ToastOptions = {}): void {
     existing.count += 1;
     existing.countEl.textContent = `\u00d7${existing.count}`;
     existing.countEl.hidden = false;
-    region.appendChild(existing.el);
+    // Re-inserting a node restarts its CSS entrance animation and blurs any
+    // focused button inside it. Only move a repeat that is not already the
+    // newest toast and does not hold focus.
+    if (
+      region.lastElementChild !== existing.el &&
+      !existing.el.contains(document.activeElement)
+    ) {
+      region.appendChild(existing.el);
+    }
     if (existing.refreshCount < MAX_DEDUP_REFRESHES) {
       existing.refreshCount += 1;
       existing.duration = duration;

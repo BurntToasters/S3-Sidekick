@@ -17,6 +17,13 @@ let unseenCount = 0;
 let nextSeq = 1;
 /** Sequence number of the newest entry already appended to the list. */
 let renderedSeq = 0;
+/**
+ * Whether the reader is following the newest row. The drawer panel is the
+ * scroll container (the list only grows with its rows), and the flag survives
+ * hiding: a hidden panel has no layout, so its position cannot be read then.
+ */
+let followingTail = true;
+let trackedScroller: HTMLElement | null = null;
 
 export function logActivity(
   message: string,
@@ -57,6 +64,16 @@ export function markActivitySeen(): void {
   updateBadge();
 }
 
+/**
+ * Scroll the Activity panel to its newest row if the reader was following the
+ * tail. Called when the panel is shown: a write made while it was hidden is lost.
+ */
+export function revealActivityTail(): void {
+  const scroller = document.getElementById("drawer-panel-activity");
+  if (!scroller || scroller.clientHeight === 0 || !followingTail) return;
+  scroller.scrollTop = scroller.scrollHeight;
+}
+
 export function exportActivityLogText(): string {
   if (entries.length === 0) return "";
   return entries
@@ -89,7 +106,15 @@ function renderActivityLog(): void {
   if (fresh.length === 0) return;
 
   if (list.querySelector(":scope > .activity-empty")) list.replaceChildren();
-  const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 24;
+  const scroller = document.getElementById("drawer-panel-activity");
+  if (scroller) {
+    trackFollowingTail(scroller);
+    // Read the reader's position before the rows land; a hidden panel reports
+    // no position, so its last known state is kept.
+    if (scroller.clientHeight > 0) {
+      followingTail = isAtTail(scroller);
+    }
+  }
 
   list.insertAdjacentHTML("beforeend", fresh.map(entryHtml).join(""));
   renderedSeq = entries[entries.length - 1].seq;
@@ -98,7 +123,22 @@ function renderActivityLog(): void {
   while (list.children.length > MAX_ENTRIES) {
     list.firstElementChild?.remove();
   }
-  if (atBottom) list.scrollTop = list.scrollHeight;
+  if (followingTail) revealActivityTail();
+}
+
+function isAtTail(scroller: HTMLElement): boolean {
+  return (
+    scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 24
+  );
+}
+
+/** Keep followingTail in step with the reader's own scrolling while visible. */
+function trackFollowingTail(scroller: HTMLElement): void {
+  if (trackedScroller === scroller) return;
+  trackedScroller = scroller;
+  scroller.addEventListener("scroll", () => {
+    if (scroller.clientHeight > 0) followingTail = isAtTail(scroller);
+  });
 }
 
 function entryHtml(entry: ActivityEntry): string {
