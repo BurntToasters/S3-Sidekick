@@ -2365,7 +2365,7 @@
                     <button
                       type="button"
                       id="bookmark-edit-reset-hostkey"
-                      class="btn btn--ghost"
+                      class="btn"
                     >
                       Reset host key
                     </button>
@@ -2557,11 +2557,9 @@
                 class="settings-group"
                 aria-labelledby="sftp-note-heading"
               >
-                <h3 id="sftp-note-heading" class="setting-section">
-                  SFTP (beta)
-                </h3>
+                <h3 id="sftp-note-heading" class="setting-section">SFTP</h3>
                 <p class="setting-description">
-                  These limits apply to SFTP connections in this beta.
+                  These limits apply to SFTP connections.
                 </p>
                 <ul class="setting-description">
                   <li>
@@ -2597,12 +2595,17 @@
                   <li>
                     A replaced file keeps its permissions but not its owner: the
                     new file belongs to your login. New files get the server's
-                    default permissions.
+                    default permissions. If the server refuses to copy the
+                    permissions, the upload stops and the existing file is kept.
+                    You can then choose to replace it without copying
+                    permissions. The new file is then readable and writable only
+                    by your login. The choice covers the other replaces queued
+                    on that connection at that time.
                   </li>
                   <li>
                     Symbolic links are shown but not followed, and an upload
                     never replaces one. File names that are not valid UTF-8 are
-                    read-only.
+                    listed but cannot be opened, downloaded or changed.
                   </li>
                 </ul>
               </section>
@@ -2998,8 +3001,8 @@
           <dl class="sftp-trust__facts">
             <dt>Key type</dt>
             <dd id="sftp-trust-key-type"></dd>
-            <dt>Fingerprint (SHA-256)</dt>
-            <dd>
+            <dt class="sftp-trust__fact--wide">Fingerprint (SHA-256)</dt>
+            <dd class="sftp-trust__fact--wide">
               <pre
                 class="sftp-trust__fingerprint"
               ><code id="sftp-trust-fingerprint"></code></pre>

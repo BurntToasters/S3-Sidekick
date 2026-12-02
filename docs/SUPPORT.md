@@ -21,11 +21,11 @@ Systems that install `xdg-open` elsewhere, such as NixOS (`/run/current-system/s
 
 ## SFTP
 
-SFTP is a beta connection type. The items below cover the messages and limits most often reported.
+The items below cover the SFTP messages and limits most often reported.
 
 ### The server only offers RSA keys
 
-RSA is not supported in this beta. Host keys must be Ed25519 or ECDSA (P-256, P-384, or P-521), and user keys must not be RSA. A server that offers only RSA host keys fails with "This server only offers RSA host keys." Ask the server administrator for an Ed25519 or ECDSA host key, or use a key type this app supports for sign-in.
+RSA is not supported. Host keys must be Ed25519 or ECDSA (P-256, P-384, or P-521), and user keys must not be RSA. A server that offers only RSA host keys fails with "This server only offers RSA host keys." Ask the server administrator for an Ed25519 or ECDSA host key, or use a key type this app supports for sign-in.
 
 ### "Host key changed"
 
@@ -41,11 +41,11 @@ SFTP does not store a content type, so the app decides from the file extension. 
 
 ### Upload refused: the server would not copy permissions
 
-Uploading over an existing file copies the existing file's permissions to the new one. If the server refuses that copy, the upload fails and the existing file is kept unchanged. Delete the remote file and upload again. The new file gets the server's default permissions, not the old file's.
+Uploading over an existing file copies the existing file's permissions to the new one. If the server refuses that copy, the upload stops and the existing file is kept unchanged. The app then asks "Replace without copying permissions?". Choose **Replace** to upload over the file anyway. The new file is then readable and writable only by your login (mode 0600). The choice covers the other replaces queued on that connection at that time, and the app forgets it once the transfer queue is idle. If you decline, the existing file is kept. Deleting the remote file and uploading again is the other option; the new file then gets the server's default permissions.
 
 ### Folder download includes only files in the folder
 
-A folder download queues only the files directly inside the folder. Subfolders, symbolic links, and names that are not valid UTF-8 are skipped and listed as skipped. To download a subfolder, open it and download its contents. This limit is a known beta gap.
+A folder download queues only the files directly inside the folder. Subfolders, symbolic links, and names that are not valid UTF-8 are skipped and listed as skipped. To download a subfolder, open it and download its contents. This is a known gap.
 
 ### Connect is slow or fails on a dual-stack network
 

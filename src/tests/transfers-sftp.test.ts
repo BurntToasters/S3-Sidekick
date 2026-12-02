@@ -493,6 +493,155 @@ describe("SFTP transfer routing", () => {
   });
 });
 
+const MODE_PROMPT_TITLE = "Replace without copying permissions?";
+const MODE_REFUSAL =
+  "The server would not copy the permissions of /docs/f.txt to the upload (refused). The existing file was kept unchanged. Delete the remote file and upload again to replace it.";
+
+/** Answers each dialog by its title; any title not listed is declined. */
+function answerPrompts(answers: Record<string, boolean>): void {
+  mockShowConfirm.mockImplementation(
+    async (title: unknown) => answers[String(title)] ?? false,
+  );
+}
+
+/** A server that cannot copy permissions: an overwrite without the flag is refused. */
+function serverWithoutSetstat(existing: (path: string) => boolean): void {
+  mockInvoke.mockImplementation(async (cmd, payload) => {
+    if (cmd === "load_transfer_manifest") return EMPTY_HYDRATION;
+    if (cmd === "transfer_checkpoint_gc") return 0;
+    if (cmd === "sftp_exists") {
+      return existing((payload as { path: string }).path);
+    }
+    if (cmd === "sftp_create_dir") return null;
+    if (cmd === "sftp_upload") {
+      const args = payload as Record<string, unknown>;
+      if (args.overwrite === true && args.allowModeChange !== true) {
+        throw new Error(MODE_REFUSAL);
+      }
+      return { bytes_written: 2048, warning: null };
+    }
+    if (cmd === "save_transfer_manifest") return null;
+    return undefined;
+  });
+}
+
+function activityText(): string {
+  return document.querySelector("#activity-list")?.textContent ?? "";
+}
+
+describe("SFTP overwrite without permission copy", () => {
+  it("replaces after the user accepts, and the second upload carries allowModeChange", async () => {
+    serverWithoutSetstat(() => true);
+    answerPrompts({ [MODE_PROMPT_TITLE]: true });
+    const { transfers, state } = await loadModules();
+    state.currentSettings.conflictPolicy = "replace";
+    await transfers.initTransferQueueUI();
+    transfers.enqueuePaths(
+      [{ path: "/local/f.txt", token: "upload-token-f", size: 2048 }],
+      "docs/",
+      target("sftp"),
+    );
+    await vi.waitFor(() => expect(argsFor("sftp_upload")).toHaveLength(2));
+
+    expect(mockShowConfirm).toHaveBeenCalledWith(
+      MODE_PROMPT_TITLE,
+      expect.stringContaining("docs/f.txt"),
+      expect.any(Object),
+    );
+    const [refused, accepted] = argsFor("sftp_upload");
+    expect(refused).toMatchObject({ overwrite: true });
+    expect(refused).not.toHaveProperty("allowModeChange");
+    expect(accepted).toMatchObject({ overwrite: true, allowModeChange: true });
+    await vi.waitFor(() =>
+      expect(activityText()).toContain("permissions were not copied"),
+    );
+    await vi.waitFor(() => expect(activityText()).toContain("Uploaded"));
+  });
+
+  it("fails the row with the backend message when the user declines", async () => {
+    serverWithoutSetstat(() => true);
+    answerPrompts({ [MODE_PROMPT_TITLE]: false });
+    const { transfers, state } = await loadModules();
+    state.currentSettings.conflictPolicy = "replace";
+    await transfers.initTransferQueueUI();
+    transfers.enqueuePaths(
+      [{ path: "/local/f.txt", token: "upload-token-f", size: 2048 }],
+      "docs/",
+      target("sftp"),
+    );
+    await vi.waitFor(() =>
+      expect(activityText()).toContain(
+        "The server would not copy the permissions of",
+      ),
+    );
+    await settleQueue();
+
+    expect(mockShowConfirm).toHaveBeenCalledWith(
+      MODE_PROMPT_TITLE,
+      expect.any(String),
+      expect.any(Object),
+    );
+    const uploads = argsFor("sftp_upload");
+    expect(uploads).toHaveLength(1);
+    expect(uploads[0]).not.toHaveProperty("allowModeChange");
+    expect(activityText()).not.toContain("Uploaded");
+  });
+
+  it("sends the flag up front on a later overwrite without prompting again", async () => {
+    serverWithoutSetstat(() => true);
+    answerPrompts({ [MODE_PROMPT_TITLE]: true });
+    const { transfers, state } = await loadModules();
+    state.currentSettings.conflictPolicy = "replace";
+    state.currentSettings.maxConcurrentTransfers = 1;
+    await transfers.initTransferQueueUI();
+    transfers.enqueuePaths(
+      [
+        { path: "/local/a.txt", token: "upload-token-a", size: 2048 },
+        { path: "/local/b.txt", token: "upload-token-b", size: 2048 },
+      ],
+      "docs/",
+      target("sftp"),
+    );
+    await vi.waitFor(() => expect(argsFor("sftp_upload")).toHaveLength(3));
+
+    const firstOfB = argsFor("sftp_upload").find(
+      (args) => args.uploadToken === "upload-token-b",
+    );
+    expect(firstOfB).toMatchObject({ overwrite: true, allowModeChange: true });
+    const modePrompts = mockShowConfirm.mock.calls.filter(
+      ([title]) => title === MODE_PROMPT_TITLE,
+    );
+    expect(modePrompts).toHaveLength(1);
+  });
+
+  it("never sends the flag on a create-only upload", async () => {
+    // a.txt exists and is replaced after the user accepts; b.txt is new.
+    serverWithoutSetstat((path) => path === "/docs/a.txt");
+    answerPrompts({
+      "Transfer conflict": true,
+      [MODE_PROMPT_TITLE]: true,
+    });
+    const { transfers, state } = await loadModules();
+    state.currentSettings.maxConcurrentTransfers = 1;
+    await transfers.initTransferQueueUI();
+    transfers.enqueuePaths(
+      [
+        { path: "/local/a.txt", token: "upload-token-a", size: 2048 },
+        { path: "/local/b.txt", token: "upload-token-b", size: 2048 },
+      ],
+      "docs/",
+      target("sftp"),
+    );
+    await vi.waitFor(() => expect(argsFor("sftp_upload")).toHaveLength(3));
+
+    const createOnly = argsFor("sftp_upload").find(
+      (args) => args.uploadToken === "upload-token-b",
+    );
+    expect(createOnly).toMatchObject({ overwrite: false });
+    expect(createOnly).not.toHaveProperty("allowModeChange");
+  });
+});
+
 function fileEntry(name: string, size: number | null, lossy = false) {
   return {
     name,

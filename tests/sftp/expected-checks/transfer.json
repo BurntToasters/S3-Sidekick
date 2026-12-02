@@ -21,5 +21,7 @@
   "a server without the hardlink extension reports create_only_supported false",
   "create-only upload to a server without the hardlink extension arrives byte-identical and leaves no temp file",
   "create-only upload to a server without the hardlink extension still refuses an existing file and keeps its bytes",
+  "an overwrite upload to a server without setstat is refused with the permission-copy message and keeps the old bytes and no temp file",
+  "an overwrite upload to a server without setstat with allow_mode_change succeeds with the new bytes and leaves no temp or backup file",
   "a server that stops answering mid-download is reported as 'SFTP connection lost' within 75 seconds"
 ]

@@ -271,6 +271,7 @@ const OBJECT_ACTIONS: readonly ObjectAction[] = [
       context.total === 1 &&
       context.fileKeys.length === 1 &&
       context.canPreviewSingle,
+    disabledReason: lossyReason,
     run: (context) => void openPreview(context.fileKeys[0]),
   },
   {
@@ -281,6 +282,7 @@ const OBJECT_ACTIONS: readonly ObjectAction[] = [
     palette: false,
     isAvailable: (context) =>
       context.total === 1 && context.folderPrefixes.length === 1,
+    disabledReason: lossyReason,
     run: runOpenFolder,
   },
   {
@@ -305,6 +307,7 @@ const OBJECT_ACTIONS: readonly ObjectAction[] = [
     isAvailable: (context) =>
       context.fileKeys.length > 0 ||
       (isSftpContext(context) && context.folderPrefixes.length > 0),
+    disabledReason: lossyReason,
     run: () => void handleDownload(),
   },
   {

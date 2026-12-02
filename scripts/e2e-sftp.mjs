@@ -1,14 +1,14 @@
 #!/usr/bin/env node
 // Backend E2E: runs the SFTP connect flow against a real OpenSSH server.
 //
-// Builds the test-only OpenSSH container in tests/sftp, starts it with five sshd
+// Builds the test-only OpenSSH container in tests/sftp, starts it with six sshd
 // instances on loopback ports, runs only the ignored Rust tests in
 // src-tauri/src/e2e_sftp, and writes test-results/sftp-e2e/report.json (every
 // check with its observed value, plus the base image, the server build, and the
 // fingerprint of the server key). The container is always removed.
 // Rerun: npm run test:e2e:sftp
 //
-// Needs Docker and ssh-keygen. Ports 12222 to 12226 must be free on
+// Needs Docker and ssh-keygen. Ports 12222 to 12227 must be free on
 // S3_SIDEKICK_E2E_HOST (default 127.0.0.1).
 
 import { spawnSync } from "node:child_process";
@@ -36,6 +36,7 @@ const ports = {
   alt: 12224,
   partial: 12225,
   nolink: 12226,
+  nosetstat: 12227,
 };
 const user = "e2e-sftp";
 
@@ -234,6 +235,8 @@ async function main() {
       `${bindHost}:${ports.partial}:${ports.partial}`,
       "-p",
       `${bindHost}:${ports.nolink}:${ports.nolink}`,
+      "-p",
+      `${bindHost}:${ports.nosetstat}:${ports.nosetstat}`,
       "-e",
       `E2E_SFTP_USER=${user}`,
       "-e",
@@ -339,6 +342,7 @@ async function main() {
           S3_SIDEKICK_E2E_SFTP_PORT_ALT: String(ports.alt),
           S3_SIDEKICK_E2E_SFTP_PORT_PARTIAL: String(ports.partial),
           S3_SIDEKICK_E2E_SFTP_PORT_NOLINK: String(ports.nolink),
+          S3_SIDEKICK_E2E_SFTP_PORT_NOSETSTAT: String(ports.nosetstat),
           S3_SIDEKICK_E2E_SFTP_USER: user,
           S3_SIDEKICK_E2E_SFTP_PASSWORD: password,
           S3_SIDEKICK_E2E_SFTP_PASSPHRASE: passphrase,

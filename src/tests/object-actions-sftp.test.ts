@@ -31,12 +31,12 @@ import { SFTP_LOSSY_REASON } from "../sftp-move.ts";
  * - An S3-only action (copy URL, share link, S3 URI, ARN, copy to) is offered
  *   for an SFTP selection.
  * - "Copy path" copies or labels as a key, or an SFTP move is labelled copy.
- * - A non-UTF-8 selection leaves rename, delete or move enabled.
+ * - A non-UTF-8 selection leaves rename, delete, move, download, preview
+ *   or open enabled, though the backend refuses every read of such a name.
  * - S3 selections lose an action or gain the SFTP-only label.
  * - An SFTP folder-only, single-folder or mixed selection has no Download,
  *   so the folder download the backend supports is unreachable.
- * - An S3 folder-only selection gains Download (folders are not downloadable
- *   on S3).
+ * - An S3 folder-only selection gains Download (S3 folders cannot download).
  */
 
 function context(
@@ -116,16 +116,30 @@ describe("object actions over SFTP", () => {
     ).toBe("Copy 2 paths");
   });
 
-  it("disables rename, delete and move for a non-UTF-8 selection with the reason", () => {
-    const lossy = sftpFile({ lossySelection: true });
-    for (const id of ["rename", "delete", "copy-move"]) {
+  it("disables rename, delete, move, download, preview and open for a non-UTF-8 selection with the reason", () => {
+    const lossy = sftpFile({ lossySelection: true, canPreviewSingle: true });
+    const lossyIds = [
+      "rename",
+      "delete",
+      "copy-move",
+      "download",
+      "preview",
+      "open-folder",
+    ];
+    for (const id of lossyIds) {
       const action = getObjectAction(id);
       expect(action?.disabledReason?.(lossy)).toBe(SFTP_LOSSY_REASON);
     }
-    const clean = sftpFile({ lossySelection: false });
-    for (const id of ["rename", "delete", "copy-move"]) {
+    const clean = sftpFile({ lossySelection: false, canPreviewSingle: true });
+    for (const id of lossyIds) {
       expect(getObjectAction(id)?.disabledReason?.(clean)).toBeNull();
     }
+  });
+
+  it("states the lossy reason as what cannot be done, not as a beta limit", () => {
+    expect(SFTP_LOSSY_REASON).toBe(
+      "Names that are not valid UTF-8 cannot be opened, downloaded or changed.",
+    );
   });
 });
 

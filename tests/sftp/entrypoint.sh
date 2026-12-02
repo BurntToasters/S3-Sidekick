@@ -19,7 +19,7 @@ useradd --create-home --shell /bin/sh "$E2E_SFTP_USER"
 echo "$E2E_SFTP_USER:$E2E_SFTP_PASSWORD" | chpasswd
 install -d -m 700 -o "$E2E_SFTP_USER" -g "$E2E_SFTP_USER" "/home/$E2E_SFTP_USER/.ssh"
 
-for config in main rsa alt partial nolink; do
+for config in main rsa alt partial nolink nosetstat; do
   /usr/sbin/sshd -t -f "$KEY_DIR/$config.conf"
 done
 
@@ -28,4 +28,5 @@ done
 /usr/sbin/sshd -D -e -f "$KEY_DIR/alt.conf" &
 /usr/sbin/sshd -D -e -f "$KEY_DIR/partial.conf" &
 /usr/sbin/sshd -D -e -f "$KEY_DIR/nolink.conf" &
+/usr/sbin/sshd -D -e -f "$KEY_DIR/nosetstat.conf" &
 wait

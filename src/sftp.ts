@@ -123,6 +123,13 @@ export const SFTP_CONNECTION_LOST = "SFTP connection lost";
  * it is a conflict, so a path that merely contains the words is not.
  */
 export const SFTP_ALREADY_EXISTS = "Remote path already exists: ";
+/**
+ * Prefix of the native refusal when the server cannot copy the existing file's
+ * permissions onto an overwrite upload. Matches the message built in
+ * `src-tauri/src/sftp/transfer.rs`; only an error that starts with it counts.
+ */
+export const SFTP_MODE_COPY_REFUSED =
+  "The server would not copy the permissions of ";
 
 type Row = Record<string, unknown>;
 
@@ -775,6 +782,11 @@ export function sftpListingToObjects(
 /** True when the native side refused because the target already exists. */
 export function isSftpAlreadyExists(message: string): boolean {
   return message.startsWith(SFTP_ALREADY_EXISTS);
+}
+
+/** True when the native side refused an overwrite because it cannot copy permissions. */
+export function isSftpModeCopyRefused(message: string): boolean {
+  return message.startsWith(SFTP_MODE_COPY_REFUSED);
 }
 
 /** True when the error is the lost-connection error from the native side. */

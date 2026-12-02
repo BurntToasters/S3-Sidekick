@@ -564,7 +564,7 @@ async fn e2e_keyboard_interactive_and_partial_auth() {
         test,
         "partial-auth server fails with the required-methods message",
         message.contains("password")
-            && message.contains("not supported in this beta")
+            && message.contains("Multi-step authentication is not supported.")
             && !message.contains("SHA256:"),
         serde_json::json!({ "message": message }),
     );

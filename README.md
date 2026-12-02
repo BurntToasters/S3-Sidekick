@@ -18,9 +18,9 @@ See [architecture and security notes](docs/ARCHITECTURE.md), [release runbook](d
 
 ## Features
 
-S3 Sidekick browses S3-compatible storage and, in this beta, SFTP servers.
+S3 Sidekick browses S3-compatible storage and SFTP servers.
 
-- **SFTP (beta):** connect with a password, a private key, or keyboard-interactive sign-in. Browse, upload, download with resume, rename and move, delete, and preview files. The beta's limits, such as RSA keys and host-key handling, are listed under **Settings > Security > SFTP (beta)**.
+- **SFTP:** connect with a password, a private key, or keyboard-interactive sign-in. Browse, upload, download with resume, rename and move, delete, and preview files. The limits, such as RSA keys and host-key handling, are listed under **Settings > Security > SFTP**.
 
 ## Quickstart (development)
 

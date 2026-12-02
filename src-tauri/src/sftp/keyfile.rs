@@ -5,7 +5,7 @@
 //! connect command, so the connect step never reads a second file.
 
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 
@@ -32,8 +32,7 @@ const OID_P521: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x23];
 
 pub(crate) const PPK_MESSAGE: &str =
     "PuTTY .ppk keys are not supported. Convert the key to OpenSSH format with puttygen.";
-pub(crate) const RSA_KEY_MESSAGE: &str =
-    "RSA keys are not supported in this beta. Use an Ed25519 or ECDSA key.";
+pub(crate) const RSA_KEY_MESSAGE: &str = "RSA keys are not supported. Use an Ed25519 or ECDSA key.";
 pub(crate) const UNSUPPORTED_KEY_FORMAT_MESSAGE: &str =
     "Unsupported private key format. Use an OpenSSH or PKCS#8 private key, or convert it with ssh-keygen.";
 
@@ -46,9 +45,9 @@ pub(crate) const UNSUPPORTED_KEY_FORMAT_MESSAGE: &str =
 // - A symlink, device, FIFO, or directory is read, so the read blocks or leaks
 //   a file the user did not choose.
 // - A file that grows between the check and the read is read past the limit.
-// - A file that is not UTF-8 is lossily converted and then fails with a
-//   misleading error.
+// - A file that is not UTF-8 is lossily converted and then fails with a misleading error.
 // - The full path reaches the webview, which the dialog grant never needed.
+// - The picker starts in a `.ssh` that is a file or missing, so the dialog fails.
 
 /// Classify private key text without the passphrase.
 ///
@@ -138,6 +137,15 @@ pub(crate) fn read_private_key_file(path: &Path) -> Result<SshPrivateKeyInfo, St
     })
 }
 
+/// The folder the key picker opens in: `<home>/.ssh` when it is a directory.
+///
+/// Returns `None` when there is no home directory, or when `.ssh` is missing or
+/// is not a directory, so the picker keeps its default folder.
+pub(crate) fn ssh_key_start_dir(home: Option<PathBuf>) -> Option<PathBuf> {
+    let ssh_dir = home?.join(".ssh");
+    ssh_dir.is_dir().then_some(ssh_dir)
+}
+
 /// Show the native dialog for a private key file and return its metadata.
 ///
 /// Returns `None` when the user cancels the dialog.
@@ -145,13 +153,15 @@ pub(crate) fn read_private_key_file(path: &Path) -> Result<SshPrivateKeyInfo, St
 pub(crate) async fn pick_ssh_private_key(
     app: tauri::AppHandle,
 ) -> Result<Option<SshPrivateKeyInfo>, String> {
+    use tauri::Manager;
     use tauri_plugin_dialog::DialogExt;
+    let start_dir = ssh_key_start_dir(app.path().home_dir().ok());
     let picked = security::run_blocking(move || {
-        Ok(app
-            .dialog()
-            .file()
-            .set_title("Select SSH private key")
-            .blocking_pick_file())
+        let mut dialog = app.dialog().file().set_title("Select SSH private key");
+        if let Some(directory) = start_dir {
+            dialog = dialog.set_directory(directory);
+        }
+        Ok(dialog.blocking_pick_file())
     })
     .await?;
     let Some(file) = picked else {
@@ -341,7 +351,6 @@ fn pkcs8_algorithm(der: &[u8]) -> Result<&'static str, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     const ED25519_PLAIN: &str = r#"-----BEGIN OPENSSH PRIVATE KEY-----
 b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
@@ -614,6 +623,35 @@ LteiRWwXABXTzJM8n+MBzAv/TNXUAokXAA==
         let err = read_private_key_file(&link).err().unwrap_or_default();
         assert!(err.contains("symbolic link"), "unexpected message: {err}");
         std::fs::remove_dir_all(&dir).expect("remove scratch dir");
+    }
+
+    #[test]
+    fn the_key_picker_starts_in_an_existing_ssh_folder() {
+        let home = scratch_dir("ssh-start-present");
+        let ssh = home.join(".ssh");
+        std::fs::create_dir_all(&ssh).expect("create .ssh");
+        assert_eq!(ssh_key_start_dir(Some(home.clone())), Some(ssh));
+        std::fs::remove_dir_all(&home).expect("remove scratch dir");
+    }
+
+    #[test]
+    fn the_key_picker_keeps_its_default_folder_without_an_ssh_folder() {
+        let home = scratch_dir("ssh-start-absent");
+        assert_eq!(ssh_key_start_dir(Some(home.clone())), None);
+        std::fs::remove_dir_all(&home).expect("remove scratch dir");
+    }
+
+    #[test]
+    fn the_key_picker_ignores_an_ssh_path_that_is_a_file() {
+        let home = scratch_dir("ssh-start-file");
+        std::fs::write(home.join(".ssh"), "not a folder").expect("write .ssh file");
+        assert_eq!(ssh_key_start_dir(Some(home.clone())), None);
+        std::fs::remove_dir_all(&home).expect("remove scratch dir");
+    }
+
+    #[test]
+    fn the_key_picker_has_no_start_folder_without_a_home_directory() {
+        assert_eq!(ssh_key_start_dir(None), None);
     }
 
     #[test]

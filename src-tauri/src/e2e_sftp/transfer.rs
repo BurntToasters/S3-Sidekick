@@ -35,6 +35,12 @@
 // - A dead transport reports success or a generic error. The error must carry the
 //   lost-connection prefix, and a reconnect must find no temp file.
 
+// - An overwrite on a server that refuses fsetstat succeeds without the opt-in, or
+//   the refusal leaves the old bytes changed or a temp/backup file behind. The
+//   refusal prefix, the old bytes and the listing are checked without the opt-in.
+// - The opt-in is ignored and the upload still fails, or it commits and leaves a
+//   temp or backup file. The new bytes and the listing are checked with it.
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -95,6 +101,10 @@ const CHECK_NOLINK_UPLOAD: &str =
     "create-only upload to a server without the hardlink extension arrives byte-identical and leaves no temp file";
 const CHECK_NOLINK_REFUSE: &str =
     "create-only upload to a server without the hardlink extension still refuses an existing file and keeps its bytes";
+const CHECK_NOSETSTAT_REFUSED: &str =
+    "an overwrite upload to a server without setstat is refused with the permission-copy message and keeps the old bytes and no temp file";
+const CHECK_NOSETSTAT_OPT_IN: &str =
+    "an overwrite upload to a server without setstat with allow_mode_change succeeds with the new bytes and leaves no temp or backup file";
 const CHECK_SILENT_DROP: &str =
     "a server that stops answering mid-download is reported as 'SFTP connection lost' within 75 seconds";
 
@@ -475,6 +485,32 @@ async fn upload(
     overwrite: bool,
     bandwidth: Option<u32>,
 ) -> Result<u64, String> {
+    upload_allowing_mode_change(
+        app,
+        connection,
+        remote_path,
+        source,
+        transfer_id,
+        overwrite,
+        bandwidth,
+        None,
+    )
+    .await
+}
+
+/// An upload with the permission-copy opt-in given explicitly, so a check can send `None` (the
+/// default) or `Some(true)`.
+#[allow(clippy::too_many_arguments)]
+async fn upload_allowing_mode_change(
+    app: &tauri::App<tauri::test::MockRuntime>,
+    connection: &str,
+    remote_path: &str,
+    source: &Path,
+    transfer_id: u32,
+    overwrite: bool,
+    bandwidth: Option<u32>,
+    allow_mode_change: Option<bool>,
+) -> Result<u64, String> {
     crate::sftp::transfer::sftp_upload_inner(
         app.handle().clone(),
         app.state::<AppState>(),
@@ -485,6 +521,7 @@ async fn upload(
         Some(1),
         overwrite,
         bandwidth,
+        allow_mode_change,
     )
     .await
     .and_then(no_cleanup_warning)
@@ -519,6 +556,7 @@ async fn upload_bytes(
         transfer_id,
         Some(1),
         overwrite,
+        None,
     )
     .await
     .and_then(no_cleanup_warning)
@@ -1305,6 +1343,105 @@ async fn e2e_hardlink_refused() {
             && remote.sha256("kept.txt") == sha256_hex(&original)
             && no_temp_files(&names),
         json!({ "error": refused_error, "names": names }),
+    );
+    drop(app);
+}
+
+#[tokio::test]
+#[ignore = "needs the SFTP E2E runner (npm run test:e2e:sftp)"]
+async fn e2e_setstat_refused() {
+    let test = "setstat_refused";
+    let env = env();
+    let app = make_app();
+    // The nosetstat port serves the main host keys, so the main pin applies. Its sftp-server
+    // denies fsetstat, so an overwrite cannot copy the target's mode onto the temp file.
+    let step = connect(
+        &app,
+        &env,
+        env.port_nosetstat,
+        &env.user,
+        PASSWORD_METHOD,
+        ConnectOptions {
+            password: Some(&env.password),
+            pinned_host_key: Some(&env.main_host_key),
+            ..ConnectOptions::default()
+        },
+    )
+    .await;
+    let connected = step
+        .as_ref()
+        .ok()
+        .filter(|step| step_kind(step) == "connected");
+    let Some(connected) = connected else {
+        panic!("nosetstat connect did not reach connected: {:?}", step);
+    };
+    let id = connection_id(connected);
+    let home = connected["home_path"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let remote = RemoteDir::new(&env, &home, "transfer-nosetstat");
+    let local = LocalDir::new("nosetstat");
+
+    let original = b"kept by the refused overwrite".to_vec();
+    remote.write("target.txt", &original);
+    let replacement = pattern(64 * 1024 + 3, 47);
+    let source = local.path("replacement.bin");
+    std::fs::write(&source, &replacement).expect("write nosetstat source");
+
+    // Without the opt-in the refusal must name the permission copy, keep the old bytes, and leave
+    // no temp file behind.
+    let refused = upload(
+        &app,
+        &id,
+        &remote.path("target.txt"),
+        &source,
+        2201,
+        true,
+        None,
+    )
+    .await;
+    let refused_error = refused.as_ref().err().cloned().unwrap_or_default();
+    let names = remote.names();
+    record(
+        test,
+        CHECK_NOSETSTAT_REFUSED,
+        refused_error.starts_with("The server would not copy the permissions of ")
+            && remote.sha256("target.txt") == sha256_hex(&original)
+            && no_temp_files(&names),
+        json!({
+            "error": refused_error,
+            "server_sha256": remote.sha256("target.txt"),
+            "names": names,
+        }),
+    );
+
+    // With the explicit opt-in the same overwrite commits the new bytes, and no temp or backup file
+    // remains.
+    let opted_in = upload_allowing_mode_change(
+        &app,
+        &id,
+        &remote.path("target.txt"),
+        &source,
+        2202,
+        true,
+        None,
+        Some(true),
+    )
+    .await;
+    let names = remote.names();
+    record(
+        test,
+        CHECK_NOSETSTAT_OPT_IN,
+        opted_in.as_ref().ok() == Some(&(replacement.len() as u64))
+            && remote.sha256("target.txt") == sha256_hex(&replacement)
+            && no_temp_files(&names),
+        json!({
+            "error": opted_in.as_ref().err(),
+            "server_sha256": remote.sha256("target.txt"),
+            "mode": remote.mode("target.txt"),
+            "names": names,
+        }),
     );
     drop(app);
 }

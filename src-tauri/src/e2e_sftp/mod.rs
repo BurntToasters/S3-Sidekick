@@ -1,7 +1,7 @@
 //! End-to-end checks of the SFTP connect flow against a real OpenSSH server.
 //!
 //! Run with `npm run test:e2e:sftp`, which builds the OpenSSH container in
-//! `tests/sftp`, starts five sshd instances on 127.0.0.1, runs these ignored
+//! `tests/sftp`, starts six sshd instances on 127.0.0.1, runs these ignored
 //! tests, and writes a JSON report to `test-results/sftp-e2e/`.
 //!
 //! The `connect`, `fs`, and `transfer` suites all run in this one pass. Each
@@ -57,6 +57,7 @@ pub(crate) struct Env {
     pub(crate) port_alt: u16,
     pub(crate) port_partial: u16,
     pub(crate) port_nolink: u16,
+    pub(crate) port_nosetstat: u16,
     pub(crate) user: String,
     pub(crate) password: String,
     pub(crate) passphrase: String,
@@ -82,6 +83,7 @@ pub(crate) fn env() -> Env {
         port_alt: port("S3_SIDEKICK_E2E_SFTP_PORT_ALT"),
         port_partial: port("S3_SIDEKICK_E2E_SFTP_PORT_PARTIAL"),
         port_nolink: port("S3_SIDEKICK_E2E_SFTP_PORT_NOLINK"),
+        port_nosetstat: port("S3_SIDEKICK_E2E_SFTP_PORT_NOSETSTAT"),
         user: var("S3_SIDEKICK_E2E_SFTP_USER"),
         password: var("S3_SIDEKICK_E2E_SFTP_PASSWORD"),
         passphrase: var("S3_SIDEKICK_E2E_SFTP_PASSPHRASE"),

@@ -40,6 +40,10 @@ import {
  * - An unlabeled keyboard-interactive prompt has no accessible name.
  * - A refused password leaves focus on Connect, not the password field.
  * - A disabled protocol switch looks the same as an enabled one.
+ * - The trust dialog's SHA-256 fingerprint wraps mid-string at the default
+ *   modal width, because it sits in the narrow column of the facts grid.
+ * - The saved-connection editor's Reset host key reads as stray text (ghost
+ *   button) instead of a regular secondary button.
  */
 
 const SUITE = "ux-sftp-connect";
@@ -968,5 +972,57 @@ test.describe("SFTP connect dialog and form polish", () => {
     );
     await page.locator("#connect-btn").click();
     await expect(page.locator("#connect-btn")).toBeEnabled();
+  });
+
+  test("the trust dialog shows the SHA-256 fingerprint on one line at the default width", async ({
+    page,
+  }, testInfo) => {
+    await openConnectScreen(page, { hostKey: "unknown" });
+    await fillSftpPassword(page);
+    await page.locator("#connect-btn").click();
+
+    await expect(trustDialog(page)).toHaveClass(/active/);
+    const fingerprint = page.locator("#sftp-trust-fingerprint");
+    await expect(fingerprint).toHaveText(MOCK_SFTP_SERVER_FINGERPRINT);
+    const { height, lineHeight } = await fingerprint.evaluate((el) => {
+      const style = getComputedStyle(el);
+      const fontSize = parseFloat(style.fontSize);
+      return {
+        height: el.getBoundingClientRect().height,
+        lineHeight:
+          style.lineHeight === "normal"
+            ? fontSize * 1.2
+            : parseFloat(style.lineHeight),
+      };
+    });
+    // One line is roughly one line-height; a mid-string wrap adds a second.
+    expect(height).toBeLessThan(lineHeight * 1.5);
+    await saveSftpArtifact(page, testInfo, "trust-fingerprint-one-line");
+    await trustDialog(page).getByRole("button", { name: "Cancel" }).click();
+  });
+
+  test("Reset host key in the saved-connection editor is a regular button, not ghost", async ({
+    page,
+  }) => {
+    await openConnectScreen(
+      page,
+      { hostKey: "pinned-ok" },
+      { bookmarks: [pinnedBookmark] },
+    );
+    await page.locator("#settings-btn").click();
+    await page.locator("#settings-tab-bookmarks").click();
+    await page
+      .locator("#bookmark-list")
+      .getByRole("button", { name: /^Edit/ })
+      .click();
+
+    await expect(page.locator("#bookmark-edit-sftp")).toBeVisible();
+    const resetButton = page.locator("#bookmark-edit-reset-hostkey");
+    await expect(resetButton).toBeVisible();
+    const classes = await resetButton.evaluate((el) =>
+      Array.from(el.classList),
+    );
+    expect(classes).toContain("btn");
+    expect(classes).not.toContain("btn--ghost");
   });
 });

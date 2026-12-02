@@ -3,6 +3,7 @@ import { invokeS3For } from "./connection.ts";
 import {
   isSftpAlreadyExists,
   isSftpConnectionLost,
+  isSftpModeCopyRefused,
   parseSftpUploadOutcome,
   sftpPathFromKey,
 } from "./sftp.ts";
@@ -375,6 +376,11 @@ function allocateTransferId(): number {
   return id;
 }
 
+/** Id for a non-transfer operation; shares the transfer sequence so ids never collide. */
+export function allocateOperationId(): number {
+  return allocateTransferId();
+}
+
 /**
  * A retry must never reuse an id that a pending cancel still targets. Minting
  * a fresh id keeps the old attempt's cancel (and any late progress event)
@@ -429,6 +435,8 @@ let recoveredQueue = false;
 let recoveryInFlight: Promise<void> | null = null;
 let conflictApplyAll: "skip" | "replace" | null = null;
 const unguardedWriteAuthorizations = new Set<string>();
+/** Connections where the user agreed to replace without copying permissions. */
+const modeChangeAuthorizedConnections = new Set<string>();
 let conflictPromptQueue: Promise<void> = Promise.resolve();
 let selectedTransferId: number | null = null;
 let queuePaused = false;
@@ -471,6 +479,7 @@ function resetConflictApplyAllWhenIdle(): void {
   if (!hasActive) {
     conflictApplyAll = null;
     unguardedWriteAuthorizations.clear();
+    modeChangeAuthorizedConnections.clear();
   }
 }
 
@@ -570,6 +579,30 @@ async function confirmUnguardedTransferWrite(
       unguardedWriteAuthorizations.add(authorizationKey);
     }
   }
+  return true;
+}
+
+/**
+ * Ask before an overwrite replaces a file without copying its permissions.
+ * The agreement covers every later replace on this connection.
+ */
+async function confirmModeChangeReplace(
+  item: TransferItem,
+  connectionId: string,
+): Promise<boolean> {
+  // A row that waited on the prompt lock may find an earlier row already agreed.
+  if (modeChangeAuthorizedConnections.has(connectionId)) return true;
+  const agreed = await showConfirm(
+    "Replace without copying permissions?",
+    `${sftpPathFromKey(item.key)} already exists. The server would not copy the existing file's permissions, so the existing file is unchanged so far. If you replace it, the new file will be readable and writable only by your login (permissions 0600). This choice also covers the other replaces queued now on this connection.`,
+    { okLabel: "Replace", cancelLabel: "Keep existing", okDanger: true },
+  );
+  if (!agreed) return false;
+  modeChangeAuthorizedConnections.add(connectionId);
+  logActivity(
+    `Replacing ${describeTransfer(item)}: permissions were not copied, so the new file will be readable and writable only by your login (0600).`,
+    "warning",
+  );
   return true;
 }
 
@@ -3859,6 +3892,20 @@ async function runItemWithRetry(item: TransferItem): Promise<boolean> {
               connectionId,
               attempt,
             );
+          } else if (
+            outcome.overwrite &&
+            isSftpTransfer(item) &&
+            item.operation === "upload" &&
+            isSftpModeCopyRefused(normalizeError(err)) &&
+            !modeChangeAuthorizedConnections.has(connectionId)
+          ) {
+            // The server cannot copy the old permissions. Keep the file unless the user agrees.
+            const agreed = await withConflictPromptLock(() =>
+              confirmModeChangeReplace(item, connectionId),
+            );
+            ensureTransferActive(item);
+            if (!agreed) throw err;
+            await executeTransfer(item, attempt, true, connectionId);
           } else {
             // The backend refused a create-only write it cannot guard (e.g. a
             // large object inside a prefix copy). Ask, then write unguarded.
@@ -4370,6 +4417,16 @@ async function resolveLateSftpConflict(
   return { overwrite: true };
 }
 
+/** The permission flag is sent only for an overwrite the user agreed to on this connection. */
+function modeChangeArgs(
+  overwrite: boolean,
+  connectionId: string,
+): { allowModeChange?: true } {
+  return overwrite && modeChangeAuthorizedConnections.has(connectionId)
+    ? { allowModeChange: true }
+    : {};
+}
+
 /**
  * SFTP downloads and uploads. The backend names the bytes, the grant and the
  * checkpoint; the webview never supplies a local or remote path beyond the key.
@@ -4455,6 +4512,7 @@ async function executeSftpTransfer(
           attempt,
           overwrite,
           bandwidthLimitMbps: effective.bandwidthLimitMbps,
+          ...modeChangeArgs(overwrite, connectionId),
         }),
       );
       if (outcome.bytesWritten > 0) {
@@ -4482,6 +4540,7 @@ async function executeSftpTransfer(
           transferId: item.id,
           attempt,
           overwrite,
+          ...modeChangeArgs(overwrite, connectionId),
         }),
       );
       reportSftpCleanupWarning(outcome.warning);

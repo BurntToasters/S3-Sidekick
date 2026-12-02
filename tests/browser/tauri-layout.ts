@@ -204,6 +204,12 @@ export interface MockSftpTransfers {
    * rejects it with "Transfer cancelled", as the native registry does.
    */
   holdTransfers?: boolean;
+  /**
+   * Hold each `sftp_delete_dir` until `releaseMockSftpTransfers` runs or a
+   * `cancel_transfer` names its transfer id. A cancel resolves the call with
+   * "Transfer cancelled" and leaves the folder in place, as the native walk does.
+   */
+  holdDeletes?: boolean;
 }
 
 /** Server key and fingerprint the mock presents, shared with the specs. */
@@ -994,6 +1000,11 @@ function installSftpBridge(init: SftpBridgeInit): void {
   const racedPaths = new Set<string>();
   // Held transfer commands: cancel rejects, release lets them run.
   const runningTransfers = new Map<number, (reason: Error) => void>();
+  // Held folder deletes: cancel settles them as cancelled, release lets them run.
+  const runningDeletes = new Map<
+    number,
+    (outcome: "cancelled" | "released") => void
+  >();
   const transferReleases: Array<() => void> = [];
   // Held connects, ended only by sftp_connect_cancel_pending.
   const heldConnects: Array<(reason: Error) => void> = [];
@@ -1520,6 +1531,15 @@ function installSftpBridge(init: SftpBridgeInit): void {
     }
     if (transfers) {
       if (command === "cancel_transfer") {
+        const cancelDelete = runningDeletes.get(Number(payload.transferId));
+        if (cancelDelete) {
+          bridge.__S3_LAYOUT_TEST__?.callLog.push({
+            command,
+            args: JSON.parse(JSON.stringify(payload)) as unknown,
+          });
+          cancelDelete("cancelled");
+          return null;
+        }
         const cancel = runningTransfers.get(Number(payload.transferId));
         if (cancel) {
           bridge.__S3_LAYOUT_TEST__?.callLog.push({
@@ -1572,6 +1592,27 @@ function installSftpBridge(init: SftpBridgeInit): void {
         await held;
       } finally {
         runningTransfers.delete(transferId);
+      }
+    }
+    if (transfers?.holdDeletes && command === "sftp_delete_dir") {
+      const transferId = Number(payload.transferId);
+      const path = String(payload.path ?? "");
+      const outcome = await new Promise<"cancelled" | "released">((resolve) => {
+        runningDeletes.set(transferId, resolve);
+        transferReleases.push(() => resolve("released"));
+      });
+      runningDeletes.delete(transferId);
+      if (outcome === "cancelled") {
+        return {
+          deleted: [],
+          failed: [
+            {
+              path,
+              error:
+                "Transfer cancelled; 0 of 1 entries were deleted and the folder still exists",
+            },
+          ],
+        };
       }
     }
     return handleSftp(command, payload);

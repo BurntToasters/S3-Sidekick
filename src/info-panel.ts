@@ -23,6 +23,7 @@ import { sftpStat } from "./sftp-commands.ts";
 import {
   formatSftpPermissions,
   reportSftpConnectionLost,
+  isSftpNameLossy,
   SFTP_LOSSY_REASON,
 } from "./sftp-move.ts";
 import { restoreTableSelectionFromInspector } from "./layout-render-bridge.ts";
@@ -404,6 +405,13 @@ function sftpOwnerLabel(name: string | null, id: number | null): string {
   return id === null ? "—" : String(id);
 }
 
+function sftpNotesHtml(notes: string[]): string {
+  return notes
+    .filter(Boolean)
+    .map((note) => `<p class="metadata-batch-hint">${escapeHtml(note)}</p>`)
+    .join("");
+}
+
 function sftpDetailsHtml(stat: SftpEntry, path: string): string {
   const sizeText =
     stat.kind === "dir" || stat.size === null ? "—" : formatSize(stat.size);
@@ -413,10 +421,10 @@ function sftpDetailsHtml(stat: SftpEntry, path: string): string {
       : formatDate(new Date(stat.mtime * 1000).toISOString());
   const notes = [
     stat.kind === "symlink"
-      ? "Symbolic link. Links are shown but not followed in this beta."
+      ? "Symbolic link. Links are shown but not followed."
       : "",
     stat.name_lossy ? SFTP_LOSSY_REASON : "",
-  ].filter(Boolean);
+  ];
   return (
     `<div data-sftp-details>` +
     infoSection("Name & path") +
@@ -430,9 +438,18 @@ function sftpDetailsHtml(stat: SftpEntry, path: string): string {
     infoRow("Permissions", formatSftpPermissions(stat.permissions), true) +
     infoRow("Owner", sftpOwnerLabel(stat.owner, stat.uid)) +
     infoRow("Group", sftpOwnerLabel(stat.group, stat.gid)) +
-    notes
-      .map((note) => `<p class="metadata-batch-hint">${escapeHtml(note)}</p>`)
-      .join("") +
+    sftpNotesHtml(notes) +
+    `</div>`
+  );
+}
+
+/** A non-UTF-8 name cannot be stat'ed by the backend, so only its name and the reason are shown. */
+function sftpLossyDetailsHtml(name: string): string {
+  return (
+    `<div data-sftp-details>` +
+    infoSection("Name & path") +
+    infoRow("Name", name) +
+    sftpNotesHtml([SFTP_LOSSY_REASON]) +
     `</div>`
   );
 }
@@ -473,8 +490,14 @@ async function openSftpProperties(
 
   const entry = entries[0];
   const path = sftpPathFromKey(entry.key);
-  title.textContent = basename(entry.key.replace(/\/$/, ""));
+  const leaf = basename(entry.key.replace(/\/$/, ""));
+  title.textContent = leaf;
   if (entry.kind === "file") currentKey = entry.key;
+  if (isSftpNameLossy(leaf)) {
+    body.setAttribute("aria-busy", "false");
+    body.innerHTML = sftpLossyDetailsHtml(leaf);
+    return;
+  }
   body.setAttribute("aria-busy", "true");
   body.innerHTML = `<div class="metadata-loading" role="status"><span class="spinner" aria-hidden="true"></span>Loading&#8230;</div>`;
   try {

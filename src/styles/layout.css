@@ -896,6 +896,12 @@ body:not(.titlebar-custom) .conn-switcher-wrap {
   min-width: 0;
 }
 
+/* The fingerprint takes the full dialog width, label above value, so the
+   hash is not squeezed into the narrow column beside the key type label. */
+.sftp-trust__fact--wide {
+  grid-column: 1 / -1;
+}
+
 .sftp-trust__fingerprint {
   margin: 0;
   padding: var(--space-2) var(--space-2-5);

@@ -344,6 +344,7 @@ export interface IpcCommandArgs {
     attempt?: number | null;
     overwrite: boolean;
     bandwidthLimitMbps?: number | null;
+    allowModeChange?: boolean | null;
   };
   sftp_upload_bytes: {
     connectionId: string;
@@ -352,6 +353,7 @@ export interface IpcCommandArgs {
     transferId: number;
     attempt?: number | null;
     overwrite?: boolean | null;
+    allowModeChange?: boolean | null;
   };
   take_dropped_upload_grants: Record<never, never>;
   touch_security_activity: Record<never, never>;

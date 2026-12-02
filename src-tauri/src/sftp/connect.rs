@@ -35,7 +35,7 @@ use crate::s3::{
 use crate::{AppState, S3State, StorageProviderKind};
 
 /// Refusal for a server that offers only RSA host keys.
-pub(crate) const RSA_HOST_KEY_MESSAGE: &str = "This server only offers RSA host keys. RSA is not supported in this beta; use an Ed25519 or ECDSA host key.";
+pub(crate) const RSA_HOST_KEY_MESSAGE: &str = "This server only offers RSA host keys. RSA is not supported; use an Ed25519 or ECDSA host key.";
 /// Refusal for a presented host key that does not match the saved pin.
 pub(crate) const HOST_KEY_CHANGED_NOTE: &str =
     "Reset the saved host key only if the change is expected.";
@@ -406,7 +406,7 @@ impl russh::client::Handler for ClientHandler {
             PublicKeyOrCertificate::PublicKey { key, .. } => key,
             PublicKeyOrCertificate::Certificate(_) => {
                 return Ok(self.refuse(
-                    "The server presented an OpenSSH host certificate, which is not supported in this beta.",
+                    "The server presented an OpenSSH host certificate, which is not supported.",
                 ));
             }
         };
@@ -590,7 +590,7 @@ pub(crate) fn auth_failure_message(
 ) -> String {
     if partial_success && !remaining.is_empty() {
         return format!(
-            "The server requires another authentication method ({}) after this one. Multi-step authentication is not supported in this beta.",
+            "The server requires another authentication method ({}) after this one. Multi-step authentication is not supported.",
             remaining.join(", ")
         );
     }
@@ -1774,7 +1774,10 @@ mod tests {
     fn partial_authentication_names_the_required_methods_as_unsupported() {
         let message = auth_failure_message(AuthMethod::Password, true, &names(&["password"]));
         assert!(message.contains("password"), "{message}");
-        assert!(message.contains("not supported in this beta"), "{message}");
+        assert!(
+            message.contains("Multi-step authentication is not supported."),
+            "{message}"
+        );
     }
 
     #[test]
@@ -1783,7 +1786,7 @@ mod tests {
         let message = auth_failure_message(AuthMethod::Password, true, &remaining);
         assert_eq!(
             message,
-            "The server requires another authentication method (publickey) after this one. Multi-step authentication is not supported in this beta."
+            "The server requires another authentication method (publickey) after this one. Multi-step authentication is not supported."
         );
         assert_eq!(
             auth_failure_message(AuthMethod::Key, true, &[]),

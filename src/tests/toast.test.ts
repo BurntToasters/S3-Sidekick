@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { showToast, clearToasts } from "../toast.ts";
+import { showToast, clearToasts, dismissToastById } from "../toast.ts";
 
 function region(): HTMLElement | null {
   return document.getElementById("toast-region");
@@ -219,5 +219,63 @@ describe("toast notifications", () => {
     showToast("First", { type: "info" });
 
     expect(region()!.lastElementChild).toBe(first);
+  });
+
+  // Failure-mode inventory for id toasts (written before the implementation):
+  // 1. A toast with an id merges into a same-text toast without an id, so the
+  //    id-bearing progress toast loses its own identity and Cancel button.
+  // 2. dismissToastById removes a toast whose id does not match, or none.
+  // 3. An unknown id throws or dismisses an unrelated toast.
+  it("does not merge an id toast with a same-text toast", () => {
+    showToast("Deleting 2 folders…", { type: "info", duration: 0 });
+    showToast("Deleting 2 folders…", {
+      type: "info",
+      duration: 0,
+      id: "progress",
+    });
+
+    expect(toasts()).toHaveLength(2);
+    const counts = toasts().map(
+      (el) => el.querySelector<HTMLElement>(".toast__count")?.hidden,
+    );
+    expect(counts).toEqual([true, true]);
+  });
+
+  it("dismissToastById removes only the toast with that id", () => {
+    showToast("Working", { type: "info", duration: 0, id: "job-a" });
+    showToast("Working", { type: "info", duration: 0, id: "job-b" });
+    showToast("Other", { type: "info", duration: 0 });
+
+    dismissToastById("job-a");
+    vi.advanceTimersByTime(240);
+
+    const texts = toasts().map(
+      (el) => el.querySelector(".toast__msg")?.textContent ?? "",
+    );
+    expect(toasts()).toHaveLength(2);
+    expect(texts.filter((t) => t.includes("Working"))).toHaveLength(1);
+    expect(texts.some((t) => t.includes("Other"))).toBe(true);
+  });
+
+  it("dismissToastById with an unknown id is a no-op", () => {
+    showToast("Stay", { type: "info", duration: 0 });
+    showToast("Stay too", { type: "info", duration: 0, id: "known" });
+
+    expect(() => dismissToastById("missing")).not.toThrow();
+    vi.advanceTimersByTime(240);
+
+    expect(toasts()).toHaveLength(2);
+  });
+
+  it("a reused id dismisses only the toast that currently holds it", () => {
+    showToast("First run", { type: "info", duration: 0, id: "progress" });
+    dismissToastById("progress");
+    vi.advanceTimersByTime(240);
+    showToast("Second run", { type: "info", duration: 0, id: "progress" });
+
+    dismissToastById("progress");
+    vi.advanceTimersByTime(240);
+
+    expect(toasts()).toHaveLength(0);
   });
 });

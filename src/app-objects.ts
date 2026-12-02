@@ -55,7 +55,8 @@ import { showConfirm, showPrompt } from "./dialogs.ts";
 import { logActivity, exportActivityLogText } from "./activity-log.ts";
 import { basename, friendlyError, plural } from "./utils.ts";
 import { setStatus } from "./app-status.ts";
-import { showToast } from "./toast.ts";
+import { dismissToastById, showToast } from "./toast.ts";
+import { allocateOperationId } from "./transfers.ts";
 import { openDrawer } from "./bottom-drawer.ts";
 import {
   addSelection,
@@ -490,6 +491,9 @@ async function refreshSftpListing(target: ConnectionSnapshot): Promise<void> {
   }
 }
 
+/** Fixed id so the folder-delete progress toast can be dismissed on every exit. */
+const SFTP_DELETE_PROGRESS_TOAST_ID = "sftp-delete-progress";
+
 async function performSftpDelete(
   keys: string[],
   prefixes: string[],
@@ -535,12 +539,35 @@ async function performSftpDelete(
 
   const focusIndex = renderedIndexOfSelection();
   const failures: string[] = [];
+  // Detail lines from a folder that Cancel cut short. They are activity-log
+  // detail, not failures.
+  const cancelDetails: string[] = [];
   // Entries whose delete the server has not confirmed. A failure keeps them.
   let pending: SelectionEntry[] = [
     ...keys.map((key) => fileEntry(key)),
     ...prefixes.map((prefix) => folderEntry(prefix)),
   ];
   let deleted = 0;
+  let cancelled = false;
+  // Transfer id of the folder walk in flight, so Cancel can target it.
+  let runningOperationId: number | null = null;
+  if (prefixes.length > 0) {
+    showToast(`Deleting ${plural(prefixes.length, "folder")}…`, {
+      type: "info",
+      duration: 0,
+      id: SFTP_DELETE_PROGRESS_TOAST_ID,
+      actionLabel: "Cancel",
+      onAction: () => {
+        cancelled = true;
+        const operationId = runningOperationId;
+        if (operationId === null) return;
+        void invoke("cancel_transfer", {
+          connectionId: target.connectionId,
+          transferId: operationId,
+        }).catch(() => undefined);
+      },
+    });
+  }
   setStatus("Deleting…");
   try {
     if (keys.length > 0) {
@@ -559,16 +586,28 @@ async function performSftpDelete(
       }
     }
     for (const prefix of prefixes) {
+      // Folders not yet started are skipped once Cancel was pressed.
+      if (cancelled) break;
+      const operationId = allocateOperationId();
+      runningOperationId = operationId;
       const result = await sftpDeleteDir(
         target.connectionId,
         sftpPathFromKey(prefix),
-        null,
-      );
+        operationId,
+      ).finally(() => {
+        runningOperationId = null;
+      });
       if (result.failed.length === 0) {
         deleted += 1;
         pending = pending.filter(
           (entry) => entry.kind !== "folder" || entry.key !== prefix,
         );
+      } else if (cancelled) {
+        // A folder cut short by Cancel is not a failure. It stays selected
+        // because the server may still hold some of its contents.
+        for (const failure of result.failed) {
+          cancelDetails.push(`${failure.path}: ${failure.error}`);
+        }
       } else {
         // A partly removed folder stays selected: the server may still hold
         // some of its contents.
@@ -580,9 +619,14 @@ async function performSftpDelete(
   } catch (err) {
     if (await reportSftpConnectionLost(err)) return;
     failures.push(friendlyError(err));
+  } finally {
+    dismissToastById(SFTP_DELETE_PROGRESS_TOAST_ID);
   }
 
-  const succeeded = failures.length === 0;
+  // A cancelled run is a success only when Cancel came too late to leave
+  // anything selected.
+  const succeeded =
+    failures.length === 0 && (!cancelled || pending.length === 0);
   let remainingSelection: SelectionEntry[] = pending;
   if (!connectionSnapshotChanged(target)) {
     if (succeeded) clearSelection();
@@ -612,9 +656,27 @@ async function performSftpDelete(
     }
   }
 
+  if (cancelDetails.length > 0) {
+    logActivity(
+      `Delete cancelled detail: ${cancelDetails.join("; ")}`,
+      "warning",
+    );
+  }
   if (succeeded) {
     setStatus(`Deleted ${plural(deleted, "item")}.`, 8000);
     logActivity(`Deleted ${plural(deleted, "item")}.`, "success");
+    return;
+  }
+  if (failures.length === 0) {
+    const cancelMessage = `Delete cancelled. Deleted ${plural(deleted, "item")}; ${remainingSelection.length} left.`;
+    setStatus(cancelMessage, 8000);
+    logActivity(cancelMessage, "warning");
+    showToast(cancelMessage, {
+      type: "warning",
+      duration: 0,
+      actionLabel: "Details",
+      onAction: () => openDrawer("activity"),
+    });
     return;
   }
   const detail = failures.slice(0, 3).join("; ");

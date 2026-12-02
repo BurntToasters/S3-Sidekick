@@ -3,7 +3,7 @@
     "chromium",
     "webkit"
   ],
-  "testCount": 1026,
+  "testCount": 1050,
   "specs": {
     "a01-lock-security.spec.ts": 6,
     "first-run.spec.ts": 4,
@@ -21,12 +21,12 @@
     "ux-deferred-reveal.spec.ts": 8,
     "ux-deferred-settings.spec.ts": 16,
     "ux-deferred-shortcuts.spec.ts": 24,
-    "ux-drawer.spec.ts": 26,
+    "ux-drawer.spec.ts": 34,
     "ux-final-integration.spec.ts": 34,
     "ux-inspector-edits.spec.ts": 34,
     "ux-inspector-palette.spec.ts": 14,
     "ux-inspector-preview.spec.ts": 26,
-    "ux-lock-view.spec.ts": 22,
+    "ux-lock-view.spec.ts": 24,
     "ux-modal-infra.spec.ts": 28,
     "ux-objects.spec.ts": 26,
     "ux-polish.spec.ts": 36,
@@ -36,12 +36,13 @@
     "ux-settings.spec.ts": 46,
     "ux-setup-wizard.spec.ts": 12,
     "ux-sftp-browse.spec.ts": 62,
-    "ux-sftp-connect.spec.ts": 48,
-    "ux-sftp-transfers.spec.ts": 30,
+    "ux-sftp-connect.spec.ts": 52,
+    "ux-sftp-delete-cancel.spec.ts": 6,
+    "ux-sftp-transfers.spec.ts": 34,
     "ux-theme-tokens.spec.ts": 56,
     "ux-toolbar-actions.spec.ts": 16,
     "ux-transfer-engine.spec.ts": 16,
     "ux-visual-tour.spec.ts": 100
   },
-  "titlesSha256": "3d12878109210df9807abca03856472af51f43d1a74c89bbdb8461bbbc8cd311"
+  "titlesSha256": "3550ed0cf563912f765f1deec5d1daac8d5138d999a345fd73ee801d82210036"
 }

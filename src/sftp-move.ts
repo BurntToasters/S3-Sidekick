@@ -32,7 +32,7 @@ export function reportSftpConnectionLost(error: unknown): Promise<boolean> {
 const REPLACEMENT_CHARACTER = "\uFFFD";
 
 export const SFTP_LOSSY_REASON =
-  "Names that are not valid UTF-8 are read-only in this beta.";
+  "Names that are not valid UTF-8 cannot be opened, downloaded or changed.";
 
 /** True when the server's name could not be decoded; the native side marks the same names. */
 export function isSftpNameLossy(name: string): boolean {

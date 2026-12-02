@@ -20,6 +20,7 @@ vi.mock("../connection.ts", () => ({ invokeS3: () => Promise.resolve("") }));
 import { buildObjectMenuItems } from "../app-context-menu.ts";
 import type { ObjectActionContext } from "../object-actions.ts";
 import type { MenuItem } from "../context-menu.ts";
+import { SFTP_LOSSY_REASON } from "../sftp-move.ts";
 
 function selection(
   overrides: Partial<ObjectActionContext> = {},
@@ -243,16 +244,26 @@ describe("object context menu over SFTP", () => {
     expect(s3).toContain("Copy S3 URI");
   });
 
-  it("disables rename, delete and move for a non-UTF-8 selection", () => {
+  it("disables rename, delete, move, download and preview for a non-UTF-8 selection", () => {
     const items = buildObjectMenuItems(
-      sftp({ fileKeys: ["home/demo/bad\uFFFD.txt"], lossySelection: true }),
+      sftp({
+        fileKeys: ["home/demo/bad\uFFFD.txt"],
+        lossySelection: true,
+        canPreviewSingle: true,
+      }),
     );
-    for (const label of ["Rename", "Delete", "Move to\u2026"]) {
+    for (const label of [
+      "Rename",
+      "Delete",
+      "Move to\u2026",
+      "Download",
+      "Preview",
+    ]) {
       const item = actions(items).find(
         (candidate) => candidate.label === label,
       );
       expect(item?.disabled, label).toBe(true);
-      expect(item?.disabledReason).toMatch(/read-only/);
+      expect(item?.disabledReason).toBe(SFTP_LOSSY_REASON);
     }
   });
 });

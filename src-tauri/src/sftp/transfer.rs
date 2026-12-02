@@ -79,6 +79,11 @@ const CHANGED_DURING_DOWNLOAD: &str =
     "The remote file changed during download; nothing was published and the partial copy was discarded";
 
 /// Upload a granted local file to a remote path and return the bytes written.
+///
+/// `allow_mode_change` is an explicit, user-confirmed opt-in for an overwrite whose server refuses
+/// the permission copy. Absent or false, the upload fails closed and keeps the existing file. True
+/// commits the new bytes with the temp file's private mode instead, so the target's permission
+/// bits are not kept.
 #[tauri::command(async)]
 pub(crate) fn sftp_upload(
     app: tauri::AppHandle,
@@ -90,6 +95,8 @@ pub(crate) fn sftp_upload(
     attempt: Option<u32>,
     overwrite: bool,
     bandwidth_limit_mbps: Option<u32>,
+    // Explicit, user-confirmed opt-in; see the doc comment above. Absent keeps the fail-closed default.
+    allow_mode_change: Option<bool>,
 ) -> impl std::future::Future<Output = Result<SftpUploadOutcome, String>> + Send + use<'_> {
     Box::pin(sftp_upload_inner(
         app,
@@ -101,6 +108,7 @@ pub(crate) fn sftp_upload(
         attempt,
         overwrite,
         bandwidth_limit_mbps,
+        allow_mode_change,
     ))
 }
 
@@ -115,6 +123,7 @@ pub(crate) async fn sftp_upload_inner<R: tauri::Runtime>(
     attempt: Option<u32>,
     overwrite: bool,
     bandwidth_limit_mbps: Option<u32>,
+    allow_mode_change: Option<bool>,
 ) -> Result<SftpUploadOutcome, String> {
     let path = validated_path(&path)?;
     // Register before waiting for the storage gate, so a pause or cancel sent during the wait
@@ -141,11 +150,15 @@ pub(crate) async fn sftp_upload_inner<R: tauri::Runtime>(
         normalize_attempt(attempt),
         overwrite,
         clamp_bandwidth_limit_bps(bandwidth_limit_mbps),
+        allow_mode_change.unwrap_or(false),
     )
     .await
 }
 
 /// Upload base64-encoded bytes to a remote path. The bytes are not a local path.
+///
+/// `allow_mode_change` is the same explicit, user-confirmed opt-in as `sftp_upload`: absent or
+/// false, an overwrite whose server refuses the permission copy fails closed.
 #[tauri::command(async)]
 pub(crate) fn sftp_upload_bytes(
     app: tauri::AppHandle,
@@ -156,6 +169,8 @@ pub(crate) fn sftp_upload_bytes(
     transfer_id: u32,
     attempt: Option<u32>,
     overwrite: Option<bool>,
+    // Explicit, user-confirmed opt-in; see the doc comment above. Absent keeps the fail-closed default.
+    allow_mode_change: Option<bool>,
 ) -> impl std::future::Future<Output = Result<SftpUploadOutcome, String>> + Send + use<'_> {
     Box::pin(sftp_upload_bytes_inner(
         app,
@@ -166,6 +181,7 @@ pub(crate) fn sftp_upload_bytes(
         transfer_id,
         attempt,
         overwrite,
+        allow_mode_change,
     ))
 }
 
@@ -179,6 +195,7 @@ pub(crate) async fn sftp_upload_bytes_inner<R: tauri::Runtime>(
     transfer_id: u32,
     attempt: Option<u32>,
     overwrite: Option<bool>,
+    allow_mode_change: Option<bool>,
 ) -> Result<SftpUploadOutcome, String> {
     let path = validated_path(&path)?;
     let registered = require_session(&state, &connection_id, Some(transfer_id))?;
@@ -213,6 +230,7 @@ pub(crate) async fn sftp_upload_bytes_inner<R: tauri::Runtime>(
         normalize_attempt(attempt),
         overwrite.unwrap_or(false),
         0,
+        allow_mode_change.unwrap_or(false),
     )
     .await
 }
@@ -1012,11 +1030,16 @@ fn mode_copy_refused(path: &str, detail: &str) -> String {
 
 /// Give the temp the permission bits of the file it will replace, through the open handle, so
 /// the swap keeps the target's mode. A target that is gone keeps the temp's own mode.
+///
+/// A refused copy fails the upload unless `allow_mode_change` is set. The opt-in commits the new
+/// bytes with the temp's private mode, because the target's bits could not be copied. A lost
+/// session still fails, since the commit cannot be trusted over a dead transport.
 async fn keep_target_mode(
     handle: &SftpHandle,
     context: &str,
     path: &str,
     remote: &RemoteFile,
+    allow_mode_change: bool,
 ) -> Result<(), String> {
     let target = match settle(
         handle,
@@ -1033,13 +1056,20 @@ async fn keep_target_mode(
     let Some(mode) = target.permissions.map(|mode| mode & KEPT_MODE_BITS) else {
         return Ok(());
     };
-    remote
+    let Err(err) = remote
         .set_metadata(FileAttributes {
             permissions: Some(mode),
             ..FileAttributes::empty()
         })
         .await
-        .map_err(|err| mode_copy_refused(path, &map_sftp_error(handle, context, err)))
+    else {
+        return Ok(());
+    };
+    let message = map_sftp_error(handle, context, err);
+    if !allow_mode_change || handle.is_lost() {
+        return Err(mode_copy_refused(path, &message));
+    }
+    Ok(())
 }
 
 /// Make the temp file durable, check its size, and publish it. Any error here leaves the target
@@ -1053,6 +1083,7 @@ async fn finish_upload(
     mut remote: RemoteFile,
     expected: u64,
     overwrite: bool,
+    allow_mode_change: bool,
 ) -> Result<Option<String>, String> {
     if token.is_cancelled() {
         return Err(cancelled_error());
@@ -1062,7 +1093,7 @@ async fn finish_upload(
         .await
         .map_err(|err| map_sftp_error(handle, context, err))?;
     if overwrite {
-        keep_target_mode(handle, context, path, &remote).await?;
+        keep_target_mode(handle, context, path, &remote, allow_mode_change).await?;
     }
     remote
         .sync_all()
@@ -1105,6 +1136,7 @@ async fn upload_stream<S: AsyncRead + Unpin, R: tauri::Runtime>(
     attempt: u32,
     overwrite: bool,
     bandwidth_bps: u64,
+    allow_mode_change: bool,
 ) -> Result<SftpUploadOutcome, String> {
     let handle: &SftpHandle = &registered.handle;
     let token = registered.token();
@@ -1152,7 +1184,15 @@ async fn upload_stream<S: AsyncRead + Unpin, R: tauri::Runtime>(
     let result = match streamed {
         Ok(()) => {
             finish_upload(
-                handle, &token, &context, path, &temp, remote, expected, overwrite,
+                handle,
+                &token,
+                &context,
+                path,
+                &temp,
+                remote,
+                expected,
+                overwrite,
+                allow_mode_change,
             )
             .await
         }

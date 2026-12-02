@@ -7,6 +7,7 @@ import {
   runSftpMove,
   sftpChildNameProblem,
   sftpDeleteConfirmation,
+  SFTP_LOSSY_REASON,
   type SftpMoveItem,
 } from "../sftp-move.ts";
 
@@ -47,7 +48,7 @@ describe("sftpChildNameProblem", () => {
   });
 
   it("refuses a name that holds the replacement character", () => {
-    expect(sftpChildNameProblem("bad�name")).toMatch(/read-only/);
+    expect(sftpChildNameProblem("bad�name")).toBe(SFTP_LOSSY_REASON);
   });
 });
 
@@ -100,8 +101,8 @@ describe("planSftpMove", () => {
   });
 
   it("refuses a non-UTF-8 source, a relative destination, and duplicate names", () => {
-    expect(planSftpMove(["/home/demo/bad�.txt"], "/home").refusal).toMatch(
-      /read-only/,
+    expect(planSftpMove(["/home/demo/bad�.txt"], "/home").refusal).toBe(
+      SFTP_LOSSY_REASON,
     );
     expect(planSftpMove(["/home/demo/a.txt"], "home").refusal).toMatch(
       /valid remote path/,
@@ -272,9 +273,9 @@ describe("sftpDeleteConfirmation", () => {
 
 describe("planSftpMove edge cases", () => {
   it("refuses a destination that holds a non-UTF-8 folder name", () => {
-    expect(
-      planSftpMove(["/home/demo/a.txt"], "/home/bad\uFFFD").refusal,
-    ).toMatch(/read-only/);
+    expect(planSftpMove(["/home/demo/a.txt"], "/home/bad\uFFFD").refusal).toBe(
+      SFTP_LOSSY_REASON,
+    );
   });
 
   it("refuses a source that is not an absolute remote path", () => {

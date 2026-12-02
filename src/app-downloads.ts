@@ -33,7 +33,12 @@ import { getSelectedFileKeys, getSelectedPrefixes } from "./app-selection.ts";
 import { resolveDownloadEntriesWithConflicts } from "./app-conflicts.ts";
 import { sftpListDir, sftpStat } from "./sftp-commands.ts";
 import { sftpPathFromKey, type SftpListResponse } from "./sftp.ts";
-import { isSftpNameLossy, reportSftpConnectionLost } from "./sftp-move.ts";
+import {
+  isSftpNameLossy,
+  reportSftpConnectionLost,
+  SFTP_LOSSY_REASON,
+  sftpLeafName,
+} from "./sftp-move.ts";
 import type { ConflictPolicy } from "./settings-model.ts";
 
 export interface DownloadQueueEntry {
@@ -479,6 +484,16 @@ export async function handleDownload(): Promise<void> {
   // Folders download only on SFTP. An S3 folder selection is not a download.
   const folders = state.protocol === "sftp" ? getSelectedPrefixes() : [];
   if (keys.length === 0 && folders.length === 0) return;
+  // The backend refuses every read of a non-UTF-8 name, so refuse before a save picker opens.
+  if (
+    state.protocol === "sftp" &&
+    [...keys, ...folders].some((key) =>
+      isSftpNameLossy(sftpLeafName(key.replace(/\/$/, ""))),
+    )
+  ) {
+    setStatus(SFTP_LOSSY_REASON, 5000);
+    return;
+  }
   let snap: ConnectionSnapshot;
   try {
     snap = captureConnectionSnapshot();

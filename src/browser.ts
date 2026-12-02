@@ -1558,7 +1558,7 @@ function applySftpRowMarks(
   badge.title = lossy
     ? SFTP_LOSSY_REASON
     : link
-      ? "Symbolic link. Links are shown but not followed in this beta."
+      ? "Symbolic link. Links are shown but not followed."
       : "";
 }
 

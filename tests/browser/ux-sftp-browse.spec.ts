@@ -30,7 +30,8 @@ import {
  *   ACL, metadata), or omits the permissions, owner, size and modified rows.
  * - Preview calls preview_object, or swallows the backend refusal for a link.
  * - Symlink rows are unmarked, or a link opens as a broken view; a non-UTF-8
- *   name keeps its mutating actions enabled.
+ *   name keeps its mutating or reading actions (download, preview, open)
+ *   enabled, or its Properties shows a load error.
  * - Breadcrumbs start at the host instead of "/".
  * - A connection-lost error from a mutation shows the generic error instead of
  *   disconnecting with the reconnect message.
@@ -504,7 +505,10 @@ test.describe("SFTP object actions", () => {
       expect.objectContaining({ paths: [`${HOME}/report.txt`] }),
     ]);
     expect(callsTo(calls, "sftp_delete_dir")).toEqual([
-      expect.objectContaining({ path: `${HOME}/archive`, transferId: null }),
+      expect.objectContaining({
+        path: `${HOME}/archive`,
+        transferId: expect.any(Number),
+      }),
     ]);
     expect(countOf(calls, "delete_objects")).toBe(0);
     expect(countOf(calls, "delete_prefix")).toBe(0);
@@ -602,18 +606,37 @@ test.describe("SFTP object actions", () => {
     await expect(page.locator("#batch-rename")).toBeDisabled();
     await expect(page.locator("#batch-rename")).toHaveAttribute(
       "title",
-      /read-only in this beta/,
+      /cannot be opened, downloaded or changed/,
+    );
+    await expect(page.locator("#batch-download")).toBeDisabled();
+    await expect(page.locator("#batch-download")).toHaveAttribute(
+      "title",
+      /cannot be opened, downloaded or changed/,
     );
     await expect(page.locator("#batch-delete")).toBeDisabled();
     await expect(page.locator("#batch-copy-move")).toBeDisabled();
     await lossy.click({ button: "right" });
     const lossyMenu = page.locator(".context-menu");
-    for (const label of ["Rename", "Delete", "Move to\u2026"]) {
+    for (const label of [
+      "Rename",
+      "Delete",
+      "Move to\u2026",
+      "Download",
+      "Preview",
+    ]) {
       await expect(
         lossyMenu.getByRole("menuitem", { name: label, exact: true }),
       ).toHaveAttribute("aria-disabled", "true");
     }
-    await page.keyboard.press("Escape");
+    await lossyMenu
+      .getByRole("menuitem", { name: "Properties", exact: true })
+      .click();
+    const lossyDetails = page.locator("[data-sftp-details]");
+    await expect(lossyDetails).toBeVisible();
+    await expect(lossyDetails).toContainText(
+      "Names that are not valid UTF-8 cannot be opened, downloaded or changed.",
+    );
+    await expect(page.getByText("Failed to load")).toHaveCount(0);
     await saveSftpArtifact(page, testInfo, "lossy-row-disabled");
   });
 

@@ -427,6 +427,95 @@ test.describe("SFTP transfers", () => {
     await saveSftpArtifact(page, testInfo, "create-only-conflict");
   });
 
+  test("an overwrite the server cannot permission-copy asks before replacing, and Replace goes on", async ({
+    page,
+  }, testInfo) => {
+    await connectSftp(page, {
+      uploadFiles: [{ name: "notes.txt", size: 2048 }],
+    });
+    await page.evaluate((message) => {
+      (
+        window as unknown as {
+          __S3_SFTP_MOCK__: {
+            failNext(command: string, message: string): void;
+          };
+        }
+      ).__S3_SFTP_MOCK__.failNext("sftp_upload", message);
+    }, "The server would not copy the permissions of /home/demo/notes.txt to the upload (refused). The existing file was kept unchanged. Delete the remote file and upload again to replace it.");
+    await chooseUploadMenu(page, "Files");
+
+    await expect(page.locator("#dialog-title")).toHaveText("Transfer conflict");
+    await dialog(page)
+      .getByRole("button", { name: "Replace", exact: true })
+      .click();
+    await expect(page.locator("#dialog-title")).toHaveText(
+      "Replace without copying permissions?",
+    );
+    await expect(page.locator("#dialog-message")).toContainText(
+      "/home/demo/notes.txt",
+    );
+    await expect(page.locator("#dialog-message")).toContainText("0600");
+    await dialog(page)
+      .getByRole("button", { name: "Replace", exact: true })
+      .click();
+
+    await expect
+      .poll(async () => countOf(await readMockCallLog(page), "sftp_upload"))
+      .toBe(2);
+    const uploads = commandCalls(await readMockCallLog(page), "sftp_upload");
+    expect(uploads[0].args).not.toHaveProperty("allowModeChange");
+    expect(uploads[1].args).toMatchObject({
+      overwrite: true,
+      allowModeChange: true,
+    });
+    await showTransferList(page);
+    await expect(
+      page.locator("#transfer-list .transfer-item").first(),
+    ).toContainText("Completed");
+    await saveSftpArtifact(page, testInfo, "mode-copy-replace");
+  });
+
+  test("declining the permission-copy prompt keeps the existing file and fails the row", async ({
+    page,
+  }, testInfo) => {
+    await connectSftp(page, {
+      uploadFiles: [{ name: "notes.txt", size: 2048 }],
+    });
+    await page.evaluate((message) => {
+      (
+        window as unknown as {
+          __S3_SFTP_MOCK__: {
+            failNext(command: string, message: string): void;
+          };
+        }
+      ).__S3_SFTP_MOCK__.failNext("sftp_upload", message);
+    }, "The server would not copy the permissions of /home/demo/notes.txt to the upload (refused). The existing file was kept unchanged. Delete the remote file and upload again to replace it.");
+    await chooseUploadMenu(page, "Files");
+
+    await expect(page.locator("#dialog-title")).toHaveText("Transfer conflict");
+    await dialog(page)
+      .getByRole("button", { name: "Replace", exact: true })
+      .click();
+    await expect(page.locator("#dialog-title")).toHaveText(
+      "Replace without copying permissions?",
+    );
+    await dialog(page)
+      .getByRole("button", { name: "Keep existing", exact: true })
+      .click();
+
+    await showTransferList(page);
+    await expect(
+      page.locator("#transfer-list .transfer-item").first(),
+    ).toContainText("The server would not copy the permissions of");
+    await expect(
+      page.locator("#transfer-list .transfer-item").first(),
+    ).toContainText("Failed");
+    const uploads = commandCalls(await readMockCallLog(page), "sftp_upload");
+    expect(uploads).toHaveLength(1);
+    expect(uploads[0].args).not.toHaveProperty("allowModeChange");
+    await saveSftpArtifact(page, testInfo, "mode-copy-declined");
+  });
+
   test("a folder download skips symlinks and names that are not UTF-8, and says so", async ({
     page,
   }, testInfo) => {

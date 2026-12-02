@@ -18,7 +18,7 @@ COPY sshd/ /etc/ssh/e2e/
 COPY entrypoint.sh /usr/local/bin/e2e-sftp-entrypoint
 RUN chmod 0755 /usr/local/bin/e2e-sftp-entrypoint
 
-# main, rsa, alt, partial, nolink. See sshd/*.conf for what each port exercises.
-EXPOSE 12222 12223 12224 12225 12226
+# main, rsa, alt, partial, nolink, nosetstat. See sshd/*.conf for what each port exercises.
+EXPOSE 12222 12223 12224 12225 12226 12227
 
 ENTRYPOINT ["/usr/local/bin/e2e-sftp-entrypoint"]

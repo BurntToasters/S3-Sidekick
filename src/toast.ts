@@ -17,6 +17,12 @@ export interface ToastOptions {
   onAction?: () => void;
   /** Ordered action buttons, e.g. "Show failed" and "Retry failed". */
   actions?: ToastAction[];
+  /**
+   * Stable identity for a toast the caller later dismisses with
+   * `dismissToastById`. A toast with an id is never merged with a toast that
+   * has a different id, even when the text matches.
+   */
+  id?: string;
 }
 
 const DEFAULT_DURATION: Record<ToastType, number> = {
@@ -44,6 +50,7 @@ const MAX_DEDUP_REFRESHES = 5;
 interface ActiveToast {
   el: HTMLElement;
   key: string;
+  id?: string;
   count: number;
   refreshCount: number;
   countEl: HTMLElement;
@@ -146,6 +153,13 @@ export function dismissToast(el: HTMLElement): void {
   setTimeout(finish, 240);
 }
 
+/** Dismisses the active toast(s) shown with `id`; does nothing if none. */
+export function dismissToastById(id: string): void {
+  for (const toast of active.filter((t) => t.id === id)) {
+    dismissToast(toast.el);
+  }
+}
+
 export interface ClearToastOptions {
   /** Keep sticky (duration 0) toasts mounted; transient toasts still leave. */
   preserveSticky?: boolean;
@@ -186,7 +200,14 @@ export function showToast(message: string, options: ToastOptions = {}): void {
   // Actions are part of the identity: "Retry" and "Show failed" on the same
   // message are different user choices and must not be merged.
   const actionSignature = JSON.stringify(actions.map((action) => action.label));
-  const key = `${type}:${message}:${actionSignature}`;
+  // The id is part of the identity so a progress toast is never folded into,
+  // or folded with, a toast that merely shares its text.
+  const key = JSON.stringify([
+    type,
+    message,
+    actionSignature,
+    options.id ?? null,
+  ]);
 
   // Collapse repeats of the same message instead of stacking duplicates.
   const existing = active.find((t) => t.key === key);
@@ -255,6 +276,7 @@ export function showToast(message: string, options: ToastOptions = {}): void {
   const toast: ActiveToast = {
     el,
     key,
+    id: options.id,
     count: 1,
     refreshCount: 0,
     countEl,

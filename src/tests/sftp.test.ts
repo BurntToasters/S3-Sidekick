@@ -4,6 +4,7 @@ import {
   formatSftpEndpoint,
   isSftpAlreadyExists,
   isSftpConnectionLost,
+  isSftpModeCopyRefused,
   isSftpRemotePath,
   isSftpSettings,
   isValidSftpEndpoint,
@@ -30,6 +31,7 @@ import {
   sftpVirtualBucket,
   SFTP_ALREADY_EXISTS,
   SFTP_CONNECTION_LOST,
+  SFTP_MODE_COPY_REFUSED,
   type SftpEntry,
   type SftpListResponse,
 } from "../sftp.ts";
@@ -521,6 +523,23 @@ describe("SFTP wire guards for filesystem results", () => {
     expect(rust).toContain(
       `ALREADY_EXISTS_PREFIX: &str = "${SFTP_ALREADY_EXISTS}";`,
     );
+  });
+
+  it("treats only the native mode-copy refusal prefix as a permissions refusal", () => {
+    const refusal = `${SFTP_MODE_COPY_REFUSED}/docs/a.txt to the upload (refused).`;
+    expect(isSftpModeCopyRefused(refusal)).toBe(true);
+    expect(
+      isSftpModeCopyRefused(
+        "Upload failed: the server would not copy the permissions of /docs/a.txt",
+      ),
+    ).toBe(false);
+    expect(
+      isSftpModeCopyRefused("Remote path already exists: /docs/a.txt"),
+    ).toBe(false);
+    expect(isSftpModeCopyRefused("")).toBe(false);
+    // The Rust side builds the refusal from the same text.
+    const rust = readFileSync("src-tauri/src/sftp/transfer.rs", "utf8");
+    expect(rust).toContain(`"${SFTP_MODE_COPY_REFUSED}{} to the upload`);
   });
 
   it("reads an upload outcome and its optional cleanup warning", () => {
