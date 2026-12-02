@@ -17,33 +17,25 @@
 
 ### ℹ️ Enjoying S3 Sidekick? Consider [❤️ Supporting Me! ❤️](https://rosie.run/support)
 
-## Changes in `v0.13.0-beta.2:`
+## Changes in `v0.13.0:`
 
-- **New connection button:** The top bar has a **+** button beside the connection switcher again (it was lost in 0.12.0). It starts a new connection the same way as **New…** in the switcher menu: it asks first when transfers are running, disconnects, and opens a blank connection form. The app still holds one connection at a time.
-- **Switcher while connecting:** **+** and **New…** are disabled while a connection or a connection test is in progress, so they can no longer clear the form under a running attempt.
-- **Lock now from the switcher:** **Lock now** in the connection switcher now runs the same steps as **Lock now** in Settings, so it also closes dialogs, the preview, and the inspector, cancels an open saved-connection edit, and hides revealed secrets.
+- **SFTP:** Connect to an SFTP server with a password, a private key, or keyboard-interactive sign-in. Browse, upload, download with resume, rename and move, delete, and preview files. The first connection asks you to trust the server's host key, which is saved with the connection; a changed key is refused until you choose **Reset host key** for that connection. The trust dialog shows the SHA-256 fingerprint on one line and has a **Copy fingerprint** button.
+- **SFTP connect:** The key picker opens in your `~/.ssh` folder when it exists, and the passphrase field has a **Show** toggle. Resolved addresses are tried in order within one 10 second TCP budget, and a refused address moves on at once, so a dual-stack host whose first address does not answer still connects. When the server does not accept the sign-in method you chose, the error names the methods it does accept, and focus moves to the field that fixes the error.
+- **SFTP browsing:** The path bar accepts absolute remote paths such as `/var/log`, `sftp://host/path`, and `host/path` for the connected host; `.` and `..` are refused. The sidebar, menus, and messages use server and folder wording. The command palette has **Go to path** and **Go to home folder**. Rows show **Link** and **Non-UTF-8** badges. If the remembered folder is missing or cannot be opened on reconnect, the app opens your home folder and says so.
+- **SFTP downloads:** Folders can be downloaded from the selection bar and the row menu. Each folder queues the files directly inside it, one level deep; subfolders, links, and names that are not valid UTF-8 are listed as skipped.
+- **SFTP folder delete:** Deleting folders shows a **Deleting N folders…** notice with a **Cancel** button. A cancelled folder keeps whatever was not yet removed and stays selected.
+- **SFTP overwrites:** A replaced file keeps the old file's permissions. If the server refuses to copy them, the existing file is kept and the app asks whether to replace it anyway; the new file is then readable and writable only by your login. The choice covers the other replaces queued on that connection at the same time.
+- **SFTP previews:** A remote file's type comes from its extension. Common text, config, log, and source extensions (such as `.md`, `.yml`, `.toml`, `.sh`, `.rs`, and `.sql`) preview as text. A file with no extension or an unknown one, such as `README` or `.bashrc`, previews as text only when its first 1 MiB is valid UTF-8 without NUL bytes.
+- **SFTP limits:** RSA host and user keys, SSH agent, and PuTTY `.ppk` keys are not supported. Transfers have no end-to-end checksum, replacing a file is not atomic (a replaced file keeps its permissions but not its owner), and symbolic links are shown but not followed or replaced by an upload. File names that are not valid UTF-8 are listed but cannot be opened, downloaded, or changed. Imported private keys are saved inside the connection and follow vault encryption, so they are stored in plain text when encryption is off. Settings > Security lists the full set.
+- **New connection button:** The top bar has a **+** button beside the connection switcher again (it was lost in 0.12.0). It starts a new connection the same way as **New…** in the switcher menu: it asks first when transfers are running, disconnects, and opens a blank connection form. **+** and **New…** are disabled while a connection or a connection test is in progress.
+- **Lock now from the switcher:** **Lock now** in the connection switcher now runs the same steps as **Lock now** in Settings, so it also closes dialogs, the preview, and the inspector, cancels an open saved-connection edit, and hides revealed secrets. App shortcuts no longer run behind the lock view.
 - **Error reporting:** An action that fails in the background now shows the error in the status bar and the activity log instead of failing silently. Switcher actions name the action that failed.
-- **Dependencies:** tokio is updated to 1.53.3 for RUSTSEC-2026-0386.
-
-## Changes in `v0.13.0-beta.1:`
-
-- **SFTP (beta):** Connect to an SFTP server with a password, a private key, or keyboard-interactive sign-in. Browse, upload, download with resume, rename and move, delete, and preview files. The first connection asks you to trust the server's host key, which is saved with the connection; a changed key is refused until you reset it.
-- **SFTP limits:** RSA host and user keys, SSH agent, and PuTTY `.ppk` keys are not supported. Transfers have no end-to-end checksum, replacing a file is not atomic (a replaced file keeps its permissions but not its owner), and symbolic links are shown but not followed or replaced by an upload. Imported private keys are saved inside the connection and follow vault encryption, so they are stored in plain text when encryption is off. Settings > Security lists the full set.
-- **SFTP previews:** A remote file's type comes from its extension. Common text, config, log, and source extensions (such as `.md`, `.yml`, `.toml`, `.sh`, `.rs`, and `.sql`) preview as text. A file with no extension or an unknown one, such as `README` or `.bashrc`, previews as text only when its first 1 MiB is valid UTF-8 without NUL bytes. Known binary extensions are never tested this way.
-- **SFTP connect:** Resolved addresses are tried in order within one 10 second TCP budget, and each address gets an equal share of it. A refused address moves on at once, so a dual-stack host whose first address does not answer now connects.
-- **SFTP sign-in errors:** When the server does not accept the method you chose, the error names the methods it does accept.
-- **SFTP overwrites:** If the server refuses to copy the existing file's permissions to an upload, the upload fails, the existing file is kept unchanged, and the message says to delete the remote file and upload again.
-- **SFTP browsing:** The path bar accepts absolute remote paths such as `/var/log`, `sftp://host/path`, and `host/path` for the connected host; `.` and `..` are refused. The sidebar, menus, and messages use server and folder wording. The command palette has **Go to path** and **Go to home folder**. Rows show **Link** and **Non-UTF-8** badges.
-- **SFTP reconnect:** If the remembered folder is missing or cannot be opened, the app opens your home folder and says that the folder is no longer available. A lost connection still reports as lost.
-- **SFTP host key trust:** The trust dialog has a **Copy fingerprint** button, and its confirm button reads **Trust and test** during **Test connection**.
-- **SFTP passphrase:** The passphrase field has a **Show** toggle.
-- **SFTP saved connections:** The SFTP details in the saved-connection editor are laid out as a label and value grid.
-- **SFTP focus:** After a failed connect, focus moves to the field that fixes the error, such as the passphrase, password, or host field.
-- **SFTP paths:** Transfer rows show remote paths with a leading slash. Conflict and queue messages do too.
-- **SFTP downloads:** A selection of only folders can be downloaded on SFTP, from the selection bar and the row menu. Each folder queues the files directly inside it, one level deep.
+- **Activity drawer:** The Activity panel opens at its newest entry and keeps following new entries while you are at the bottom, including entries written while it was hidden. Opening the drawer no longer makes the layout bounce.
+- **Notifications:** A repeated notification no longer replays its entrance animation or takes focus from a button you are using in it.
 - **Move on AWS-hosted endpoints:** Only Amazon S3 hostnames get AWS move and create-only behavior. An endpoint on another `amazonaws.com` host (an EC2 instance, a load balancer, API Gateway, S3 on Outposts, Object Lambda, access points or Express One Zone) is treated as a generic S3-compatible server, so Move is off and overwrite protection asks first.
 - **Opening links and folders:** Opening a link, a folder, or a finished download's folder no longer freezes the window on Linux while the browser or file manager stays open.
-- **Settings > Security:** A new note says what encryption does not cover: connection names, endpoints, last locations and recent folders stay in unencrypted web storage, survive a lock, and are deleted by a factory reset. The transfer queue is no longer copied into web storage before the backend queue loads.
+- **Settings > Security:** A new note says what encryption does not cover: connection names, endpoints, last locations and recent folders stay in unencrypted web storage, survive a lock, and are deleted by a factory reset. The transfer queue is no longer copied into web storage.
+- **Dependencies:** tokio is updated to 1.53.3 for RUSTSEC-2026-0386.
 
 ## Changes in `v0.12.0:`
 
