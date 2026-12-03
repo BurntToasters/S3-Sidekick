@@ -3,7 +3,7 @@
     "chromium",
     "webkit"
   ],
-  "testCount": 1050,
+  "testCount": 1054,
   "specs": {
     "a01-lock-security.spec.ts": 6,
     "first-run.spec.ts": 4,
@@ -37,12 +37,12 @@
     "ux-setup-wizard.spec.ts": 12,
     "ux-sftp-browse.spec.ts": 62,
     "ux-sftp-connect.spec.ts": 52,
-    "ux-sftp-delete-cancel.spec.ts": 6,
-    "ux-sftp-transfers.spec.ts": 34,
+    "ux-sftp-delete-cancel.spec.ts": 8,
+    "ux-sftp-transfers.spec.ts": 36,
     "ux-theme-tokens.spec.ts": 56,
     "ux-toolbar-actions.spec.ts": 16,
     "ux-transfer-engine.spec.ts": 16,
     "ux-visual-tour.spec.ts": 100
   },
-  "titlesSha256": "3550ed0cf563912f765f1deec5d1daac8d5138d999a345fd73ee801d82210036"
+  "titlesSha256": "ce843e8df78f8eb5bd571e6cd58f21993554461c2109f96d67cc19842ead3319"
 }

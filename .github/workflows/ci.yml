@@ -3,7 +3,7 @@ name: CI
 on:
   push:
   pull_request:
-    branches: [main, beta, next-0.12.0]
+    branches: [main, beta] # CI Only runs on main and beta branches.
   schedule:
     # Weekly re-audit catches advisories published against unchanged pins.
     - cron: "17 6 * * 1"

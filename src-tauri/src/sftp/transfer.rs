@@ -17,6 +17,9 @@
 //! - An overwrite loosens or drops the target's permissions, or exposes the new bytes while they
 //!   upload. The temp is created at 0600 and given the target's permission bits before the swap.
 //! - An overwrite replaces a symlink with a regular file. A symlink target is refused.
+//! - A session lost during the permission copy reads as a refused copy, so the webview asks to
+//!   replace without permissions instead of parking the row for a reconnect. The lost-connection
+//!   message is returned unchanged.
 
 //! - A cancelled or dead transport reports success. Streaming races the cancel token. Finalization
 //!   does not, so a cancel before the commit never publishes and a commit is never reported as
@@ -1066,7 +1069,22 @@ async fn keep_target_mode(
         return Ok(());
     };
     let message = map_sftp_error(handle, context, err);
-    if !allow_mode_change || handle.is_lost() {
+    mode_copy_outcome(path, message, handle.is_lost(), allow_mode_change)
+}
+
+/// Outcome of a permission copy the server refused. A lost session keeps the lost-connection
+/// message, which the webview recognises by its prefix. Otherwise the copy fails unless the user
+/// agreed to replace without it.
+fn mode_copy_outcome(
+    path: &str,
+    message: String,
+    lost: bool,
+    allow_mode_change: bool,
+) -> Result<(), String> {
+    if lost {
+        return Err(message);
+    }
+    if !allow_mode_change {
         return Err(mode_copy_refused(path, &message));
     }
     Ok(())
@@ -2024,6 +2042,35 @@ mod tests {
             "The server would not copy the permissions of /home/u/report.txt to the upload \
              (permission denied). The existing file was kept unchanged. Delete the remote \
              file and upload again to replace it."
+        );
+    }
+
+    #[test]
+    fn a_lost_session_during_the_mode_copy_keeps_the_lost_connection_message() {
+        let lost = "SFTP connection lost: upload /home/u/report.txt";
+        for allow_mode_change in [false, true] {
+            assert_eq!(
+                mode_copy_outcome(
+                    "/home/u/report.txt",
+                    lost.to_string(),
+                    true,
+                    allow_mode_change
+                ),
+                Err(lost.to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn a_refused_mode_copy_fails_without_consent_and_goes_on_with_it() {
+        let detail = "upload /home/u/report.txt: permission denied";
+        assert_eq!(
+            mode_copy_outcome("/home/u/report.txt", detail.to_string(), false, false),
+            Err(mode_copy_refused("/home/u/report.txt", detail))
+        );
+        assert_eq!(
+            mode_copy_outcome("/home/u/report.txt", detail.to_string(), false, true),
+            Ok(())
         );
     }
 }

@@ -23,6 +23,10 @@ import {
  *   running, or the folder call never settles after cancel.
  * - A cancelled run deletes the folder anyway, drops it from the selection, or
  *   reports it as a generic failure instead of "Delete cancelled".
+ * - A cancel that lands before the native side deletes anything (during the
+ *   lease wait or the pre-delete walk) rejects the call with "Transfer
+ *   cancelled" instead of returning a result, and the run reports that as
+ *   "Delete failed".
  * - Folders not yet started after Cancel still reach sftp_delete_dir.
  * - The progress toast outlives success, cancel or a lost connection.
  * - A file-only delete shows the folder progress toast.
@@ -210,6 +214,44 @@ test.describe("SFTP folder delete cancel", () => {
         transferId: (deleteDirs[0] as { transferId: number }).transferId,
       }),
     ]);
+  });
+
+  test("cancelling during the pre-delete walk reports the cancel, not a failure", async ({
+    page,
+  }, testInfo) => {
+    await connectSftp(page, { holdDeletes: true, deleteCancelPhase: "walk" });
+    await selectOnly(page, folderRow(page, "archive"));
+    await folderRow(page, "photos").locator(".row-check").check();
+
+    await page.locator("#batch-delete").click();
+    await expect(dialogMessage(page)).toContainText(
+      "Delete 2 folders and everything inside them?",
+    );
+    await page.locator("#dialog-ok").click();
+
+    const progress = progressToast(page, "Deleting 2 folders…");
+    await expect(progress).toBeVisible();
+    await expect
+      .poll(async () => countOf(await readMockCallLog(page), "sftp_delete_dir"))
+      .toBe(1);
+
+    await progress.getByRole("button", { name: "Cancel", exact: true }).click();
+
+    await expect(progress).toHaveCount(0);
+    await expect(
+      page.locator(".toast--warning").filter({ hasText: "Delete cancelled" }),
+    ).toBeVisible();
+    await expect(page.locator(".toast--error")).toHaveCount(0);
+    await expect(
+      page.locator(".toast").filter({ hasText: "Delete failed" }),
+    ).toHaveCount(0);
+    await expect(folderRow(page, "archive")).toHaveCount(1);
+    await expect(folderRow(page, "photos")).toHaveCount(1);
+
+    await saveDeleteArtifact(page, testInfo, "cancel-during-walk");
+    const calls = await readMockCallLog(page);
+    expect(countOf(calls, "sftp_delete_dir")).toBe(1);
+    expect(countOf(calls, "cancel_transfer")).toBe(1);
   });
 
   test("releasing a held folder delete removes the folder and clears the progress toast", async ({

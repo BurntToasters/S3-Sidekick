@@ -27,6 +27,9 @@
  *   folders with the S3 wording.
  * - An SFTP transfer row shows its remote path without the leading slash
  *   (`home/demo/x` instead of `/home/demo/x`).
+ * - An overwrite that was already uploading when the user agreed to replace
+ *   without copying permissions is refused afterwards and fails, although
+ *   the prompt says the choice covers the other replaces queued now.
  */
 import { expect, test, type Page, type TestInfo } from "@playwright/test";
 import { commandCalls, countOf, saveArtifact } from "./helpers";
@@ -35,6 +38,7 @@ import {
   createSftpPathAfterNextExists,
   installLayoutTauriMock,
   readMockCallLog,
+  releaseMockSftpTransfer,
   releaseMockSftpTransfers,
   type LayoutMockOptions,
   type MockCall,
@@ -473,6 +477,97 @@ test.describe("SFTP transfers", () => {
       page.locator("#transfer-list .transfer-item").first(),
     ).toContainText("Completed");
     await saveSftpArtifact(page, testInfo, "mode-copy-replace");
+  });
+
+  test("agreeing to replace without permission copy also covers an overwrite already uploading", async ({
+    page,
+  }, testInfo) => {
+    const notes = `${HOME}/notes.txt`;
+    const report = `${HOME}/report.txt`;
+    const refusal = (path: string) =>
+      `The server would not copy the permissions of ${path} to the upload (refused). The existing file was kept unchanged. Delete the remote file and upload again to replace it.`;
+    await openSftp(
+      page,
+      {
+        ...sftpOptions({
+          uploadFiles: [
+            { name: "notes.txt", size: 2048 },
+            { name: "report.txt", size: 2048 },
+          ],
+          holdTransfers: true,
+        }),
+        files: [
+          ...seedFiles(),
+          {
+            path: report,
+            text: "Quarterly report",
+            permissions: 0o640,
+            owner: "demo",
+            group: "demo",
+          },
+        ],
+      },
+      { settings: { conflictPolicy: "replace", maxConcurrentTransfers: 2 } },
+    );
+    await signInSftp(page);
+    await page.evaluate(
+      (messages) => {
+        const mock = (
+          window as unknown as {
+            __S3_SFTP_MOCK__: {
+              failNext(command: string, message: string): void;
+            };
+          }
+        ).__S3_SFTP_MOCK__;
+        for (const message of messages) mock.failNext("sftp_upload", message);
+      },
+      [refusal(notes), refusal(report)],
+    );
+    await chooseUploadMenu(page, "Files");
+
+    // Both overwrites start before anyone has agreed, so neither carries the flag.
+    await expect
+      .poll(async () => countOf(await readMockCallLog(page), "sftp_upload"))
+      .toBe(2);
+    expect(await releaseMockSftpTransfer(page, notes)).toBe(true);
+    await expect(page.locator("#dialog-title")).toHaveText(
+      "Replace without copying permissions?",
+    );
+    await expect(page.locator("#dialog-message")).toContainText(notes);
+    await dialog(page)
+      .getByRole("button", { name: "Replace", exact: true })
+      .click();
+    await expect
+      .poll(async () => countOf(await readMockCallLog(page), "sftp_upload"))
+      .toBe(3);
+
+    // The refusal for the upload already in flight arrives after the consent.
+    expect(await releaseMockSftpTransfer(page, report)).toBe(true);
+    await expect
+      .poll(async () => countOf(await readMockCallLog(page), "sftp_upload"))
+      .toBe(4);
+    await expect(dialog(page)).toBeHidden();
+    await releaseMockSftpTransfers(page);
+
+    await showTransferList(page);
+    const rows = page.locator("#transfer-list .transfer-item");
+    await expect(rows).toHaveCount(2);
+    await expect(rows.filter({ hasText: "Completed" })).toHaveCount(2);
+    await expect(rows.filter({ hasText: "Failed" })).toHaveCount(0);
+
+    await saveSftpArtifact(page, testInfo, "mode-copy-consent-in-flight");
+    const uploads = commandCalls(await readMockCallLog(page), "sftp_upload");
+    const uploadsOf = (path: string) =>
+      uploads.filter((call) => (call.args as { path: string }).path === path);
+    for (const path of [notes, report]) {
+      const [first, second] = uploadsOf(path);
+      expect(uploadsOf(path)).toHaveLength(2);
+      expect(first.args).not.toHaveProperty("allowModeChange");
+      expect(second.args).toMatchObject({
+        overwrite: true,
+        allowModeChange: true,
+      });
+    }
   });
 
   test("declining the permission-copy prompt keeps the existing file and fails the row", async ({

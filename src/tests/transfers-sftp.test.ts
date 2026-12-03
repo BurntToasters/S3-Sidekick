@@ -614,6 +614,64 @@ describe("SFTP overwrite without permission copy", () => {
     expect(modePrompts).toHaveLength(1);
   });
 
+  it("covers an upload already in flight when the user accepted", async () => {
+    // b.txt starts before the prompt for a.txt, so its first attempt carries
+    // no flag. Its refusal arrives only after the user has accepted.
+    let releaseB: () => void = () => undefined;
+    const bHeld = new Promise<void>((resolve) => {
+      releaseB = resolve;
+    });
+    mockInvoke.mockImplementation(async (cmd, payload) => {
+      if (cmd === "load_transfer_manifest") return EMPTY_HYDRATION;
+      if (cmd === "transfer_checkpoint_gc") return 0;
+      if (cmd === "sftp_exists") return true;
+      if (cmd === "sftp_create_dir") return null;
+      if (cmd === "sftp_upload") {
+        const args = payload as Record<string, unknown>;
+        if (args.overwrite === true && args.allowModeChange !== true) {
+          if (args.uploadToken === "upload-token-b") await bHeld;
+          throw new Error(MODE_REFUSAL);
+        }
+        if (args.uploadToken === "upload-token-a") releaseB();
+        return { bytes_written: 2048, warning: null };
+      }
+      if (cmd === "save_transfer_manifest") return null;
+      return undefined;
+    });
+    answerPrompts({ [MODE_PROMPT_TITLE]: true });
+    const { transfers, state } = await loadModules();
+    state.currentSettings.conflictPolicy = "replace";
+    state.currentSettings.maxConcurrentTransfers = 2;
+    await transfers.initTransferQueueUI();
+    transfers.enqueuePaths(
+      [
+        { path: "/local/a.txt", token: "upload-token-a", size: 2048 },
+        { path: "/local/b.txt", token: "upload-token-b", size: 2048 },
+      ],
+      "docs/",
+      target("sftp"),
+    );
+    await vi.waitFor(() => expect(argsFor("sftp_upload")).toHaveLength(4));
+    await settleQueue();
+
+    const uploadsOfB = argsFor("sftp_upload").filter(
+      (args) => args.uploadToken === "upload-token-b",
+    );
+    expect(uploadsOfB).toHaveLength(2);
+    expect(uploadsOfB[0]).not.toHaveProperty("allowModeChange");
+    expect(uploadsOfB[1]).toMatchObject({
+      overwrite: true,
+      allowModeChange: true,
+    });
+    const modePrompts = mockShowConfirm.mock.calls.filter(
+      ([title]) => title === MODE_PROMPT_TITLE,
+    );
+    expect(modePrompts).toHaveLength(1);
+    expect(activityText()).not.toContain(
+      "The server would not copy the permissions of",
+    );
+  });
+
   it("never sends the flag on a create-only upload", async () => {
     // a.txt exists and is replaced after the user accepts; b.txt is new.
     serverWithoutSetstat((path) => path === "/docs/a.txt");

@@ -200,7 +200,8 @@ export interface MockSftpTransfers {
   };
   /**
    * Hold each `sftp_upload`, `sftp_upload_bytes` and `sftp_download` until
-   * `releaseMockSftpTransfers` runs. A `cancel_transfer` for a held command
+   * `releaseMockSftpTransfers` (all) or `releaseMockSftpTransfer` (one path)
+   * runs. A `cancel_transfer` for a held command
    * rejects it with "Transfer cancelled", as the native registry does.
    */
   holdTransfers?: boolean;
@@ -210,6 +211,13 @@ export interface MockSftpTransfers {
    * "Transfer cancelled" and leaves the folder in place, as the native walk does.
    */
   holdDeletes?: boolean;
+  /**
+   * Where a cancelled held delete stops. "delete" (the default) resolves with
+   * a `failed` entry, as the native side does once it has started deleting.
+   * "walk" rejects with "Transfer cancelled", as the native side does when the
+   * cancel arrives before the first entry is removed.
+   */
+  deleteCancelPhase?: "delete" | "walk";
 }
 
 /** Server key and fingerprint the mock presents, shared with the specs. */
@@ -1005,7 +1013,8 @@ function installSftpBridge(init: SftpBridgeInit): void {
     number,
     (outcome: "cancelled" | "released") => void
   >();
-  const transferReleases: Array<() => void> = [];
+  // Release hooks of held commands, in the order they started.
+  const transferReleases: Array<{ path: string; release: () => void }> = [];
   // Held connects, ended only by sftp_connect_cancel_pending.
   const heldConnects: Array<(reason: Error) => void> = [];
 
@@ -1584,9 +1593,10 @@ function installSftpBridge(init: SftpBridgeInit): void {
         command === "sftp_download")
     ) {
       const transferId = Number(payload.transferId);
+      const path = String(payload.path ?? "");
       const held = new Promise<void>((resolve, reject) => {
         runningTransfers.set(transferId, reject);
-        transferReleases.push(resolve);
+        transferReleases.push({ path, release: resolve });
       });
       try {
         await held;
@@ -1599,9 +1609,12 @@ function installSftpBridge(init: SftpBridgeInit): void {
       const path = String(payload.path ?? "");
       const outcome = await new Promise<"cancelled" | "released">((resolve) => {
         runningDeletes.set(transferId, resolve);
-        transferReleases.push(() => resolve("released"));
+        transferReleases.push({ path, release: () => resolve("released") });
       });
       runningDeletes.delete(transferId);
+      if (outcome === "cancelled" && transfers.deleteCancelPhase === "walk") {
+        throw new Error("Transfer cancelled");
+      }
       if (outcome === "cancelled") {
         return {
           deleted: [],
@@ -1619,11 +1632,21 @@ function installSftpBridge(init: SftpBridgeInit): void {
   };
   (
     window as unknown as {
-      __S3_SFTP_TRANSFERS__: { release(): void };
+      __S3_SFTP_TRANSFERS__: {
+        release(): void;
+        releasePath(path: string): boolean;
+      };
     }
   ).__S3_SFTP_TRANSFERS__ = {
     release(): void {
-      for (const release of transferReleases.splice(0)) release();
+      for (const held of transferReleases.splice(0)) held.release();
+    },
+    releasePath(path: string): boolean {
+      const index = transferReleases.findIndex((held) => held.path === path);
+      if (index < 0) return false;
+      const [held] = transferReleases.splice(index, 1);
+      held.release();
+      return true;
     },
   };
 }
@@ -1637,6 +1660,25 @@ export async function releaseMockSftpTransfers(page: Page): Promise<void> {
       }
     ).__S3_SFTP_TRANSFERS__?.release();
   });
+}
+
+/**
+ * Let the oldest held SFTP command for `path` run, leaving the others held.
+ * Resolves false when no command for `path` is held.
+ */
+export async function releaseMockSftpTransfer(
+  page: Page,
+  path: string,
+): Promise<boolean> {
+  return page.evaluate(
+    (target) =>
+      (
+        window as unknown as {
+          __S3_SFTP_TRANSFERS__?: { releasePath(path: string): boolean };
+        }
+      ).__S3_SFTP_TRANSFERS__?.releasePath(target) ?? false,
+    path,
+  );
 }
 
 /** Make the next `sftp_exists` for `path` miss, and create the file right after it. */

@@ -3896,10 +3896,11 @@ async function runItemWithRetry(item: TransferItem): Promise<boolean> {
             outcome.overwrite &&
             isSftpTransfer(item) &&
             item.operation === "upload" &&
-            isSftpModeCopyRefused(normalizeError(err)) &&
-            !modeChangeAuthorizedConnections.has(connectionId)
+            isSftpModeCopyRefused(normalizeError(err))
           ) {
             // The server cannot copy the old permissions. Keep the file unless the user agrees.
+            // An upload that started before the user agreed carried no flag;
+            // the earlier consent covers it, and the helper returns at once.
             const agreed = await withConflictPromptLock(() =>
               confirmModeChangeReplace(item, connectionId),
             );

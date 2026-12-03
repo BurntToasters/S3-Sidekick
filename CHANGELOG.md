@@ -1,12 +1,13 @@
-> [!NOTE]
+<!-- > [!NOTE]
 > 🅱️ This is a beta build.
+-->
 
 # ⬇️ Downloads
 
 | <img height="20" src="https://github.com/user-attachments/assets/340d360e-79b1-4c70-bfab-d944085f75df" /> Windows                                                                                                                                | <img height="20" src="https://github.com/user-attachments/assets/42d7e887-4616-4e8c-b1d3-e44e01340f8c" /> macOS          | <img height="20" src="https://github.com/user-attachments/assets/e0cc4f33-4516-408b-9c5c-be71a3ac316b" /> Linux                                                                                                                                                      |
 | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **EXE:** [x64](https://github.com/BurntToasters/S3-Sidekick/releases/download/v0.13.0-beta.2/S3-Sidekick-Windows-x64.exe) / [arm64](https://github.com/BurntToasters/S3-Sidekick/releases/download/v0.13.0-beta.2/S3-Sidekick-Windows-arm64.exe) | **[Universal DMG](https://github.com/BurntToasters/S3-Sidekick/releases/download/v0.13.0-beta.2/S3-Sidekick-macOS.dmg)** | **AppImage:** [x64](https://github.com/BurntToasters/S3-Sidekick/releases/download/v0.13.0-beta.2/S3-Sidekick-Linux-x64.AppImage) <!-- / [arm64](https://github.com/BurntToasters/S3-Sidekick/releases/download/v0.13.0-beta.2/S3-Sidekick-Linux-arm64.AppImage) --> |
-| <!-- <div align="center"><a href="https://apps.microsoft.com/detail/9pkgd6lkcl5j?referrer=appbadge&mode=full"><img src="https://get.microsoft.com/images/en-us%20light.svg" width="150"/></a></div> -->                                          | **[Universal ZIP](https://github.com/BurntToasters/S3-Sidekick/releases/download/v0.13.0-beta.2/S3-Sidekick-macOS.zip)** | **Flatpak:** [x64](https://github.com/BurntToasters/S3-Sidekick/releases/download/v0.13.0-beta.2/S3-Sidekick-Linux-x64.flatpak) <!-- / [arm64](https://github.com/BurntToasters/S3-Sidekick/releases/download/v0.13.0-beta.2/S3-Sidekick-Linux-arm64.flatpak) -->    |
+| **EXE:** [x64](https://github.com/BurntToasters/S3-Sidekick/releases/download/v0.13.0/S3-Sidekick-Windows-x64.exe) / [arm64](https://github.com/BurntToasters/S3-Sidekick/releases/download/v0.13.0/S3-Sidekick-Windows-arm64.exe) | **[Universal DMG](https://github.com/BurntToasters/S3-Sidekick/releases/download/v0.13.0/S3-Sidekick-macOS.dmg)** | **AppImage:** [x64](https://github.com/BurntToasters/S3-Sidekick/releases/download/v0.13.0/S3-Sidekick-Linux-x64.AppImage) <!-- / [arm64](https://github.com/BurntToasters/S3-Sidekick/releases/download/v0.13.0/S3-Sidekick-Linux-arm64.AppImage) --> |
+| <!-- <div align="center"><a href="https://apps.microsoft.com/detail/9pkgd6lkcl5j?referrer=appbadge&mode=full"><img src="https://get.microsoft.com/images/en-us%20light.svg" width="150"/></a></div> -->                                          | **[Universal ZIP](https://github.com/BurntToasters/S3-Sidekick/releases/download/v0.13.0/S3-Sidekick-macOS.zip)** | **Flatpak:** [x64](https://github.com/BurntToasters/S3-Sidekick/releases/download/v0.13.0/S3-Sidekick-Linux-x64.flatpak) <!-- / [arm64](https://github.com/BurntToasters/S3-Sidekick/releases/download/v0.13.0/S3-Sidekick-Linux-arm64.flatpak) -->    |
 
 > [!IMPORTANT]
 > The `.sig` files in this repo are NOT normal gpg signatures — they are for Tauri V2's updater to verify the integrity of updates before downloading and installing.
@@ -35,7 +36,7 @@
 - **Move on AWS-hosted endpoints:** Only Amazon S3 hostnames get AWS move and create-only behavior. An endpoint on another `amazonaws.com` host (an EC2 instance, a load balancer, API Gateway, S3 on Outposts, Object Lambda, access points or Express One Zone) is treated as a generic S3-compatible server, so Move is off and overwrite protection asks first.
 - **Opening links and folders:** Opening a link, a folder, or a finished download's folder no longer freezes the window on Linux while the browser or file manager stays open.
 - **Settings > Security:** A new note says what encryption does not cover: connection names, endpoints, last locations and recent folders stay in unencrypted web storage, survive a lock, and are deleted by a factory reset. The transfer queue is no longer copied into web storage.
-- **Dependencies:** tokio is updated to 1.53.3 for RUSTSEC-2026-0386.
+- **Dependencies:** tokio is updated to 1.53.3 for RUSTSEC-2026-0386, `curve25519-dalek` to 5.1.0 for RUSTSEC-2026-0620, `url` to 2.5.9 for RUSTSEC-2026-0592, and `cookie` to 0.18.3 for RUSTSEC-2026-0594.
 
 ## Changes in `v0.12.0:`
 

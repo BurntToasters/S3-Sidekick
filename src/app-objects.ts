@@ -618,7 +618,14 @@ async function performSftpDelete(
     }
   } catch (err) {
     if (await reportSftpConnectionLost(err)) return;
-    failures.push(friendlyError(err));
+    const detail = friendlyError(err);
+    // Cancel before the native side removes anything (lease wait or the
+    // pre-delete walk) rejects the call instead of returning a result.
+    if (cancelled && /cancell?ed/i.test(detail)) {
+      cancelDetails.push(detail);
+    } else {
+      failures.push(detail);
+    }
   } finally {
     dismissToastById(SFTP_DELETE_PROGRESS_TOAST_ID);
   }

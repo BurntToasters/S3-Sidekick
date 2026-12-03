@@ -83,8 +83,9 @@ release-asset tests, the release-assets E2E (Linux/macOS; Windows records it as
 skipped because the fixture is Unix-only), Vitest, and Rust tests. Evidence
 records the working-tree SHA-256 at suite start and end; a tree that changes
 during `test:all` cannot produce a proof. It does not run the Ubuntu Playwright,
-MinIO, or full-stack jobs; `npm run test:all:full` chains those (Playwright plus
-verifier, Docker-backed MinIO, and the WebDriver full-stack suite) for a
+MinIO, full-stack, or SFTP jobs; `npm run test:all:full` chains those
+(Playwright plus verifier, Docker-backed MinIO, the WebDriver full-stack suite,
+and the Docker-backed OpenSSH SFTP suite) for a
 developer or release host that has the full toolchain. Release commands do not
 query GitHub Actions status or require a completed CI run. CI remains an
 independent quality gate.
@@ -187,8 +188,8 @@ and the signed updater manifests are the evidence the verification gates
 re-checked.
 
 1. **Repoint the updater feed.** Republish the previous good version's
-   updater manifests (`latest-{{target}}.json` and
-   `latest-{{target}}-beta-*.json` per platform) so new installs of the
+   updater manifests (`latest-<os>-<arch>.json` and
+   `latest-<os>-beta-<arch>.json` per platform) so new installs of the
    affected version stop receiving the bad build. Verify each repointed
    manifest against its detached GPG signature and signed checksum coverage
    before uploading, mirroring the beta-manifest recovery procedure above.

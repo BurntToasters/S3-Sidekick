@@ -20,8 +20,8 @@ not permit skipping or deleting the existing suites that CI enforces.
 Tauri alignment, Clippy, `cargo fmt --check`, the frontend build, a native
 release build, a Tauri no-bundle build, script tests, Vitest with coverage
 floors, and the Rust test suite. CI also runs Playwright, the MinIO command
-layer suite, the full-stack WebDriver suite, and the move/release safety
-checks. A red job blocks the quality gate.
+layer suite, the OpenSSH SFTP suite, the full-stack WebDriver suite, and the
+move/release safety checks. A red job blocks the quality gate.
 
 When changing behavior:
 

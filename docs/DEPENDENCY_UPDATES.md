@@ -37,13 +37,21 @@ Run `npm run test:e2e:cargo-security` to resolve all target dependencies with `-
 
 `scripts/cargo-safe-update.mjs` and `scripts/check-cargo-update-policy.mjs` are a temporary stand-in for a minimum publish age in Cargo itself. Remove both (and restore direct `cargo update` call sites) once the supported stable Cargo ships a global minimum publish age.
 
+## December 2026 security remediation
+
+Three RustSec advisories reached the 0.13.0 graph: RUSTSEC-2026-0620 in `curve25519-dalek` 5.0.0 (the Ed25519 code under `russh`), RUSTSEC-2026-0592 in `url` 2.5.8 (S3 SDK and updater), and RUSTSEC-2026-0594 in `cookie` 0.18.2 (Tauri). The lockfile selects `curve25519-dalek` 5.1.0, `url` 2.5.9 with `form_urlencoded` 1.2.3, and `cookie` 0.18.3, each published more than 72 hours before selection.
+
+These four crates were moved with a targeted `cargo update -p`, not the full `npm run u`. By 2026-12-02 the `pin-project-lite` maintainer had yanked every release from 0.2.11 to 0.2.18 (macro parsing that accepted unsound input) and published 0.2.19 that day. A full re-resolve then has no usable `pin-project-lite` inside the age window, so `cargo-safe-update.mjs` stops. The lock keeps the yanked 0.2.17, which still builds; `cargo audit` reports a yanked crate as a warning, not a vulnerability. Run the full `npm run u` again once 0.2.19 is older than 72 hours, which moves `pin-project-lite` and the rest of the crate graph through the normal filter.
+
+The npm side went through `npm run u` and moved `cross-spawn` to 7.1.2 and `ws` to 8.23.1 (dev dependencies, critical and high), which had failed `npm audit --audit-level=high` in CI.
+
 ## SFTP dependencies
 
 `russh` is pinned exactly (`=0.65.1`) with `default-features = false` and `features = ["aws-lc-rs"]`. The `rsa` feature stays off because it pulls in the `rsa` crate, which carries unpatched RUSTSEC-2023-0071. The `flate2` feature (SSH compression) also stays off. The comment beside the dependency in `src-tauri/Cargo.toml` records both reasons, so do not re-enable either feature to make an update build.
 
 `russh-sftp` is pinned exactly (`=3.0.1`). Its lossy decoding of non-UTF-8 names is the basis for the non-UTF-8 name rule in [ARCHITECTURE.md](ARCHITECTURE.md#sftp-sessions), so review that behavior whenever it changes.
 
-`BSD-1-Clause` is on the license allowlist in `scripts/license-policy.mjs` for `fiat-crypto`, which reaches the graph through `curve25519-dalek` 5.0.0. Add a license only with the crate that needs it named in the change.
+`BSD-1-Clause` is on the license allowlist in `scripts/license-policy.mjs` for `fiat-crypto`, which reaches the graph through `curve25519-dalek` (the Ed25519 backend of `russh`). Add a license only with the crate that needs it named in the change.
 
 Updating `russh` requires re-running `npm run test:e2e:sftp`. The handshake, host-key, and authentication checks are `#[ignore]` tests that need the OpenSSH container, so `cargo test` alone does not exercise them. CI runs the same suite as the `sftp-e2e` job.
 
