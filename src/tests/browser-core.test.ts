@@ -29,6 +29,7 @@ const refreshObjectsMock = vi.fn(
 
 vi.mock("../connection.ts", () => ({
   refreshObjects: refreshObjectsMock,
+  MAX_ACCUMULATED_LISTING_ITEMS: 5000,
 }));
 
 vi.mock("../info-panel.ts", () => ({
@@ -659,6 +660,34 @@ describe("browser core rendering and selection", () => {
     expect(state.selectedKeys.has("hidden.json")).toBe(true);
     expect(state.selectedKeys.has("visible.txt")).toBe(false);
     expect(state.selectedPrefixes.has("txt-folder/")).toBe(false);
+  });
+
+  it("uses folder and file wording for SFTP listings and S3 wording otherwise", async () => {
+    const browser = await import("../browser.ts");
+    const { state } = await import("../state.ts");
+    document.body.insertAdjacentHTML(
+      "beforeend",
+      `<div id="listing-cap-notice" hidden></div>`,
+    );
+    state.objects = [
+      { key: "a.txt", size: 1, last_modified: "", is_folder: false },
+    ];
+    state.listingCapped = true;
+    const filter = document.getElementById("filter-input") as HTMLInputElement;
+    const notice = document.getElementById("listing-cap-notice");
+
+    state.protocol = "sftp";
+    browser.renderObjectTable();
+    expect(filter.getAttribute("aria-label")).toBe("Filter files");
+    expect(notice?.textContent).toContain("Narrow the folder path");
+    expect(notice?.textContent).not.toContain("prefix");
+
+    state.protocol = "s3";
+    browser.renderObjectTable();
+    expect(filter.getAttribute("aria-label")).toBe("Filter objects");
+    expect(notice?.textContent).toContain(
+      "Narrow the prefix to reach the rest.",
+    );
   });
 
   it("updates sort indicators and handles empty state", async () => {

@@ -443,6 +443,29 @@ describe("download child names and shell startup destinations", () => {
       "shell startup file not replaced",
     );
   });
+
+  it("asks about a single shell startup file exactly once", async () => {
+    const { state } = await import("../state.ts");
+    state.selectedKeys.add(".bashrc");
+    state.objects = [
+      { key: ".bashrc", size: 5, last_modified: "", is_folder: false },
+    ];
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "path_exists") return false;
+      if (cmd === "get_available_disk_bytes") return 1;
+      return undefined;
+    });
+    mockPickFile.mockResolvedValue(fileGrant("/tmp/.bashrc"));
+    mockShowConfirm.mockResolvedValue(true);
+    const { handleDownload } = await import("../app-downloads.ts");
+    await handleDownload();
+
+    const startupPrompts = mockShowConfirm.mock.calls.filter(([title]) =>
+      String(title).startsWith("Replace shell startup file"),
+    );
+    expect(startupPrompts).toHaveLength(1);
+    expect(mockEnqueueDownloads).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("last download folder", () => {

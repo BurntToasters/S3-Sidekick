@@ -180,7 +180,13 @@ export function initializeIcons(): void {
     const name = el.getAttribute("data-icon");
     if (name) {
       const className = el.getAttribute("class") ?? "lucide-icon";
-      el.outerHTML = getIconHtml(name, { className });
+      const id = el.getAttribute("id");
+      const template = document.createElement("template");
+      template.innerHTML = getIconHtml(name, { className });
+      // Other code and CSS address placeholders by id (for example
+      // #bookmark-save-icon), so the icon keeps the placeholder's id.
+      if (id) template.content.firstElementChild?.setAttribute("id", id);
+      el.replaceWith(template.content);
     }
   }
 }

@@ -383,6 +383,20 @@ export function cancelSftpConnectInFlight(): void {
 }
 
 /**
+ * Close a session the backend minted for a connect that will not publish it.
+ * Uses the native disconnect directly: the module's disconnect() would reset the
+ * state of whichever session currently owns it. Best effort.
+ */
+async function releaseMintedSession(connectionId: string): Promise<void> {
+  if (!connectionId) return;
+  try {
+    await invoke("disconnect", { connectionId });
+  } catch {
+    // The connect's own outcome is the error reported to the caller.
+  }
+}
+
+/**
  * Connect an SFTP session. The backend holds an attempt open while it waits for
  * a host-key decision or prompt answers; every exit that does not continue it
  * cancels it, and no reply is sent once the attempt has been superseded.
@@ -463,7 +477,16 @@ export async function connectSftp(
         );
       }
     }
-    if (superseded()) throw new Error(SUPERSEDED_CONNECT);
+    // The backend has already minted this session. An attempt that ends here
+    // must close it, because nothing else will own it.
+    if (superseded()) {
+      await releaseMintedSession(step.connection_id);
+      throw new Error(SUPERSEDED_CONNECT);
+    }
+    if (callbacks.isCancelled?.() === true) {
+      await releaseMintedSession(step.connection_id);
+      throw new Error(CANCELLED_CONNECT);
+    }
     // Requests started against the previous session cannot own this one.
     invalidateListingOwnership();
     state.connected = true;
@@ -905,6 +928,16 @@ export function refreshObjects(
   return runObjectRefresh(bucket, prefix, options.preserveSelection ?? false);
 }
 
+/** Notice for a capped listing. SFTP browses folders, not prefixes. */
+export function listingCapNotice(protocol: "s3" | "sftp"): string {
+  const limit = MAX_ACCUMULATED_LISTING_ITEMS.toLocaleString();
+  const hint =
+    protocol === "sftp"
+      ? "Open a subfolder to see more."
+      : "Narrow the prefix to see more.";
+  return `Listing capped at ${limit} items to keep browsing responsive. ${hint}`;
+}
+
 export async function loadMoreObjects(): Promise<void> {
   // An SFTP directory arrives whole; there is no next page to load.
   if (state.protocol === "sftp") return;
@@ -986,10 +1019,7 @@ export async function loadMoreObjects(): Promise<void> {
     state.continuationToken = "";
     state.hasMore = false;
     state.listingCapped = true;
-    showToast(
-      `Listing capped at ${MAX_ACCUMULATED_LISTING_ITEMS.toLocaleString()} items to keep browsing responsive. Narrow the prefix to see more.`,
-      { type: "warning" },
-    );
+    showToast(listingCapNotice(state.protocol), { type: "warning" });
     return;
   }
   state.continuationToken = response.next_continuation_token;

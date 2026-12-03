@@ -34,6 +34,7 @@ import {
 import { state } from "./state.ts";
 import { displayLocation, sessionProtocol } from "./protocol-labels.ts";
 import { setStatus } from "./app-status.ts";
+import { isSftpNameLossy } from "./sftp-move.ts";
 
 export type InspectorInfoTab = "details" | "permissions" | "metadata";
 export type InspectorPaneTab = "preview" | InspectorInfoTab;
@@ -490,7 +491,8 @@ export function setInspectorOpen(
   layout?.classList.toggle("main-layout--inspector-open", open && mobile);
   layout?.classList.toggle("main-layout--inspector-docked", open && !mobile);
   toggle?.classList.toggle("btn--active", open);
-  toggle?.setAttribute("aria-pressed", String(open));
+  // The toggle opens a panel, so aria-expanded is its only state attribute.
+  toggle?.removeAttribute("aria-pressed");
   toggle?.setAttribute("aria-expanded", String(open));
   document.documentElement.dataset.inspectorOpen = open ? "1" : "0";
 
@@ -657,7 +659,24 @@ function paneForSelection(singlePreviewable: boolean): InspectorPaneTab {
   if (wanted === "preview") {
     return singlePreviewable ? "preview" : "details";
   }
+  // Permissions and Metadata are S3-only; SFTP keeps the Details pane.
+  if (
+    state.protocol === "sftp" &&
+    (wanted === "permissions" || wanted === "metadata")
+  ) {
+    return "details";
+  }
   return wanted;
+}
+
+/**
+ * Whether one selected file key may open in Preview. The native side refuses
+ * an SFTP name that is not valid UTF-8 on every request, so it never previews.
+ */
+function isPreviewableFileKey(key: string): boolean {
+  const name = basename(key);
+  if (state.protocol === "sftp" && isSftpNameLossy(name)) return false;
+  return canPreview(name);
 }
 
 /**
@@ -821,7 +840,7 @@ async function performInspectorSync(
     if (syncGen !== inspectorSyncGeneration) return;
 
     const singlePreviewable =
-      fileKeys.length === 1 && canPreview(basename(fileKeys[0]));
+      fileKeys.length === 1 && isPreviewableFileKey(fileKeys[0]);
     updatePreviewTabAffordance(singlePreviewable);
 
     // The header names the selection only once it is committed; Keep editing
@@ -938,9 +957,11 @@ export function wireInspectorChrome(): void {
   document
     .querySelector<HTMLElement>(".inspector-tabs")
     ?.addEventListener("keydown", (e) => {
-      // Disabled tabs are skipped by roving focus, like any inert control.
+      // Disabled and hidden tabs are skipped by roving focus, like any inert
+      // control.
       const selectable = inspectorTabs.filter(
-        (tab) => !(tab instanceof HTMLButtonElement && tab.disabled),
+        (tab) =>
+          !tab.hidden && !(tab instanceof HTMLButtonElement && tab.disabled),
       );
       handleTabListArrowKey(e, selectable, (tab) => {
         const id = tab.dataset.inspectorTab as InspectorPaneTab | undefined;

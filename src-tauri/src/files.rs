@@ -143,16 +143,9 @@ fn open_scanned_dir(
 ) -> Result<std::fs::File, String> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    const O_NOFOLLOW: i32 = 0o400000;
-    #[cfg(target_os = "macos")]
-    const O_NOFOLLOW: i32 = 0x0100;
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
-    const O_NOFOLLOW: i32 = 0;
-
     let file = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(O_NOFOLLOW)
+        .custom_flags(crate::path_authority::no_follow_open_flag())
         .open(path)
         .map_err(|err| {
             format!(
@@ -778,5 +771,20 @@ mod tests {
             err
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_scanned_dir_refuses_a_final_symlink() {
+        let dir = scan_scratch("open-symlink");
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let expected = scanned_dir_identity(&sub).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&sub, &link).unwrap();
+        let err = open_scanned_dir(&link, &expected)
+            .expect_err("a final symlink must not be opened as a scanned directory");
+        assert!(err.contains("without following links"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

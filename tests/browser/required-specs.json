@@ -3,7 +3,7 @@
     "chromium",
     "webkit"
   ],
-  "testCount": 1054,
+  "testCount": 1080,
   "specs": {
     "a01-lock-security.spec.ts": 6,
     "first-run.spec.ts": 4,
@@ -16,6 +16,7 @@
     "ux-browse-keyboard.spec.ts": 32,
     "ux-browse.spec.ts": 54,
     "ux-connection.spec.ts": 102,
+    "ux-custom-titlebar.spec.ts": 8,
     "ux-deferred-location.spec.ts": 14,
     "ux-deferred-modal-a11y.spec.ts": 6,
     "ux-deferred-reveal.spec.ts": 8,
@@ -26,6 +27,7 @@
     "ux-inspector-edits.spec.ts": 34,
     "ux-inspector-palette.spec.ts": 14,
     "ux-inspector-preview.spec.ts": 26,
+    "ux-lock-overlays.spec.ts": 6,
     "ux-lock-view.spec.ts": 24,
     "ux-modal-infra.spec.ts": 28,
     "ux-objects.spec.ts": 26,
@@ -42,7 +44,7 @@
     "ux-theme-tokens.spec.ts": 56,
     "ux-toolbar-actions.spec.ts": 16,
     "ux-transfer-engine.spec.ts": 16,
-    "ux-visual-tour.spec.ts": 100
+    "ux-visual-tour.spec.ts": 112
   },
-  "titlesSha256": "ce843e8df78f8eb5bd571e6cd58f21993554461c2109f96d67cc19842ead3319"
+  "titlesSha256": "2ecd047da8ea401661d37000b3ec1bfde3481f19f15e8219e8569e3977da296e"
 }

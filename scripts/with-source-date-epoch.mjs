@@ -24,6 +24,24 @@ export function sourceDateEpoch({
   return seconds;
 }
 
+/**
+ * One cmd.exe command line for Windows. npm and dotenv ship `.cmd` shims, which
+ * only cmd.exe resolves, so Windows runs through a shell. Each argument is
+ * quoted, and cmd metacharacters are refused rather than escaped.
+ */
+export function commandLine(command, args = []) {
+  const quote = (value) => {
+    const text = String(value);
+    if (/[\r\n\0"%!^&|<>]/u.test(text)) {
+      throw new Error(
+        `Refusing to pass a cmd.exe metacharacter in argument: ${text}`,
+      );
+    }
+    return /[\s()]/u.test(text) || text === "" ? `"${text}"` : text;
+  };
+  return [command, ...args].map(quote).join(" ");
+}
+
 function main() {
   const [command, ...args] = process.argv.slice(2);
   if (!command) {
@@ -34,11 +52,20 @@ function main() {
   console.log(
     `[reproducible] SOURCE_DATE_EPOCH=${epoch} ${command} ${args.join(" ")}`,
   );
-  const result = spawnSync(command, args, {
+  const options = {
     stdio: "inherit",
     env: { ...process.env, SOURCE_DATE_EPOCH: epoch },
-    shell: process.platform === "win32",
-  });
+  };
+  const result =
+    process.platform === "win32"
+      ? spawnSync(commandLine(command, args), { ...options, shell: true })
+      : spawnSync(command, args, options);
+  if (result.error) {
+    console.error(
+      `[reproducible] could not start ${command}: ${result.error.message}`,
+    );
+    process.exit(1);
+  }
   process.exit(result.status ?? 1);
 }
 

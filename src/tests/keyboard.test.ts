@@ -85,6 +85,29 @@ describe("keyboard shortcuts", () => {
     expect(palette.isPaletteOpen()).toBe(false);
   });
 
+  it("leaves lower layers alone while the Setup Wizard is visible (M-31)", async () => {
+    const stateModule = await import("../state.ts");
+    stateModule.state.platformName = "windows";
+
+    const palette = await import("../command-palette.ts");
+    palette.initPalette();
+    palette.openPalette();
+    document.body.insertAdjacentHTML(
+      "beforeend",
+      `<div id="setup-wizard-overlay" class="setup-wizard-overlay"></div>`,
+    );
+
+    await wireKeyboard();
+
+    const escape = new KeyboardEvent("keydown", {
+      key: "Escape",
+      cancelable: true,
+    });
+    document.dispatchEvent(escape);
+    expect(palette.isPaletteOpen()).toBe(true);
+    expect(escape.defaultPrevented).toBe(false);
+  });
+
   it("closes docked inspector with Escape", async () => {
     document.body.innerHTML += `
       <aside id="inspector-panel"></aside>

@@ -25,13 +25,19 @@
 
 use std::collections::HashSet;
 use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::protocol::{FileAttributes, StatusCode};
 
 use super::path::{join_remote, normalize_remote_path, split_parent};
-use super::session::{map_sftp_error, require_session, SftpHandle, SFTP_CONNECTION_LOST};
+use super::session::{
+    listing_channel, map_sftp_error, read_batches, require_session, Accumulator, Ceiling,
+    FolderFailure, Listed, SftpHandle, SFTP_CONNECTION_LOST,
+};
 use super::types::{
     SftpDeleteFailure, SftpDeleteResult, SftpEntry, SftpEntryKind, SftpListResponse,
     SftpRenameOutcome,
@@ -107,30 +113,34 @@ async fn sftp_list_dir_inner(
     if !is_dir(&attrs) {
         return Err(format!("Remote path is not a folder: {}", path));
     }
-    let listing = call(handle, &token, &context, handle.sftp.read_dir(path.clone()))
-        .await
-        .map_err(|err| err.into_message(&path))?;
-    let mut rows: Vec<(String, String, FileAttributes)> = Vec::new();
-    for entry in listing {
-        let name = entry.file_name();
-        if name == "." || name == ".." {
-            continue;
-        }
-        let child = join_remote(&path, &name).map_err(|err| {
+    let child_of = |name: &str| {
+        join_remote(&path, name).map_err(|err| {
             format!(
                 "Folder listing refused: an entry name is not a single path segment ({})",
                 err
             )
-        })?;
-        rows.push((name, child, entry.metadata()));
+        })
+    };
+    let listed = read_folder(
+        handle,
+        &token,
+        &context,
+        &path,
+        Ceiling::Keep(MAX_LIST_ENTRIES),
+        &|name: &str| child_of(name).map(|_| ()),
+    )
+    .await
+    .map_err(|failure| match failure {
+        FolderFailure::Call(err) => err.into_message(&path),
+        FolderFailure::Refused(message) => message,
+        FolderFailure::Overflow => format!("Folder holds more than {} entries", MAX_LIST_ENTRIES),
+    })?;
+    let truncated = listed.total > MAX_LIST_ENTRIES;
+    let mut entries = Vec::with_capacity(listed.rows.len());
+    for (name, attrs) in listed.rows {
+        let child = child_of(&name)?;
+        entries.push(entry_from(name, child, &attrs));
     }
-    rows.sort_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
-    let truncated = rows.len() > MAX_LIST_ENTRIES;
-    rows.truncate(MAX_LIST_ENTRIES);
-    let entries = rows
-        .into_iter()
-        .map(|(name, child, attrs)| entry_from(name, child, &attrs))
-        .collect();
     Ok(SftpListResponse {
         path,
         entries,
@@ -312,14 +322,9 @@ async fn sftp_rename_inner(
     let handle = &registered.handle;
     // Prefix leases cover a whole subtree, so a rename of an ancestor waits for
     // a delete below it, and the reverse.
-    let _lease = crate::acquire_s3_mutation_cancellable(
-        vec![
-            S3MutationScope::prefix(&connection_id, LEASE_NAMESPACE, &from),
-            S3MutationScope::prefix(&connection_id, LEASE_NAMESPACE, &to),
-        ],
-        &token,
-    )
-    .await?;
+    let mut scopes = subtree_scopes(&connection_id, &from);
+    scopes.extend(subtree_scopes(&connection_id, &to));
+    let _lease = crate::acquire_s3_mutation_cancellable(scopes, &token).await?;
     let context = format!("rename {}", from);
     let source = call(
         handle,
@@ -349,7 +354,6 @@ async fn sftp_rename_inner(
     // sends a plain SSH_FXP_RENAME, which cannot replace a target in one step (no
     // posix-rename extension). Remaining non-atomic window: between the two renames
     // the target name is absent, so a reader or writer in that window sees no target.
-    let mut backup: Option<String> = None;
     if let Some(target) = &existing {
         if !overwrite {
             return Err(already_exists(&to));
@@ -361,67 +365,104 @@ async fn sftp_rename_inner(
             return Err(format!("Refusing to replace the file {} with a folder", to));
         }
         let backup_path = free_backup_path(handle, &token, &context, &to).await?;
-        call(
-            handle,
-            &token,
-            &context,
-            handle.sftp.rename(to.clone(), backup_path.clone()),
-        )
-        .await
-        .map_err(|err| err.into_message(&to))?;
-        backup = Some(backup_path);
+        let step_context = context.as_str();
+        let sftp = &handle.sftp;
+        run_swap(&token, &from, &to, &backup_path, |old_name, new_name| {
+            settle(handle, step_context, sftp.rename(old_name, new_name))
+        })
+        .await?;
+        // The new target is in place, so a failed removal leaves only the hidden
+        // backup behind. The user is told, because it still holds the replaced content.
+        let warning = handle
+            .sftp
+            .remove_file(backup_path.clone())
+            .await
+            .err()
+            .map(|_| leftover_backup_warning(&to, &backup_path));
+        return Ok(SftpRenameOutcome { warning });
     }
-    let outcome = call(
+    match call(
         handle,
         &token,
         &context,
         handle.sftp.rename(from.clone(), to.clone()),
     )
-    .await;
-    let err = match outcome {
-        Ok(()) => {
-            let mut warning = None;
-            if let Some(backup) = backup {
-                // The new target is in place, so a failed removal leaves only the
-                // hidden backup behind. The user is told, because it still holds
-                // the replaced content.
-                if handle.sftp.remove_file(backup.clone()).await.is_err() {
-                    warning = Some(leftover_backup_warning(&to, &backup));
-                }
-            }
-            return Ok(SftpRenameOutcome { warning });
-        }
-        Err(err) => err,
-    };
-    let message = match err {
-        CallError::NotFound => format!("Destination folder not found for {}", to),
-        other => other.into_message(&from),
-    };
-    if let Some(backup) = backup {
-        // A plain await, so a cancel or disconnect cannot skip putting the original back.
-        return Err(match handle.sftp.rename(backup.clone(), to.clone()).await {
-            Ok(()) => message,
-            Err(restore) => format!(
-                "{}; the original destination could not be restored and is kept at {} ({})",
-                message, backup, restore
-            ),
-        });
-    }
-    // Nothing was replaced. OpenSSH refuses an existing regular-file target with a
-    // generic failure, so look again before reporting the failure as-is.
-    if !overwrite
-        && call(
-            handle,
-            &token,
-            &context,
-            handle.sftp.symlink_metadata(to.clone()),
-        )
-        .await
-        .is_ok()
+    .await
     {
-        return Err(already_exists(&to));
+        Ok(()) => Ok(SftpRenameOutcome { warning: None }),
+        Err(err) => {
+            let message = match err {
+                CallError::NotFound => format!("Destination folder not found for {}", to),
+                other => other.into_message(&from),
+            };
+            // Nothing was replaced. OpenSSH refuses an existing regular-file target with a
+            // generic failure, so look again before reporting the failure as-is.
+            if !overwrite
+                && call(
+                    handle,
+                    &token,
+                    &context,
+                    handle.sftp.symlink_metadata(to.clone()),
+                )
+                .await
+                .is_ok()
+            {
+                return Err(already_exists(&to));
+            }
+            Err(message)
+        }
     }
-    Err(message)
+}
+
+/// Run the two renames of an overwrite swap: the target aside to `backup`, then the
+/// source into the target's name. If the second rename fails, the backup is renamed
+/// back. `step(from, to)` performs one rename.
+///
+/// Cancellation is checked once, before the first rename is sent. After that every
+/// step runs to a settled end, so the swap never stops between the renames. A cancel
+/// is reported only when the swap did not commit.
+pub(super) async fn run_swap<F, Fut>(
+    token: &CancelToken,
+    source: &str,
+    target: &str,
+    backup: &str,
+    mut step: F,
+) -> Result<(), String>
+where
+    F: FnMut(String, String) -> Fut,
+    Fut: Future<Output = Result<(), CallError>>,
+{
+    if token.is_cancelled() {
+        return Err(cancelled_error());
+    }
+    step(target.to_string(), backup.to_string())
+        .await
+        .map_err(|err| err.into_message(target))?;
+    let message = match step(source.to_string(), target.to_string()).await {
+        Ok(()) => return Ok(()),
+        Err(CallError::NotFound) => format!("Destination folder not found for {}", target),
+        Err(other) => other.into_message(source),
+    };
+    match step(backup.to_string(), target.to_string()).await {
+        Ok(()) if token.is_cancelled() => Err(cancelled_error()),
+        Ok(()) => Err(message),
+        Err(restore) => Err(format!(
+            "{}; the original destination could not be restored and is kept at {} ({})",
+            message,
+            backup,
+            restore.into_message(target)
+        )),
+    }
+}
+
+/// Await one SFTP call without the cancel race. Mutating steps of a multi-step
+/// change use this, so a cancel cannot stop them between two steps.
+pub(super) async fn settle<T>(
+    handle: &SftpHandle,
+    context: &str,
+    future: impl Future<Output = Result<T, SftpError>>,
+) -> Result<T, CallError> {
+    future.await.map_err(|err| classify(handle, context, &err))
 }
 
 /// A free hidden sibling of `target` to hold its backup during an overwrite. The
@@ -501,10 +542,12 @@ async fn sftp_delete_inner(
     let registered = require_session(&state, &connection_id, None)?;
     let token = registered.token();
     let handle = &registered.handle;
-    let scopes = targets
-        .iter()
-        .map(|path| S3MutationScope::key(&connection_id, LEASE_NAMESPACE, path))
-        .collect();
+    let Some(scopes) = delete_lease_scopes(&connection_id, &targets) else {
+        return Ok(SftpDeleteResult {
+            deleted: Vec::new(),
+            failed: Vec::new(),
+        });
+    };
     let _lease = crate::acquire_s3_mutation_cancellable(scopes, &token).await?;
     let mut result = SftpDeleteResult {
         deleted: Vec::new(),
@@ -598,15 +641,9 @@ async fn sftp_delete_dir_inner(
     let registered = require_session(&state, &connection_id, transfer_id)?;
     let token = registered.token();
     let handle = &registered.handle;
-    let _lease = crate::acquire_s3_mutation_cancellable(
-        vec![S3MutationScope::prefix(
-            &connection_id,
-            LEASE_NAMESPACE,
-            &root,
-        )],
-        &token,
-    )
-    .await?;
+    let _lease =
+        crate::acquire_s3_mutation_cancellable(subtree_scopes(&connection_id, &root), &token)
+            .await?;
     let context = format!("delete folder {}", root);
     let attrs = call(
         handle,
@@ -629,7 +666,9 @@ async fn sftp_delete_dir_inner(
         return Err(format!("Remote path is not a folder: {}", root));
     }
     // Resolve intermediate symlinks before the protected-folder check, so an
-    // alias of home is refused the same way home is.
+    // alias of home is refused the same way home is. The server's answer may carry a
+    // trailing slash, so it is normalized and validated before the comparison. Both
+    // the requested root and the resolved path are guarded.
     let canonical = call(
         handle,
         &token,
@@ -638,6 +677,8 @@ async fn sftp_delete_dir_inner(
     )
     .await
     .map_err(|err| err.into_message(&root))?;
+    let canonical = validated_path(without_trailing_slashes(&canonical))?;
+    refuse_protected_folder(&root, &handle.home)?;
     refuse_protected_folder(&canonical, &handle.home)?;
 
     // Walk the whole tree before deleting anything, so an over-limit tree is
@@ -653,28 +694,33 @@ async fn sftp_delete_dir_inner(
         .map(|node| (node.path.clone(), node.is_dir))
     {
         if folder_is_dir {
-            let listing = call(
+            // A folder past the limit stops the read early. Every such folder
+            // fails the count below too, since the walk already holds the root.
+            let listed = read_folder(
                 handle,
                 &token,
                 &context,
-                handle.sftp.read_dir(folder.clone()),
+                &folder,
+                Ceiling::Refuse(MAX_PREFIX_TRANSACTION_OBJECTS),
+                &|_: &str| Ok(()),
             )
             .await
-            .map_err(|err| err.into_message(&folder))?;
-            let mut names = Vec::new();
-            for entry in listing {
-                let name = entry.file_name();
-                if name != "." && name != ".." {
-                    // READDIR attributes are lstat results on OpenSSH, but the
-                    // protocol does not promise that. Only "not a folder" is
-                    // trusted from them: a link reported as a folder is checked
-                    // again below, so the walk never descends through a link.
-                    let surely_not_dir = entry
-                        .metadata()
-                        .permissions
-                        .is_some_and(|mode| !matches!(kind_of(Some(mode)), SftpEntryKind::Dir));
-                    names.push((name, surely_not_dir));
-                }
+            .map_err(|failure| match failure {
+                FolderFailure::Call(err) => err.into_message(&folder),
+                FolderFailure::Refused(message) => message,
+                FolderFailure::Overflow => format!(
+                    "Folder holds more than {} entries; nothing was deleted",
+                    MAX_PREFIX_TRANSACTION_OBJECTS
+                ),
+            })?;
+            let mut names = Vec::with_capacity(listed.rows.len());
+            for (name, attrs) in listed.rows {
+                // READDIR attributes are lstat results on OpenSSH, but the
+                // protocol does not promise that. Only "not a folder" is
+                // trusted from them: a link reported as a folder is checked
+                // again below, so the walk never descends through a link.
+                let surely_not_dir = surely_not_a_dir(attrs.permissions);
+                names.push((name, surely_not_dir));
             }
             if nodes.len() + names.len() > MAX_PREFIX_TRANSACTION_OBJECTS {
                 return Err(format!(
@@ -856,12 +902,23 @@ async fn sftp_preview_inner(
     if plan_preview(read_type, total) != PreviewPlan::Read {
         return Ok(unsupported_preview(guessed, total));
     }
-    let mut file = call(handle, &token, &context, handle.sftp.open(path.clone()))
+    let file = call(handle, &token, &context, handle.sftp.open(path.clone()))
         .await
         .map_err(|err| err.into_message(&path))?;
-    // The file handle closes when `file` drops. read_preview_body enforces the
-    // per-type cap and honours the cancel token.
-    let body = read_preview_body(&mut file, read_type, &token)
+    // A read that times out goes through the shared classifier, which closes the
+    // socket, so the failure is reported as a lost connection below. The file handle
+    // closes when `reader` drops. read_preview_body enforces the per-type cap and
+    // honours the cancel token.
+    let mut reader = TimeoutWatch {
+        inner: file,
+        on_timeout: |err: &io::Error| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                map_sftp_error(handle, &context, err),
+            )
+        },
+    };
+    let body = read_preview_body(&mut reader, read_type, &token)
         .await
         .map_err(|message| {
             if message == cancelled_error() || !handle.is_lost() {
@@ -912,6 +969,19 @@ impl CallError {
     }
 }
 
+/// Race one future against the cancel token. A cancel wins at once, and the future
+/// is dropped unanswered.
+pub(super) async fn race<T, F>(token: &CancelToken, future: F) -> Result<T, CallError>
+where
+    F: Future<Output = T>,
+{
+    tokio::select! {
+        biased;
+        _ = token.cancelled() => Err(CallError::Cancelled),
+        outcome = future => Ok(outcome),
+    }
+}
+
 /// Run one SFTP call, racing it against the cancel token and classifying a failure.
 pub(super) async fn call<T, F>(
     handle: &SftpHandle,
@@ -922,12 +992,42 @@ pub(super) async fn call<T, F>(
 where
     F: Future<Output = Result<T, SftpError>>,
 {
-    let outcome = tokio::select! {
-        biased;
-        _ = token.cancelled() => return Err(CallError::Cancelled),
-        outcome = future => outcome,
-    };
-    outcome.map_err(|err| classify(handle, context, &err))
+    race(token, future)
+        .await?
+        .map_err(|err| classify(handle, context, &err))
+}
+
+/// Read one folder. The listing channel does the reads when the server accepted
+/// it. Otherwise `SftpSession::read_dir` does, and its entries go through the same
+/// accumulator, so the ceiling and the name check behave the same either way.
+pub(super) async fn read_folder(
+    handle: &SftpHandle,
+    token: &CancelToken,
+    context: &str,
+    path: &str,
+    ceiling: Ceiling,
+    check: &(dyn Fn(&str) -> Result<(), String> + Sync),
+) -> Result<Listed<FileAttributes>, FolderFailure> {
+    let fail = |err: &SftpError| classify(handle, context, err);
+    match listing_channel(handle, token)
+        .await
+        .map_err(FolderFailure::Call)?
+    {
+        Some(channel) => read_batches(channel, token, path, ceiling, check, &fail).await,
+        None => {
+            let dir = race(token, handle.sftp.read_dir(path.to_string()))
+                .await
+                .map_err(FolderFailure::Call)?
+                .map_err(|err| FolderFailure::Call(fail(&err)))?;
+            let mut acc = Accumulator::new(ceiling);
+            acc.push(
+                dir.map(|entry| (entry.file_name(), entry.metadata()))
+                    .collect(),
+                check,
+            )?;
+            Ok(acc.finish())
+        }
+    }
 }
 
 pub(super) fn classify(handle: &SftpHandle, context: &str, err: &SftpError) -> CallError {
@@ -1029,8 +1129,11 @@ fn leaf_name(path: &str) -> String {
 
 /// Refuse a recursive delete of `/`, of the home directory, or of any folder
 /// that contains home. `canonical` is the resolved path and `home` the canonical
-/// home directory of the session.
+/// home directory of the session. Both are compared without trailing slashes, so
+/// a server that reports `/home/u/` cannot slip past the check.
 fn refuse_protected_folder(canonical: &str, home: &str) -> Result<(), String> {
+    let canonical = without_trailing_slashes(canonical);
+    let home = without_trailing_slashes(home);
     if canonical == "/" {
         return Err("The root folder cannot be deleted".to_string());
     }
@@ -1041,6 +1144,80 @@ fn refuse_protected_folder(canonical: &str, home: &str) -> Result<(), String> {
         return Err("A folder that contains the home directory cannot be deleted".to_string());
     }
     Ok(())
+}
+
+/// `path` without trailing slashes. The root stays `/`.
+fn without_trailing_slashes(path: &str) -> &str {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/"
+    } else {
+        trimmed
+    }
+}
+
+/// Lease scopes for a path and everything under it: the exact key, and the prefix
+/// `path/`. The slash keeps a sibling such as `/a/bc` out of the scope of `/a/b`.
+/// The root's prefix is `/`, which every absolute path starts with.
+pub(super) fn subtree_scopes(connection_id: &str, path: &str) -> Vec<S3MutationScope> {
+    let prefix = if path == "/" {
+        "/".to_string()
+    } else {
+        format!("{}/", path)
+    };
+    vec![
+        S3MutationScope::key(connection_id, LEASE_NAMESPACE, path),
+        S3MutationScope::prefix(connection_id, LEASE_NAMESPACE, &prefix),
+    ]
+}
+
+/// Lease scopes for a batch delete, or `None` when there is nothing to delete. An
+/// empty batch takes no lease, because a lease needs at least one scope.
+fn delete_lease_scopes(connection_id: &str, targets: &[String]) -> Option<Vec<S3MutationScope>> {
+    if targets.is_empty() {
+        return None;
+    }
+    Some(
+        targets
+            .iter()
+            .map(|path| S3MutationScope::key(connection_id, LEASE_NAMESPACE, path))
+            .collect(),
+    )
+}
+
+/// Whether a READDIR mode proves the entry is not a folder. Only a mode with type
+/// bits counts: a mode without them says nothing about the type.
+fn surely_not_a_dir(mode: Option<u32>) -> bool {
+    mode.is_some_and(|mode| {
+        (mode & S_IFMT) != 0 && !matches!(kind_of(Some(mode)), SftpEntryKind::Dir)
+    })
+}
+
+/// Reader adapter for a preview read. A read that times out is passed to
+/// `on_timeout`, whose error replaces it. Other reads pass through unchanged.
+struct TimeoutWatch<R, F> {
+    inner: R,
+    on_timeout: F,
+}
+
+impl<R, F> tokio::io::AsyncRead for TimeoutWatch<R, F>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    F: FnMut(&io::Error) -> io::Error + Unpin,
+{
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_read(cx, buf) {
+            Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::TimedOut => {
+                Poll::Ready(Err((this.on_timeout)(&err)))
+            }
+            other => other,
+        }
+    }
 }
 
 fn block_parent(blocked: &mut [bool], parent: Option<usize>) {
@@ -1102,6 +1279,9 @@ const KNOWN_BINARY_EXTENSIONS: &[&str] = &[
     "img", "dmg", "deb", "rpm", "jar", "class", "o", "a", "pyc", "mp3", "mp4", "mov", "avi", "mkv",
     "wav", "flac", "ogg", "woff", "woff2", "ttf", "otf", "sqlite", "sqlite3", "db", "pdf", "png",
     "jpg", "jpeg", "gif", "webp", "ico", "webm", "bmp", "tif", "tiff", "heic", "avif", "wasm",
+    "zst", "lz4", "lzma", "cab", "msi", "apk", "appimage", "flatpak", "docx", "xlsx", "pptx",
+    "odt", "ods", "odp", "epub", "parquet", "avro", "orc", "m4a", "m4v", "aac", "psd", "ttc",
+    "eot",
 ];
 
 /// Whether a name's extension is one of the known binary extensions.
@@ -1296,5 +1476,276 @@ mod tests {
         block_parent(&mut blocked, None);
         block_parent(&mut blocked, Some(99));
         assert_eq!(blocked, vec![true, false, false]);
+    }
+
+    type StepLog = std::cell::RefCell<Vec<(String, String)>>;
+
+    /// Record one rename step and return its index in the log.
+    fn log_step(log: &StepLog, from: String, to: String) -> usize {
+        let mut calls = log.borrow_mut();
+        calls.push((from, to));
+        calls.len() - 1
+    }
+
+    fn new_token() -> crate::s3::CancelToken {
+        std::sync::Arc::new(crate::s3::CancelFlag::default())
+    }
+
+    const SOURCE: &str = "/d/new";
+    const TARGET: &str = "/d/old";
+    const BACKUP: &str = "/d/.old.s3sk-bak-1";
+
+    #[tokio::test]
+    async fn a_cancel_after_the_first_swap_rename_still_runs_the_second() {
+        let token = new_token();
+        let log = StepLog::default();
+        let result = run_swap(&token, SOURCE, TARGET, BACKUP, |from, to| {
+            if log_step(&log, from, to) == 0 {
+                token.cancel();
+            }
+            std::future::ready(Ok(()))
+        })
+        .await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            *log.borrow(),
+            vec![
+                (TARGET.to_string(), BACKUP.to_string()),
+                (SOURCE.to_string(), TARGET.to_string()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancel_before_the_second_rename_fails_still_restores_the_target() {
+        let token = new_token();
+        let log = StepLog::default();
+        let result = run_swap(&token, SOURCE, TARGET, BACKUP, |from, to| {
+            let step = log_step(&log, from, to);
+            if step == 0 {
+                token.cancel();
+            }
+            std::future::ready(if step == 1 {
+                Err(CallError::Failed("boom".to_string()))
+            } else {
+                Ok(())
+            })
+        })
+        .await;
+        assert_eq!(result, Err(cancelled_error()));
+        let calls = log.borrow();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[2], (BACKUP.to_string(), TARGET.to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_swap_refuses_to_start_once_cancelled() {
+        let token = new_token();
+        token.cancel();
+        let log = StepLog::default();
+        let result = run_swap(&token, SOURCE, TARGET, BACKUP, |from, to| {
+            log_step(&log, from, to);
+            std::future::ready(Ok(()))
+        })
+        .await;
+        assert_eq!(result, Err(cancelled_error()));
+        assert!(log.borrow().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_first_rename_stops_the_swap_without_a_rollback() {
+        let token = new_token();
+        let log = StepLog::default();
+        let result = run_swap(&token, SOURCE, TARGET, BACKUP, |from, to| {
+            log_step(&log, from, to);
+            std::future::ready(Err(CallError::Failed("nope".to_string())))
+        })
+        .await;
+        assert_eq!(result, Err("nope".to_string()));
+        assert_eq!(log.borrow().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_second_rename_restores_the_target_and_reports_its_error() {
+        let token = new_token();
+        let log = StepLog::default();
+        let result = run_swap(&token, SOURCE, TARGET, BACKUP, |from, to| {
+            let step = log_step(&log, from, to);
+            std::future::ready(if step == 1 {
+                Err(CallError::Failed("boom".to_string()))
+            } else {
+                Ok(())
+            })
+        })
+        .await;
+        assert_eq!(result, Err("boom".to_string()));
+        let calls = log.borrow();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[2], (BACKUP.to_string(), TARGET.to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_missing_destination_folder_is_named_when_the_second_rename_finds_none() {
+        let token = new_token();
+        let log = StepLog::default();
+        let result = run_swap(&token, SOURCE, TARGET, BACKUP, |from, to| {
+            let step = log_step(&log, from, to);
+            std::future::ready(if step == 1 {
+                Err(CallError::NotFound)
+            } else {
+                Ok(())
+            })
+        })
+        .await;
+        assert_eq!(
+            result,
+            Err("Destination folder not found for /d/old".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_restore_keeps_the_backup_path_in_the_message() {
+        let token = new_token();
+        let log = StepLog::default();
+        let result = run_swap(&token, SOURCE, TARGET, BACKUP, |from, to| {
+            let step = log_step(&log, from, to);
+            std::future::ready(match step {
+                1 => Err(CallError::Failed("boom".to_string())),
+                2 => Err(CallError::Failed("restore failed".to_string())),
+                _ => Ok(()),
+            })
+        })
+        .await;
+        let message = result.expect_err("the swap failed");
+        assert!(message.contains("boom"), "{message}");
+        assert!(
+            message.contains(&format!("kept at {}", BACKUP)),
+            "{message}"
+        );
+    }
+
+    /// A reader that returns scripted reads, so a test controls each one.
+    struct ScriptedRead(std::collections::VecDeque<std::io::Result<Vec<u8>>>);
+
+    impl tokio::io::AsyncRead for ScriptedRead {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            use std::task::Poll;
+            match self.0.pop_front() {
+                Some(Ok(bytes)) => {
+                    buf.put_slice(&bytes);
+                    Poll::Ready(Ok(()))
+                }
+                Some(Err(err)) => Poll::Ready(Err(err)),
+                None => Poll::Ready(Ok(())),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_preview_read_goes_through_the_mapper_and_other_errors_do_not() {
+        use tokio::io::AsyncReadExt;
+        let mapped = std::cell::Cell::new(0usize);
+        let reader = ScriptedRead(std::collections::VecDeque::from(vec![
+            Ok(b"abc".to_vec()),
+            Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "slow")),
+            Err(std::io::Error::other("broken")),
+        ]));
+        let mut watch = TimeoutWatch {
+            inner: reader,
+            on_timeout: |err: &std::io::Error| {
+                mapped.set(mapped.get() + 1);
+                std::io::Error::new(std::io::ErrorKind::TimedOut, format!("mapped: {}", err))
+            },
+        };
+        let mut buf = [0u8; 8];
+        let read = watch.read(&mut buf).await.expect("first read");
+        assert_eq!(&buf[..read], b"abc");
+        let timed_out = watch.read(&mut buf).await.expect_err("timed out");
+        assert_eq!(timed_out.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(timed_out.to_string(), "mapped: slow");
+        let other = watch.read(&mut buf).await.expect_err("other error");
+        assert_eq!(other.to_string(), "broken");
+        assert_eq!(mapped.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_subtree_lease_covers_its_children_and_not_a_sibling_with_the_same_prefix() {
+        let connection = "conn-subtree-lease-test";
+        let held = crate::acquire_s3_mutation(subtree_scopes(connection, "/a/b"))
+            .await
+            .expect("first lease");
+        let sibling = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            crate::acquire_s3_mutation(subtree_scopes(connection, "/a/bc")),
+        )
+        .await;
+        assert!(matches!(sibling, Ok(Ok(_))), "/a/bc is not under /a/b");
+        let child = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            crate::acquire_s3_mutation(subtree_scopes(connection, "/a/b/c")),
+        )
+        .await;
+        assert!(child.is_err(), "/a/b/c is under /a/b and must wait");
+        drop(held);
+    }
+
+    #[test]
+    fn an_empty_delete_takes_no_lease() {
+        assert!(delete_lease_scopes("conn", &[]).is_none());
+        assert_eq!(
+            delete_lease_scopes("conn", &["/a".to_string()]).map(|scopes| scopes.len()),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn trailing_slashes_are_stripped_and_root_stays_root() {
+        assert_eq!(without_trailing_slashes("/home/u/"), "/home/u");
+        assert_eq!(without_trailing_slashes("/home/u//"), "/home/u");
+        assert_eq!(without_trailing_slashes("/"), "/");
+        assert_eq!(without_trailing_slashes("//"), "/");
+    }
+
+    #[test]
+    fn a_trailing_slash_does_not_hide_home_or_its_ancestors() {
+        let home = "/home/u/";
+        assert!(refuse_protected_folder("/home/u", home).is_err());
+        assert!(refuse_protected_folder("/home/u/", "/home/u").is_err());
+        assert!(refuse_protected_folder("/home/", home).is_err());
+        assert!(refuse_protected_folder("/", "/home/u/").is_err());
+        assert!(refuse_protected_folder("/home/u/sub/", home).is_ok());
+        assert!(refuse_protected_folder("/home/u2/", home).is_ok());
+    }
+
+    #[test]
+    fn only_a_typed_mode_that_is_not_a_folder_is_surely_not_a_folder() {
+        assert!(surely_not_a_dir(Some(0o100644)));
+        assert!(surely_not_a_dir(Some(0o120777)));
+        assert!(surely_not_a_dir(Some(0o010644)));
+        assert!(!surely_not_a_dir(Some(0o040755)));
+        assert!(!surely_not_a_dir(Some(0o000644)));
+        assert!(!surely_not_a_dir(None));
+    }
+
+    #[test]
+    fn office_documents_archives_and_packages_are_known_binary() {
+        for name in [
+            "bundle.tar.zst",
+            "report.DOCX",
+            "book.xlsx",
+            "deck.pptx",
+            "data.parquet",
+            "Tool.AppImage",
+            "setup.msi",
+            "app.apk",
+            "table.avro",
+        ] {
+            assert!(is_known_binary_name(name), "{name} should be binary");
+        }
+        assert!(!is_known_binary_name("notes.weird"));
     }
 }

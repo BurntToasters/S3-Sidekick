@@ -927,4 +927,70 @@ describe("info panel", () => {
     expect(confirmSpy).toHaveBeenCalled();
     confirmSpy.mockRestore();
   });
+
+  it("renders details when head_object omits the metadata map", async () => {
+    const { metadata: _omitted, ...withoutMetadata } = headPayload();
+    mockInvoke.mockImplementation(async (cmd) =>
+      cmd === "head_object" ? withoutMetadata : "",
+    );
+
+    const info = await import("../info-panel.ts");
+    await info.openInfoPanel([fileEntry("alpha.txt")]);
+    await flushMicrotasks();
+
+    const body = document.getElementById("info-body") as HTMLDivElement;
+    expect(body.textContent).toContain("Content type");
+    expect(body.textContent).not.toContain("Failed to load");
+  });
+
+  it("points the legacy info body at a tab that exists", async () => {
+    for (const tab of document.querySelectorAll<HTMLElement>(".info-tab")) {
+      if (tab.dataset.tab !== "details") {
+        tab.id = `info-tab-${tab.dataset.tab}`;
+      }
+    }
+    mockInvoke.mockImplementation(async (cmd) =>
+      cmd === "head_object" ? headPayload({ metadata: { a: "1" } }) : "",
+    );
+
+    const info = await import("../info-panel.ts");
+    await info.openInfoPanel([fileEntry("alpha.txt")]);
+    await flushMicrotasks();
+    const body = document.getElementById("info-body") as HTMLDivElement;
+    const details = body.getAttribute("aria-labelledby");
+    expect(details === null || document.getElementById(details) !== null).toBe(
+      true,
+    );
+
+    info.switchTab("metadata");
+    expect(body.getAttribute("aria-labelledby")).toBe("info-tab-metadata");
+    expect(document.getElementById("info-tab-metadata")).not.toBeNull();
+  });
+
+  it("labels each metadata key and value input", async () => {
+    mockInvoke.mockImplementation(async (cmd) =>
+      cmd === "head_object"
+        ? headPayload({ metadata: { project: "sidekick" } })
+        : "",
+    );
+
+    const info = await import("../info-panel.ts");
+    await info.openInfoPanel([fileEntry("alpha.txt")]);
+    await flushMicrotasks();
+    info.switchTab("metadata");
+
+    const keys = Array.from(
+      document.querySelectorAll<HTMLInputElement>(".metadata-entry__key"),
+    );
+    const values = Array.from(
+      document.querySelectorAll<HTMLInputElement>(".metadata-entry__value"),
+    );
+    expect(keys.length).toBeGreaterThan(1);
+    keys.forEach((input, i) => {
+      expect(input.getAttribute("aria-label")).toBe(`Metadata key ${i + 1}`);
+    });
+    values.forEach((input, i) => {
+      expect(input.getAttribute("aria-label")).toBe(`Metadata value ${i + 1}`);
+    });
+  });
 });

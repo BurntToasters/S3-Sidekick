@@ -116,7 +116,7 @@
   position: relative;
 }
 
-.bottom-drawer__tab:hover {
+.bottom-drawer__tab:hover:not(.bottom-drawer__tab--active) {
   color: var(--text);
 }
 

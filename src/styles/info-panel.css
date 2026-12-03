@@ -21,7 +21,8 @@
     border-color var(--transition-smooth);
 }
 
-.info-tab:hover {
+/* The active tab keeps its accent colour on hover. */
+.info-tab:hover:not(.info-tab--active) {
   color: var(--text);
 }
 

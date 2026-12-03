@@ -8,6 +8,8 @@
 // - The browse screen stops rendering rows at the narrow tour widths.
 // - The IPC mock reports a stale app version, so the AppStream screenshots
 //   show an old version number.
+// - The SFTP connect form, the host-key trust dialog, or the SFTP listing
+//   fails to render at the tour viewport (audit L-24).
 // The tour asserts only that each screen rendered. Screenshots are written to
 // test-results/ux-visual-tour/<project>/<phase>/<theme>/<name>.png, where phase
 // comes from TOUR_PHASE (default "current"). Run it with TOUR_PHASE=before before
@@ -215,6 +217,25 @@ async function selectFirstFileRow(page: Page): Promise<void> {
   const row = page.locator(".object-row--file").first();
   await row.locator(".row-check").check({ force: true });
   await expect(row).toHaveClass(/object-row--selected/);
+}
+
+const SFTP_HOST = "files.example.test";
+
+/** Open the SFTP connect form with host and user filled, at the tour viewport. */
+async function openSftpForm(page: Page, theme: TourTheme): Promise<void> {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.emulateMedia({ colorScheme: theme, reducedMotion: "reduce" });
+  await page.clock.setFixedTime(FROZEN_NOW);
+  await installLayoutTauriMock(page, {
+    settings: { theme },
+    sftp: { hostKey: "unknown", homePath: "/home/demo" },
+  });
+  await page.goto("/");
+  await expect(page.locator("#connection-screen")).toBeVisible();
+  await page.getByRole("radio", { name: "SFTP", exact: true }).check();
+  await page.locator("#conn-sftp-host").fill(SFTP_HOST);
+  await page.locator("#conn-sftp-username").fill("demo");
+  await page.locator("#conn-sftp-password").fill("sftp-password");
 }
 
 for (const theme of THEMES) {
@@ -435,6 +456,34 @@ for (const theme of THEMES) {
     await page.locator("#drawer-tab-transfers").click();
     await expect(page.locator("#transfer-list .transfer-item")).toHaveCount(1);
     await snap(page, testInfo, theme, "drawer-transfer-row");
+  });
+
+  test(`tour: SFTP connect form (${theme})`, async ({ page }, testInfo) => {
+    await openSftpForm(page, theme);
+    await expect(page.locator("#conn-sftp-host")).toBeVisible();
+    await expect(page.locator("#conn-endpoint")).toBeHidden();
+    await snap(page, testInfo, theme, "sftp-connect-form");
+  });
+
+  test(`tour: SFTP host-key trust dialog (${theme})`, async ({
+    page,
+  }, testInfo) => {
+    await openSftpForm(page, theme);
+    await page.locator("#connect-btn").click();
+    await expect(page.locator("#sftp-trust-overlay")).toHaveClass(/active/);
+    await expect(page.locator("#sftp-trust-fingerprint")).toBeVisible();
+    await snap(page, testInfo, theme, "sftp-host-key-trust");
+  });
+
+  test(`tour: SFTP browse listing (${theme})`, async ({ page }, testInfo) => {
+    await openSftpForm(page, theme);
+    await page.locator("#connect-btn").click();
+    await page.getByRole("button", { name: "Trust and connect" }).click();
+    await expect(page.locator("#main-layout")).toBeVisible();
+    await expect(
+      page.locator(".object-row--file", { hasText: "notes.txt" }),
+    ).toBeVisible();
+    await snap(page, testInfo, theme, "sftp-browse-1280x800");
   });
 
   for (const [width, height] of [

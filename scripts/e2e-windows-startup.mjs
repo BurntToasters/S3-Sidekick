@@ -111,7 +111,7 @@ try {
     run(
       // `e2e-hooks` turns on the startup trace and the app-data override
       // this check relies on; shipped builds never enable it.
-      "cargo build --release --features tauri/custom-protocol,e2e-hooks",
+      "cargo build --release --locked --features tauri/custom-protocol,e2e-hooks",
       path.join(root, "src-tauri"),
     );
     exe = path.join(root, "src-tauri", "target", "release", "s3-sidekick.exe");

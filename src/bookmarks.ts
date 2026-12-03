@@ -325,9 +325,15 @@ export function suggestBookmarkName(
   return parts.join(" · ");
 }
 
-/** SFTP settings a patch may change. `null` clears the pinned host key. */
+/**
+ * SFTP settings a patch may change. `null` clears the pinned host key or the
+ * private key. The auth method, key, and secret are replaced together by the
+ * caller, which must keep them consistent.
+ */
 export interface SftpBookmarkPatch {
   host_key?: string | null;
+  auth?: SftpSettings["auth"];
+  private_key?: string | null;
 }
 
 export type BookmarkPatch = Partial<
@@ -353,6 +359,12 @@ function applyBookmarkPatch(
     throw new Error("Only SFTP connections have a host key.");
   }
   const sftp: SftpSettings = { ...bookmark.sftp };
+  if (sftpPatch.auth !== undefined) sftp.auth = sftpPatch.auth;
+  if (sftpPatch.private_key === null) {
+    delete sftp.private_key;
+  } else if (sftpPatch.private_key !== undefined) {
+    sftp.private_key = sftpPatch.private_key;
+  }
   if (sftpPatch.host_key === null) {
     delete sftp.host_key;
   } else if (sftpPatch.host_key !== undefined) {
@@ -558,6 +570,12 @@ export function renderBookmarkList(
     filterText?: string;
     /** Ready-made last-used marker text for a row, or null to hide it. */
     lastUsedLabel?: (bookmark: Bookmark) => string | null;
+    /**
+     * True while the owner is busy (a connect or test owns the form). Selecting
+     * a row or its connect button then does nothing; edit, rename, and delete
+     * are unaffected.
+     */
+    isBusy?: () => boolean;
   } = {},
 ): void {
   const layout = options.layout ?? "default";
@@ -577,7 +595,7 @@ export function renderBookmarkList(
     const emptyDueToFilter = filter && all.length > 0;
     const message = emptyDueToFilter
       ? "No saved connections match that filter."
-      : (options.emptyMessage ?? "No bookmarks saved");
+      : (options.emptyMessage ?? "No saved connections");
     if (layout === "connection") {
       const title = options.emptyTitle ?? "No saved connections";
       listEl.innerHTML =
@@ -650,11 +668,13 @@ export function renderBookmarkList(
           ${rowMenu(b, i)}
         </li>`;
       }
-      return `<li class="bookmark-item" data-index="${i}" role="button" tabindex="0" title="${escapeHtml(b.endpoint)}${regionPart}">
-          <div style="flex:1;min-width:0">
-            <div class="bookmark__name">${escapeHtml(b.name)}</div>
-            <div class="bookmark__endpoint">${escapeHtml(b.endpoint)}${regionPart}</div>
-          </div>
+      // The row carries no role of its own: the activatable part is a real
+      // button, so Edit and Delete are not nested inside a button role.
+      return `<li class="bookmark-item" data-index="${i}" title="${escapeHtml(b.endpoint)}${regionPart}">
+          <button type="button" class="bookmark-item__select">
+            <span class="bookmark__name">${escapeHtml(b.name)}</span>
+            <span class="bookmark__endpoint">${escapeHtml(b.endpoint)}${regionPart}</span>
+          </button>
           ${options.onEdit ? editButton(b, i) : ""}
           ${deleteButton(b, i)}
         </li>`;
@@ -745,13 +765,18 @@ export function renderBookmarkList(
     const connectBtn = target.closest<HTMLElement>("[data-connect]");
     if (connectBtn) {
       const idx = parseInt(connectBtn.dataset.connect!, 10);
-      if (Number.isInteger(idx) && idx >= 0 && idx < rendered.length) {
+      if (
+        !options.isBusy?.() &&
+        Number.isInteger(idx) &&
+        idx >= 0 &&
+        idx < rendered.length
+      ) {
         onSelect(rendered[idx]);
       }
       return;
     }
     const item = target.closest<HTMLElement>(".bookmark-item");
-    if (item && layout !== "connection") {
+    if (item && layout !== "connection" && !options.isBusy?.()) {
       highlightBookmarkListItem(listEl, item);
       const idx = parseInt(item.dataset.index!, 10);
       if (Number.isInteger(idx) && idx >= 0 && idx < rendered.length) {
@@ -770,9 +795,17 @@ export function renderBookmarkList(
       )
     ) {
       if (e.key === "Escape") {
+        // Escape closes an open row menu only. Stopping it here keeps the
+        // same keypress from also closing the modal or panel around the list.
+        const menuOpen =
+          listEl.querySelector(".bookmark-row-menu:not([hidden])") !== null;
         closeRowMenus();
         const menuBtn = target.closest<HTMLElement>(".bookmark-item");
         menuBtn?.querySelector<HTMLElement>(".bookmark__menu")?.focus();
+        if (menuOpen) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
       }
       return;
     }
@@ -781,19 +814,27 @@ export function renderBookmarkList(
       return;
     }
     if (e.key !== "Enter" && e.key !== " ") return;
+    // A native button turns Enter and Space into a click, which the click
+    // handler routes to onSelect. Handling the key here as well would select twice.
+    if (target.closest(".bookmark-item__select")) return;
     const connectButton = target.closest<HTMLElement>(
       ".bookmark-item__connect",
     );
     if (connectButton) {
       e.preventDefault();
       const idx = parseInt(connectButton.dataset.connect!, 10);
-      if (Number.isInteger(idx) && idx >= 0 && idx < rendered.length) {
+      if (
+        !options.isBusy?.() &&
+        Number.isInteger(idx) &&
+        idx >= 0 &&
+        idx < rendered.length
+      ) {
         onSelect(rendered[idx]);
       }
       return;
     }
     const item = target.closest<HTMLElement>(".bookmark-item");
-    if (item && layout !== "connection") {
+    if (item && layout !== "connection" && !options.isBusy?.()) {
       e.preventDefault();
       highlightBookmarkListItem(listEl, item);
       const idx = parseInt(item.dataset.index!, 10);

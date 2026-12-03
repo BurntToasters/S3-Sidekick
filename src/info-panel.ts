@@ -370,7 +370,7 @@ export async function openInfoPanel(
     headData = nextHeadData;
 
     metadataRows = [{ key: "Content-Type", value: headData.content_type }];
-    for (const [k, v] of Object.entries(headData.metadata)) {
+    for (const [k, v] of Object.entries(headData.metadata ?? {})) {
       metadataRows.push({ key: k, value: v });
     }
 
@@ -620,11 +620,15 @@ function updateTabUI(): void {
     tab.setAttribute("tabindex", isActive ? "0" : "-1");
   }
   if (!shouldUseInspectorMount()) {
-    // The legacy overlay has one panel that all four tabs control. Point its
-    // aria-labelledby at whichever tab is active so the relationship is valid.
-    document
-      .getElementById("info-body")
-      ?.setAttribute("aria-labelledby", `info-tab-${activeTab}`);
+    // The legacy overlay has one panel that the tab bar controls. Name it after
+    // the active tab only when that tab exists; Details has no legacy tab.
+    const body = document.getElementById("info-body");
+    const labelId = `info-tab-${activeTab}`;
+    if (body && document.getElementById(labelId)) {
+      body.setAttribute("aria-labelledby", labelId);
+    } else {
+      body?.removeAttribute("aria-labelledby");
+    }
   }
 }
 
@@ -1018,9 +1022,14 @@ function renderEntryRows(): void {
     // system section instead of the user metadata list.
     const isSystemRow = !isBatch && i === 0 && systemContainer !== null;
 
+    // Numbered only when several rows exist, so each input has its own name.
+    const rowLabel = (base: string): string =>
+      metadataRows.length > 1 ? `${base} ${i + 1}` : base;
+
     const keyInput = document.createElement("input");
     keyInput.type = "text";
     keyInput.className = "field metadata-entry__key";
+    keyInput.setAttribute("aria-label", rowLabel("Metadata key"));
     keyInput.value = metadataRows[i].key;
     keyInput.placeholder = "Header name";
     keyInput.readOnly = !isBatch && i === 0;
@@ -1035,6 +1044,7 @@ function renderEntryRows(): void {
     const valInput = document.createElement("input");
     valInput.type = "text";
     valInput.className = "field metadata-entry__value";
+    valInput.setAttribute("aria-label", rowLabel("Metadata value"));
     valInput.value = metadataRows[i].value;
     valInput.placeholder = "Value";
     valInput.setAttribute("list", valDatalistId);
@@ -1592,7 +1602,7 @@ async function refreshInfoAfterSave(savedKey: string): Promise<void> {
     if (requestToken !== panelRequestToken || currentKey !== savedKey) return;
     headData = nextHeadData;
     metadataRows = [{ key: "Content-Type", value: headData.content_type }];
-    for (const [k, v] of Object.entries(headData.metadata)) {
+    for (const [k, v] of Object.entries(headData.metadata ?? {})) {
       metadataRows.push({ key: k, value: v });
     }
     saveBtn.disabled = false;

@@ -455,7 +455,6 @@ export function showSetupWizard(): Promise<SetupResult | null> {
                 encPasswordError,
                 "Password must be at least 12 characters.",
               );
-              showEncError("Password must be at least 12 characters.");
               return;
             }
             if (pw !== confirm) {
@@ -464,7 +463,6 @@ export function showSetupWizard(): Promise<SetupResult | null> {
                 encConfirmError,
                 "Passwords do not match.",
               );
-              showEncError("Passwords do not match.");
               return;
             }
             if (vault.initialized) {

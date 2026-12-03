@@ -74,15 +74,23 @@ export async function sftpRename(
   reportSftpCleanupWarning(parseSftpRenameOutcome(raw));
 }
 
+/** One summary toast for every leftover-file warning while it stays on screen. */
+const SFTP_LEFTOVER_TOAST_KEY = "sftp-leftover-files";
+
 /**
  * Tell the user about a file an SFTP write left on the server: the operation
  * succeeded, but a backup or temporary name could not be removed. It stays in
- * the activity log and as a toast that waits to be dismissed.
+ * the activity log. The toast is sticky and keyed, so repeats update one
+ * summary with a count instead of evicting earlier sticky alerts.
  */
 export function reportSftpCleanupWarning(warning: string | null): void {
   if (warning === null) return;
   logActivity(warning, "warning");
-  showToast(warning, { type: "warning", duration: 0 });
+  showToast(warning, {
+    type: "warning",
+    duration: 0,
+    key: SFTP_LEFTOVER_TOAST_KEY,
+  });
 }
 
 export async function sftpDelete(

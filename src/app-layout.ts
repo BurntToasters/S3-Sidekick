@@ -291,7 +291,7 @@ function applySidebarWidth(width: number): void {
 export function getActiveModalOverlay(): HTMLElement | null {
   const overlays = Array.from(
     document.querySelectorAll<HTMLElement>(
-      ".modal-overlay.active, .dialog-overlay.active, .support-overlay:not([hidden]), .setup-wizard-overlay:not([hidden]), #palette-overlay:not([hidden])",
+      ".modal-overlay.active, .dialog-overlay.active, .support-overlay:not([hidden]), .setup-wizard-overlay:not([hidden]), #palette-overlay:not([hidden]), #lock-view:not([hidden])",
     ),
   );
   if (overlays.length === 0) return null;
@@ -317,8 +317,10 @@ function getFocusableElements(container: HTMLElement): HTMLElement[] {
   );
 }
 
+/// The lock view is a modal layer too: the page behind it is inert and the
+/// titlebar window controls stay exempt, as they are under other modals.
 const MODAL_OVERLAY_SELECTOR =
-  ".modal-overlay, .dialog-overlay, .support-overlay, .setup-wizard-overlay, #palette-overlay";
+  ".modal-overlay, .dialog-overlay, .support-overlay, .setup-wizard-overlay, #palette-overlay, #lock-view";
 /// Titlebar controls that must stay usable while a modal is open. The drag
 /// handle keeps the window movable; the window buttons stay operable under
 /// the overlay, and everything else in the header is inert like the page.
@@ -453,8 +455,11 @@ export function syncModalLayerState(): void {
 function trapFocusInModalLayer(e: KeyboardEvent): void {
   if (e.key !== "Tab") return;
   const overlay = getActiveModalOverlay();
-  // Dialogs run their own trap, which also covers the dialog's buttons.
-  if (!overlay || overlay.id === "dialog-overlay") return;
+  // Dialogs run their own trap, which also covers the dialog's buttons. The
+  // lock view's trap lives in security.ts, which also confines Tab to the
+  // biometric wait; running both would step focus twice per key press.
+  if (!overlay || overlay.id === "dialog-overlay" || overlay.id === "lock-view")
+    return;
 
   const focusable = getFocusableElements(overlay);
   e.preventDefault();

@@ -267,10 +267,34 @@ The updater Minisign public key lives in `src-tauri/tauri.conf.json`
 
 ## Flatpak signing
 
-Release hosts must set `GPG_KEY_ID`; `scripts/flatpak-bundle.js` signs the
-repository refs with `flatpak build-sign` before creating the offline bundle.
-Without the variable the bundle is created unsigned and the build log says so,
-which is acceptable only for local testing, never for a release host.
+The Linux release step (`npm run release:linux:x64:continue`) calls
+`npm run flatpak:bundle:prepared`. That script runs `dotenv -e .env` so
+`GPG_KEY_ID` and `GPG_PASSPHRASE` load from `.env`, pins `SOURCE_DATE_EPOCH` to
+the commit time, and runs `scripts/flatpak-bundle.js --require-sign`. With
+`--require-sign` the build stops before staging when `GPG_KEY_ID` is missing, so
+a release can never publish an unsigned bundle. Any other flag is rejected.
+`npm run flatpak:bundle` is the unsigned local and CI path. It does not read
+`.env`, requires no key, and the build log says the bundle is unsigned.
+
+When `GPG_PASSPHRASE` is set, the script first signs a probe file with
+`gpg --batch --pinentry-mode loopback --passphrase-fd 0`, using the same helper
+as the other release signatures. The passphrase reaches gpg on stdin only, never
+on argv or in logs, and the probe loads the key into gpg-agent. It runs right
+before `flatpak build-sign`, so the agent still holds the key after the long
+`flatpak-builder` step. Child processes receive no release secret variables.
+Without `GPG_PASSPHRASE`, `build-sign` uses a key that gpg-agent already holds,
+or fails. Confirm on each new release host that the probe succeeds without a
+terminal prompt.
+
+`SOURCE_DATE_EPOCH` is set only in the wrapper's process. The sandbox build does not receive the epoch yet: flatpak-builder reads the tracked
+manifest from the repo root, and the manifest sets no epoch. Wiring it needs a manifest
+`build-options.env` entry for the staged copy, which is not implemented.
+
+The Flatpak manifest (`run.rosie.s3-sidekick.yml`) bootstraps the pinned Rust
+toolchain with `curl https://sh.rustup.rs | sh`. This rustup-init bootstrap is
+unpinned: no SHA-256 digest is recorded in the repository, so the script is
+trusted over TLS only. Record a digest for `rustup-init` only after obtaining it
+from a trusted source out of band, then verify it in the manifest before `sh`.
 
 ## Dependency license policy
 

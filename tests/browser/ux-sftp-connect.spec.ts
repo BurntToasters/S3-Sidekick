@@ -540,7 +540,7 @@ test.describe("SFTP connection form", () => {
 
     await expectConnectedToHome(page);
     // The entered password is offered for storage with the saved entry.
-    await expect(page.locator("#dialog-title")).toHaveText("Store secret key?");
+    await expect(page.locator("#dialog-title")).toHaveText("Store password?");
     await page.locator("#dialog-ok").click();
     const saved = (await lastSavedJson(page, "save_bookmarks")) as Array<
       Record<string, unknown>

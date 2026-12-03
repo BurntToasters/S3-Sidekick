@@ -7,7 +7,11 @@ import {
 } from "./connection.ts";
 import { state } from "./state.ts";
 import { clearSelection, renderObjectTable } from "./browser.ts";
-import { isSftpConnectionLost, sftpPathFromKey } from "./sftp.ts";
+import {
+  isSftpConnectionLost,
+  sftpPathFromKey,
+  sftpVirtualBucket,
+} from "./sftp.ts";
 import {
   displayLocation,
   protocolLabels,
@@ -21,6 +25,7 @@ import {
   reportSftpConnectionLost,
   runSftpMove,
   setSftpConnectionLostHandler,
+  SFTP_LOSSY_REASON,
   sftpLeafName,
 } from "./sftp-move.ts";
 import { handleSftpConnectionLost } from "./app-connection.ts";
@@ -42,7 +47,13 @@ import {
 import type { ConflictPolicy } from "./settings-model.ts";
 import { SMALL_OBJECT_BYTE_LENGTH } from "./create-only-capabilities.ts";
 
+/// Which backend a recent destination belongs to. S3 and SFTP destinations
+/// never mix: an S3 bucket name is not an SFTP path, and the reverse.
+type RecentProtocol = "s3" | "sftp";
+
 interface RecentCopyMoveDestination {
+  protocol: RecentProtocol;
+  /// S3: the destination bucket. SFTP: the host the folder lives on.
   bucket: string;
   /// Destination location: a prefix, or "" for the bucket root.
   path: string;
@@ -88,10 +99,15 @@ function suffixedName(name: string): string {
 
 const RECENT_COPY_MOVE_DESTS_STORAGE_KEY =
   "s3-sidekick.recent-copy-move-destinations.v1";
+/// Shown per dialog and per protocol host.
 const RECENT_DESTINATION_LIMIT = 8;
+/// Everything stored, across protocols. Entries written before protocols were
+/// recorded have no tag and count as S3.
+const RECENT_STORE_LIMIT = 32;
 let copyMoveDialogGeneration = 0;
 
-function readRecentCopyMoveDestinations(): RecentCopyMoveDestination[] {
+/** Every valid stored entry, newest first. */
+function readStoredRecentDestinations(): RecentCopyMoveDestination[] {
   try {
     const raw = localStorage.getItem(RECENT_COPY_MOVE_DESTS_STORAGE_KEY);
     if (!raw) return [];
@@ -101,6 +117,8 @@ function readRecentCopyMoveDestinations(): RecentCopyMoveDestination[] {
     const rows: RecentCopyMoveDestination[] = [];
     for (const entry of parsed) {
       if (!entry || typeof entry !== "object") continue;
+      const tagged = (entry as { protocol?: unknown }).protocol;
+      const protocol: RecentProtocol = tagged === "sftp" ? "sftp" : "s3";
       const bucket = String(
         (entry as { bucket?: unknown }).bucket ?? "",
       ).trim();
@@ -108,16 +126,29 @@ function readRecentCopyMoveDestinations(): RecentCopyMoveDestination[] {
         String((entry as { path?: unknown }).path ?? ""),
       );
       if (!bucket) continue;
-      const key = `${bucket}\n${path}`;
+      const key = `${protocol}\n${bucket}\n${path}`;
       if (seen.has(key)) continue;
       seen.add(key);
-      rows.push({ bucket, path });
-      if (rows.length >= RECENT_DESTINATION_LIMIT) break;
+      rows.push({ protocol, bucket, path });
     }
     return rows;
   } catch {
     return [];
   }
+}
+
+/** Recents for one dialog: S3 entries for S3, and only this host's for SFTP. */
+function recentDestinationsFor(
+  protocol: RecentProtocol,
+  host: string,
+): RecentCopyMoveDestination[] {
+  return readStoredRecentDestinations()
+    .filter((entry) =>
+      protocol === "s3"
+        ? entry.protocol === "s3"
+        : entry.protocol === "sftp" && entry.bucket === host,
+    )
+    .slice(0, RECENT_DESTINATION_LIMIT);
 }
 
 function writeRecentCopyMoveDestinations(
@@ -126,32 +157,76 @@ function writeRecentCopyMoveDestinations(
   try {
     localStorage.setItem(
       RECENT_COPY_MOVE_DESTS_STORAGE_KEY,
-      JSON.stringify(entries.slice(0, RECENT_DESTINATION_LIMIT)),
+      JSON.stringify(entries.slice(0, RECENT_STORE_LIMIT)),
     );
   } catch {
     // best effort
   }
 }
 
-function rememberCopyMoveDestination(bucket: string, location: string): void {
+function rememberCopyMoveDestination(
+  protocol: RecentProtocol,
+  bucket: string,
+  location: string,
+): void {
   const normalizedBucket = bucket.trim();
   const normalizedPath = destinationLocation(location);
   if (!normalizedBucket) return;
-  const current = readRecentCopyMoveDestinations().filter(
+  const current = readStoredRecentDestinations().filter(
     (entry) =>
-      !(entry.bucket === normalizedBucket && entry.path === normalizedPath),
+      !(
+        entry.protocol === protocol &&
+        entry.bucket === normalizedBucket &&
+        entry.path === normalizedPath
+      ),
   );
-  current.unshift({ bucket: normalizedBucket, path: normalizedPath });
+  current.unshift({
+    protocol,
+    bucket: normalizedBucket,
+    path: normalizedPath,
+  });
   writeRecentCopyMoveDestinations(current);
+}
+
+/** The SFTP host a session's folders live on: its one virtual bucket. */
+function sftpHostOf(endpoint: string): string {
+  try {
+    return sftpVirtualBucket(endpoint);
+  } catch {
+    return "";
+  }
+}
+
+/** A selection holding a non-UTF-8 name cannot be read, copied or moved. */
+function selectionHasLossyName(
+  fileKeys: string[],
+  prefixes: string[],
+): boolean {
+  const lossyFiles = new Set(
+    state.objects.filter((object) => object.name_lossy).map((o) => o.key),
+  );
+  return (
+    fileKeys.some((key) => lossyFiles.has(key)) ||
+    prefixes.some((prefix) =>
+      isSftpNameLossy(basename(prefix.replace(/\/$/, ""))),
+    )
+  );
 }
 
 export function openCopyMoveDialog(): void {
   const fileKeys = getSelectedFileKeys();
   const prefixes = getSelectedPrefixes();
   if (fileKeys.length === 0 && prefixes.length === 0) return;
+  // The backend refuses every read or change of a non-UTF-8 name, so the
+  // dialog never opens over one.
+  if (state.protocol === "sftp" && selectionHasLossyName(fileKeys, prefixes)) {
+    setStatus(SFTP_LOSSY_REASON, 5000);
+    return;
+  }
   const dialogGeneration = ++copyMoveDialogGeneration;
   // SFTP has no server-side copy: the dialog only moves, by renaming.
   const sftp = state.protocol === "sftp";
+  const recentHost = sftp ? sftpHostOf(state.endpoint) : "";
 
   let sourceSnap: ConnectionSnapshot;
   try {
@@ -326,6 +401,14 @@ export function openCopyMoveDialog(): void {
   // Move needs a provider that verifies DeleteObject If-Match. Without it the
   // button stays visible with the reason, so the limit is explained.
   const moveSupported = state.conditionalDeleteSupported || sftp;
+  const heading = document.getElementById("copy-move-heading");
+  if (heading) {
+    heading.textContent = sftp
+      ? "Move to folder"
+      : moveSupported
+        ? "Copy / move"
+        : "Copy";
+  }
   copyBtn.hidden = sftp;
   if (moveReasonEl) {
     moveReasonEl.hidden = moveSupported;
@@ -347,7 +430,7 @@ export function openCopyMoveDialog(): void {
 
   function renderRecentDestinations(): void {
     if (!recentWrap || !recentList) return;
-    const recent = readRecentCopyMoveDestinations();
+    const recent = recentDestinationsFor(sftp ? "sftp" : "s3", recentHost);
     if (recent.length === 0) {
       recentWrap.hidden = true;
       recentList.innerHTML = "";
@@ -357,7 +440,7 @@ export function openCopyMoveDialog(): void {
     const ordered = [
       ...recent.filter((entry) => entry.bucket === preferredBucket),
       ...recent.filter((entry) => entry.bucket !== preferredBucket),
-    ].slice(0, RECENT_DESTINATION_LIMIT);
+    ];
     if (ordered.length === 0) {
       recentWrap.hidden = true;
       recentList.innerHTML = "";
@@ -372,7 +455,8 @@ export function openCopyMoveDialog(): void {
       button.textContent = `${entry.bucket}/${entry.path}`;
       button.title = `${entry.bucket}/${entry.path}`;
       button.addEventListener("click", () => {
-        bucketSelect.value = entry.bucket;
+        // An SFTP host is the dialog's one fixed location: only S3 has a bucket to pick.
+        if (!sftp) bucketSelect.value = entry.bucket;
         pathInput.value = pathForLocation(entry.path);
         pathInput.focus();
       });
@@ -475,7 +559,7 @@ export function openCopyMoveDialog(): void {
           if (isBrowseStale(seq)) return;
           more.remove();
           renderFolderRows(prefix, page.prefixes);
-          if (page.truncated) renderLoadMore(prefix, page.nextToken, seq);
+          if (page.truncated) renderMoreFolders(prefix, page.nextToken, seq);
         } catch (err) {
           if (isBrowseStale(seq)) return;
           // The button stays, so clicking it again is the retry.
@@ -485,6 +569,23 @@ export function openCopyMoveDialog(): void {
       })();
     });
     browserList.appendChild(more);
+  }
+
+  /// SFTP folder listings stop at a fixed entry cap with no token to resume
+  /// from, so the dialog says so instead of offering a Load more that repeats.
+  function renderFolderCapNote(): void {
+    const note = document.createElement("div");
+    note.className = "copy-move-browser-empty copy-move-browser-note";
+    note.setAttribute("role", "note");
+    note.textContent =
+      "Only the first 5,000 entries in this folder are listed. Type the destination folder to reach the rest.";
+    browserList.appendChild(note);
+  }
+
+  /// Continues a truncated folder listing: Load more for S3, the cap note for SFTP.
+  function renderMoreFolders(prefix: string, token: string, seq: number): void {
+    if (sftp) renderFolderCapNote();
+    else renderLoadMore(prefix, token, seq);
   }
 
   function renderFolderError(message: string, retry: () => void): void {
@@ -523,7 +624,7 @@ export function openCopyMoveDialog(): void {
         return;
       }
       renderFolderRows(prefix, page.prefixes);
-      if (page.truncated) renderLoadMore(prefix, page.nextToken, seq);
+      if (page.truncated) renderMoreFolders(prefix, page.nextToken, seq);
     } catch (err) {
       if (isBrowseStale(seq)) return;
       browserList.innerHTML = "";
@@ -623,7 +724,7 @@ export function openCopyMoveDialog(): void {
     }
     const typed = pathInput.value.trim();
     if (!typed) {
-      setStatus("Destination folder is required.", 5000);
+      showDestinationError("Destination folder is required.");
       pathInput.focus();
       return;
     }
@@ -647,6 +748,9 @@ export function openCopyMoveDialog(): void {
 
     operationInFlight = true;
     setOperationBusy(true);
+    // Closing the dialog or switching session makes this run stale, so it
+    // must not change the selection or status of whatever is current then.
+    const runGeneration = ++operationGeneration;
     const connectionId = sourceSnap.connectionId;
     try {
       setStatus("Moving…");
@@ -660,7 +764,6 @@ export function openCopyMoveDialog(): void {
         closeFn();
         return;
       }
-      clearSelection();
       const folderName = destination === "/" ? "/" : sftpLeafName(destination);
       const sentence = describeSftpMoveSummary(
         summary,
@@ -668,9 +771,20 @@ export function openCopyMoveDialog(): void {
         folderName,
       );
       rememberCopyMoveDestination(
-        sourceSnap.bucket,
+        "sftp",
+        recentHost,
         folderKey === "" ? "" : `${folderKey}/`,
       );
+      if (!runIsCurrent(runGeneration)) {
+        // The moves happened, so the activity log keeps the result. The
+        // selection and status belong to the session that is current now.
+        logActivity(
+          sentence.message,
+          sentence.tone === "success" ? "success" : "warning",
+        );
+        return;
+      }
+      clearSelection();
       try {
         const committed = await refreshObjects(
           sourceSnap.bucket,
@@ -702,6 +816,10 @@ export function openCopyMoveDialog(): void {
     } catch (err) {
       if (await reportSftpConnectionLost(err)) {
         closeFn();
+        return;
+      }
+      if (!runIsCurrent(runGeneration)) {
+        logActivity(`Move failed: ${friendlyError(err)}`, "error");
         return;
       }
       setStatus(`Move failed: ${friendlyError(err)}`);
@@ -742,7 +860,7 @@ export function openCopyMoveDialog(): void {
         ? typedPath + basename(fileKeys[0])
         : typedPath;
     if (!dstPath) {
-      setStatus("Destination path is required.", 5000);
+      showDestinationError("Destination path is required.");
       pathInput.focus();
       return;
     }
@@ -957,6 +1075,7 @@ export function openCopyMoveDialog(): void {
       }
       const destinationPrefix = dstPath.endsWith("/") ? dstPath : `${dstPath}/`;
       rememberCopyMoveDestination(
+        "s3",
         dstBucket,
         isSingleFile
           ? destinationLocation(dstPath)

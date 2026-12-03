@@ -3,8 +3,9 @@ use zeroize::Zeroizing;
 
 use crate::security::{
     constant_time_eq, ensure_migration_recovered, key_verifier, load_security_config,
-    refresh_policy_mac_for_config, require_unlocked_key, save_security_config, security_status,
-    set_unlocked_key, verify_policy_integrity, KdfAlgorithm, SecurityStatus, KEY_LEN,
+    normalize_legacy_lock_timeout, refresh_policy_mac_for_config, require_unlocked_key,
+    save_security_config, security_status, set_unlocked_key, verify_policy_integrity, KdfAlgorithm,
+    SecurityConfig, SecurityStatus, KEY_LEN,
 };
 use crate::{
     atomic_write, fsync_parent, lock_storage_ops, security_journal_path, try_lock_storage_ops,
@@ -59,13 +60,13 @@ mod test_backend {
         Ok(())
     }
 
-    pub fn retrieve_key() -> Result<[u8; KEY_LEN], String> {
+    pub fn retrieve_key() -> Result<Zeroizing<[u8; KEY_LEN]>, String> {
         let stored = stored_key()
             .lock()
             .map_err(|_| "Test biometric backend is unavailable".to_string())?;
         stored
             .as_ref()
-            .map(|key| **key)
+            .map(|key| Zeroizing::new(**key))
             .ok_or_else(|| super::BIOMETRIC_KEY_MISSING.to_string())
     }
 
@@ -94,7 +95,7 @@ fn store_key(key: &[u8; KEY_LEN]) -> Result<(), String> {
     }
 }
 
-fn retrieve_key(window: Option<&tauri::Window>) -> Result<[u8; KEY_LEN], String> {
+fn retrieve_key(window: Option<&tauri::Window>) -> Result<Zeroizing<[u8; KEY_LEN]>, String> {
     #[cfg(test)]
     {
         let _ = window;
@@ -202,6 +203,21 @@ fn remove_biometric_cleanup_journal<R: tauri::Runtime, M: tauri::Manager<R>>(
     }
 }
 
+/// Check the policy tag before a cleanup re-signs it.
+///
+/// Only an open vault holds the key that can verify the tag. A locked cleanup
+/// has no key, so it falls through to `refresh_policy_mac_for_config`, which
+/// drops the tag instead of signing it.
+fn verify_policy_before_resign(config: &SecurityConfig) -> Result<(), String> {
+    if !config.encryption_enabled {
+        return Ok(());
+    }
+    match require_unlocked_key() {
+        Ok(key) => verify_policy_integrity(config, &key),
+        Err(_) => Ok(()),
+    }
+}
+
 /// Complete credential cleanup recorded before a biometric state transition.
 /// The journal is removed last, making both enrollment rollback and disablement
 /// recoverable across crashes and credential-store failures.
@@ -245,6 +261,9 @@ pub(crate) fn recover_pending_biometric_cleanup<R: tauri::Runtime, M: tauri::Man
         }
         BiometricCleanupMode::ClearUnconditionally => {
             if config.biometric_enrolled {
+                // Verify before re-signing: a tampered policy must never be
+                // re-signed as if it were the state the user chose.
+                verify_policy_before_resign(&config)?;
                 config.biometric_enrolled = false;
                 refresh_policy_mac_for_config(&mut config);
                 save_security_config(app, &config)?;
@@ -445,7 +464,7 @@ fn unlock_biometric_inner(
     let config = load_security_config(&app)?;
     check_biometric_unlock_config(&config)?;
 
-    let key = Zeroizing::new(match retrieved {
+    let key = match retrieved {
         Ok(k) => k,
         Err(err) => {
             if err.starts_with(BIOMETRIC_KEY_MISSING) {
@@ -460,7 +479,7 @@ fn unlock_biometric_inner(
                     .to_string(),
             );
         }
-    });
+    };
 
     let expected = B64
         .decode(&config.verifier)
@@ -484,14 +503,46 @@ fn unlock_biometric_inner(
     verify_policy_integrity(&config, &key)?;
 
     refresh_key_persistence(&key)?;
+    let config = finish_biometric_unlock(&app, &key, config)?;
+    Ok(security_status(&config))
+}
+
+/// Finish a biometric unlock once the stored key has been verified.
+///
+/// Recovery can rewrite the committed configuration: a cleanup can unenroll
+/// biometrics and a reset can disable encryption. The configuration is
+/// therefore reloaded after recovery, and the unlock stops if encryption is no
+/// longer enabled. Legacy auto-lock normalization runs as it does for password
+/// unlock, so a schema-1 "never" is not re-signed as a deliberate choice.
+pub(crate) fn finish_biometric_unlock<R: tauri::Runtime, M: tauri::Manager<R>>(
+    app: &M,
+    key: &Zeroizing<[u8; KEY_LEN]>,
+    config: SecurityConfig,
+) -> Result<SecurityConfig, String> {
+    let mut config = config;
+    normalize_legacy_lock_timeout(&mut config);
     let timeout = config.lock_timeout_minutes as u64 * 60;
-    set_unlocked_key(Some(*key), timeout)?;
-    if let Err(err) = crate::security::recover_interrupted_migration(&app) {
+    set_unlocked_key(Some(**key), timeout)?;
+    if let Err(err) = crate::security::recover_interrupted_migration(app) {
         let _ = set_unlocked_key(None, 0);
         return Err(err);
     }
-    let mut config = config;
-    if let Err(err) = crate::security::adopt_legacy_plaintext_files(&app, &mut config) {
+    let mut config = match load_security_config(app) {
+        Ok(config) => config,
+        Err(err) => {
+            let _ = set_unlocked_key(None, 0);
+            return Err(err);
+        }
+    };
+    if !config.encryption_enabled {
+        let _ = set_unlocked_key(None, 0);
+        return Err(
+            "Encrypted storage changed while unlocking. Unlock with your password instead."
+                .to_string(),
+        );
+    }
+    normalize_legacy_lock_timeout(&mut config);
+    if let Err(err) = crate::security::adopt_legacy_plaintext_files(app, &mut config) {
         let _ = set_unlocked_key(None, 0);
         return Err(err);
     }
@@ -500,9 +551,9 @@ fn unlock_biometric_inner(
     let previous_mac = config.policy_mac.clone();
     refresh_policy_mac_for_config(&mut config);
     if config.policy_mac != previous_mac {
-        let _ = save_security_config(&app, &config);
+        let _ = save_security_config(app, &config);
     }
-    Ok(security_status(&config))
+    Ok(config)
 }
 
 // ---------------------------------------------------------------------------
@@ -517,6 +568,7 @@ mod platform {
     use security_framework_sys::base::errSecSuccess;
     use std::ffi::c_void;
     use std::ptr;
+    use zeroize::Zeroizing;
 
     #[link(name = "LocalAuthentication", kind = "framework")]
     extern "C" {}
@@ -679,11 +731,21 @@ mod platform {
         let state = auth_state();
         let generation = AUTH_GENERATION.fetch_add(1, Ordering::Relaxed);
 
-        unsafe {
-            let cls = objc2::runtime::AnyClass::get(c"LAContext")
-                .ok_or_else(|| "Touch ID not available".to_string())?;
-            let ctx: objc2::rc::Retained<objc2::runtime::AnyObject> = objc2::msg_send![cls, new];
+        // Each Objective-C call runs in its own autorelease pool so the objects
+        // it autoreleases are freed per call, not when the surrounding thread
+        // eventually drains its outermost pool.
+        let ctx: objc2::rc::Retained<objc2::runtime::AnyObject> =
+            objc2::rc::autoreleasepool(|_| -> Result<_, String> {
+                unsafe {
+                    let cls = objc2::runtime::AnyClass::get(c"LAContext")
+                        .ok_or_else(|| "Touch ID not available".to_string())?;
+                    let ctx: objc2::rc::Retained<objc2::runtime::AnyObject> =
+                        objc2::msg_send![cls, new];
+                    Ok(ctx)
+                }
+            })?;
 
+        unsafe {
             let reason = CFString::new("Unlock S3 Sidekick encrypted storage");
             let block = allocate_reply_block(generation);
 
@@ -693,12 +755,14 @@ mod platform {
                 slot.result = None;
             }
 
-            let _: () = objc2::msg_send![
-                &*ctx,
-                evaluatePolicy: LA_POLICY_DEVICE_OWNER_AUTHENTICATION,
-                localizedReason: reason.as_concrete_TypeRef() as *const c_void,
-                reply: block as *const c_void
-            ];
+            objc2::rc::autoreleasepool(|_| {
+                let _: () = objc2::msg_send![
+                    &*ctx,
+                    evaluatePolicy: LA_POLICY_DEVICE_OWNER_AUTHENTICATION,
+                    localizedReason: reason.as_concrete_TypeRef() as *const c_void,
+                    reply: block as *const c_void
+                ];
+            });
 
             let mut slot = lock_slot(&state.slot);
             let outcome = loop {
@@ -729,7 +793,9 @@ mod platform {
                 Some(false) => Err("Touch ID authentication failed or was canceled".to_string()),
                 None => {
                     // Tear the prompt down so it cannot linger and fire later.
-                    let _: () = objc2::msg_send![&*ctx, invalidate];
+                    objc2::rc::autoreleasepool(|_| {
+                        let _: () = objc2::msg_send![&*ctx, invalidate];
+                    });
                     Err("Touch ID authentication timed out".to_string())
                 }
             }
@@ -737,7 +803,7 @@ mod platform {
     }
 
     pub fn is_available() -> bool {
-        unsafe {
+        objc2::rc::autoreleasepool(|_| unsafe {
             let cls = objc2::runtime::AnyClass::get(c"LAContext");
             let Some(cls) = cls else { return false };
             let ctx: objc2::rc::Retained<objc2::runtime::AnyObject> = objc2::msg_send![cls, new];
@@ -745,7 +811,7 @@ mod platform {
             let can: objc2::runtime::Bool =
                 objc2::msg_send![&*ctx, canEvaluatePolicy: 1_isize, error: &mut err];
             can.as_bool()
-        }
+        })
     }
 
     unsafe fn new_dict() -> *mut c_void {
@@ -794,7 +860,9 @@ mod platform {
         }
     }
 
-    pub fn retrieve_key(_window: Option<&tauri::Window>) -> Result<[u8; KEY_LEN], String> {
+    pub fn retrieve_key(
+        _window: Option<&tauri::Window>,
+    ) -> Result<Zeroizing<[u8; KEY_LEN]>, String> {
         // Authenticate with Touch ID before reading the key from keychain
         authenticate_touch_id()?;
 
@@ -838,7 +906,7 @@ mod platform {
                 return Err("Invalid biometric key length".to_string());
             }
 
-            let mut key = [0u8; KEY_LEN];
+            let mut key = Zeroizing::new([0u8; KEY_LEN]);
             key.copy_from_slice(bytes);
             Ok(key)
         }
@@ -894,6 +962,7 @@ mod platform {
     use std::ptr;
     use std::thread;
     use std::time::Duration;
+    use zeroize::{Zeroize, Zeroizing};
 
     use windows::core::{factory, Error, HSTRING, PCWSTR, PWSTR};
     use windows::Foundation::IAsyncOperation;
@@ -1036,7 +1105,9 @@ mod platform {
         unsafe { CredWriteW(&cred, 0).map_err(|e| format!("Failed to store credential: {}", e)) }
     }
 
-    pub fn retrieve_key(window: Option<&tauri::Window>) -> Result<[u8; KEY_LEN], String> {
+    pub fn retrieve_key(
+        window: Option<&tauri::Window>,
+    ) -> Result<Zeroizing<[u8; KEY_LEN]>, String> {
         verify_user(window)?;
 
         let target_wide = to_wide(TARGET);
@@ -1085,18 +1156,34 @@ mod platform {
             // Constructing a slice from it is undefined behaviour, so check the
             // pointer and length before touching the memory.
             if cred.CredentialBlob.is_null() || cred.CredentialBlobSize as usize != KEY_LEN {
-                CredFree(pcred as *const std::ffi::c_void);
+                free_credential(pcred);
                 return Err("Invalid credential length".to_string());
             }
             let blob =
                 std::slice::from_raw_parts(cred.CredentialBlob, cred.CredentialBlobSize as usize);
 
-            let mut key = [0u8; KEY_LEN];
+            let mut key = Zeroizing::new([0u8; KEY_LEN]);
             key.copy_from_slice(blob);
 
-            CredFree(pcred as *const std::ffi::c_void);
+            free_credential(pcred);
             Ok(key)
         }
+    }
+
+    /// Wipe the credential blob in place, then return the record to the OS.
+    ///
+    /// The blob holds the raw vault key, and `CredFree` does not clear it.
+    ///
+    /// # Safety
+    /// `pcred` must be a non-null pointer returned by a successful `CredReadW`
+    /// and not used again after this call.
+    unsafe fn free_credential(pcred: *mut CREDENTIALW) {
+        let cred = &*pcred;
+        if !cred.CredentialBlob.is_null() && cred.CredentialBlobSize > 0 {
+            std::slice::from_raw_parts_mut(cred.CredentialBlob, cred.CredentialBlobSize as usize)
+                .zeroize();
+        }
+        CredFree(pcred as *const std::ffi::c_void);
     }
 
     pub fn remove_key() {
@@ -1162,6 +1249,7 @@ mod platform {
 #[cfg(all(not(test), not(any(target_os = "macos", target_os = "windows"))))]
 mod platform {
     use super::KEY_LEN;
+    use zeroize::Zeroizing;
 
     pub fn is_available() -> bool {
         false
@@ -1171,7 +1259,9 @@ mod platform {
         Err("Biometric authentication is not supported on this platform".to_string())
     }
 
-    pub fn retrieve_key(_window: Option<&tauri::Window>) -> Result<[u8; KEY_LEN], String> {
+    pub fn retrieve_key(
+        _window: Option<&tauri::Window>,
+    ) -> Result<Zeroizing<[u8; KEY_LEN]>, String> {
         Err("Biometric authentication is not supported on this platform".to_string())
     }
 

@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<component type="desktop">
+<component type="desktop-application">
   <id>run.rosie.s3-sidekick</id>
   <name>S3 Sidekick</name>
-  <summary>Desktop client for S3-compatible object storage</summary>
+  <summary>Desktop client for S3-compatible object storage and SFTP servers</summary>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MPL-2.0</project_license>
   <description>
-    <p>S3 Sidekick is a cross-platform desktop client for S3-compatible object storage.</p>
+    <p>S3 Sidekick is a cross-platform desktop client for S3-compatible object storage and SFTP servers.</p>
   </description>
   <launchable type="desktop-id">run.rosie.s3-sidekick.desktop</launchable>
   <screenshots>

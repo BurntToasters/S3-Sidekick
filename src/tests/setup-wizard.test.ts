@@ -241,9 +241,9 @@ describe("setup wizard", () => {
     confirm.value = "";
     (document.getElementById("setup-enc-next") as HTMLButtonElement).click();
     await flushMicrotasks();
-    expect(document.getElementById("setup-enc-error")?.textContent).toContain(
-      "at least 12 characters",
-    );
+    expect(
+      document.getElementById("setup-enc-password-error")?.textContent,
+    ).toContain("at least 12 characters");
     expect(
       mockInvoke.mock.calls.filter(([cmd]) => cmd === "initialize_security")
         .length,
@@ -253,9 +253,9 @@ describe("setup wizard", () => {
     confirm.value = "short";
     (document.getElementById("setup-enc-next") as HTMLButtonElement).click();
     await flushMicrotasks();
-    expect(document.getElementById("setup-enc-error")?.textContent).toContain(
-      "at least 12 characters",
-    );
+    expect(
+      document.getElementById("setup-enc-password-error")?.textContent,
+    ).toContain("at least 12 characters");
     expect(
       mockInvoke.mock.calls.filter(([cmd]) => cmd === "initialize_security")
         .length,
@@ -282,9 +282,15 @@ describe("setup wizard", () => {
     (document.getElementById("setup-enc-next") as HTMLButtonElement).click();
     await flushMicrotasks();
 
-    expect(document.getElementById("setup-enc-error")?.textContent).toContain(
-      "do not match",
-    );
+    expect(
+      document.getElementById("setup-enc-confirm-error")?.textContent,
+    ).toContain("do not match");
+    // One alert region per field error: the same text is not announced twice.
+    const visibleAlerts = [...document.querySelectorAll('[role="alert"]')]
+      .filter((el) => !(el as HTMLElement).hidden)
+      .filter((el) => el.textContent?.includes("do not match"));
+    expect(visibleAlerts).toHaveLength(1);
+    expect(document.getElementById("setup-enc-error")?.hidden).toBe(true);
     expect(
       mockInvoke.mock.calls.filter(([cmd]) => cmd === "initialize_security")
         .length,

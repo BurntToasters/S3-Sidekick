@@ -400,6 +400,31 @@ pub(crate) async fn install_connection(
     Ok(connection_id)
 }
 
+/// The S3 HTTP client (H-07).
+///
+/// This is the SDK's default HTTPS client, built the same way: rustls with the
+/// aws-lc provider, the SDK's connector settings (timeouts) and sleep, and
+/// proxy settings from the environment. The one difference is the DNS resolver,
+/// which checks every lookup of the endpoint host before any address is dialled.
+fn s3_http_client(
+    resolver: super::endpoint::ValidatingResolver,
+) -> aws_sdk_s3::config::SharedHttpClient {
+    use aws_smithy_http_client::proxy::ProxyConfig;
+    use aws_smithy_http_client::{tls, Builder, ConnectorBuilder};
+
+    Builder::new().build_with_connector_fn(move |settings, runtime_components| {
+        let mut connector = ConnectorBuilder::default().tls_provider(tls::Provider::Rustls(
+            tls::rustls_provider::CryptoMode::AwsLc,
+        ));
+        connector.set_connector_settings(settings.cloned());
+        if let Some(components) = runtime_components {
+            connector.set_sleep_impl(components.sleep_impl());
+        }
+        connector.set_proxy_config(Some(ProxyConfig::from_env()));
+        connector.build_with_resolver(resolver.clone())
+    })
+}
+
 #[tauri::command]
 pub(crate) async fn connect(
     state: tauri::State<'_, AppState>,
@@ -472,6 +497,9 @@ pub(crate) async fn connect(
         .retry_config(retry_config)
         .force_path_style(true)
         .behavior_version_latest()
+        .http_client(s3_http_client(super::endpoint::ValidatingResolver::system(
+            &normalized,
+        )))
         .build();
 
     let client = Client::from_conf(config);
@@ -729,5 +757,52 @@ mod tests {
                 "create-only capabilities stay next to the delete flag"
             );
         }
+    }
+
+    /// H-07 wiring: the SDK client must resolve the endpoint through the
+    /// validating resolver, and a refused answer must fail the dispatch with no
+    /// connection. Retries are off so the measured lookups are the ones made by
+    /// the single request.
+    #[tokio::test]
+    async fn s3_client_resolves_through_the_validating_resolver() {
+        use crate::s3::endpoint::{HostLookup, HostLookupFuture, ValidatingResolver};
+
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = calls.clone();
+        let answer: std::net::IpAddr = "169.254.169.254".parse().expect("literal IP");
+        let lookup: HostLookup = std::sync::Arc::new(move |_host: String| -> HostLookupFuture {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move { Ok::<_, String>(vec![answer]) })
+        });
+        let endpoint = "https://rebind.example.invalid";
+        let client = Client::from_conf(
+            aws_sdk_s3::config::Builder::new()
+                .endpoint_url(endpoint)
+                .region(aws_sdk_s3::config::Region::new("us-east-1"))
+                .credentials_provider(aws_sdk_s3::config::Credentials::new(
+                    "AKIAEXAMPLE",
+                    "secret",
+                    None,
+                    None,
+                    "test",
+                ))
+                .retry_config(
+                    aws_sdk_s3::config::retry::RetryConfig::standard().with_max_attempts(1),
+                )
+                .force_path_style(true)
+                .behavior_version_latest()
+                .http_client(s3_http_client(ValidatingResolver::new(endpoint, lookup)))
+                .build(),
+        );
+
+        let result = client.list_buckets().send().await;
+        assert!(
+            matches!(result, Err(aws_sdk_s3::error::SdkError::DispatchFailure(_))),
+            "a refused resolution must fail before any connection"
+        );
+        assert!(
+            calls.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "the SDK must resolve the host through the validating resolver"
+        );
     }
 }

@@ -1,5 +1,10 @@
 #!/usr/bin/env node
 import { spawnSync, execSync } from "child_process";
+import { fileURLToPath } from "url";
+
+const cleanTreeCheck = fileURLToPath(
+  new URL("./require-clean-tree.mjs", import.meta.url),
+);
 
 function run(cmd, args) {
   console.log(`> ${cmd} ${args.join(" ")}`);
@@ -14,6 +19,8 @@ function run(cmd, args) {
 }
 
 try {
+  // Refuse before any reset or clean can discard local work.
+  run(process.execPath, [cleanTreeCheck]);
   run("git", ["fetch", "origin"]);
   run("git", ["reset", "--hard", "@{u}"]);
   run("git", ["clean", "-fd"]);

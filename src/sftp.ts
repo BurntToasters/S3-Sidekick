@@ -800,7 +800,10 @@ export function isSftpConnectionLost(error: unknown): boolean {
   return message.startsWith(SFTP_CONNECTION_LOST);
 }
 
-const ENCRYPTED_KEY_MESSAGE = /private key is encrypted/i;
+// The encrypted-key refusal and the wrong-passphrase refusal both name the
+// passphrase field; the backend words them differently.
+const ENCRYPTED_KEY_MESSAGE =
+  /private key is encrypted|private key passphrase is incorrect/i;
 const AUTH_FAILED_MESSAGE = "Authentication failed.";
 const CHANGED_HOST_KEY_MESSAGE = /^The SSH host key for .+ changed\./;
 

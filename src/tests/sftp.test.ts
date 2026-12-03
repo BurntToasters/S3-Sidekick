@@ -903,6 +903,12 @@ describe("SFTP focus after a failed connect", () => {
     );
   });
 
+  it("focuses the passphrase for a wrong passphrase, not the host", () => {
+    expect(
+      sftpFailureFocusTarget("The private key passphrase is incorrect.", "key"),
+    ).toBe("conn-sftp-passphrase");
+  });
+
   it("focuses the credential of the chosen method after a refused sign-in", () => {
     const refused = "Authentication failed. This server does not accept.";
     expect(sftpFailureFocusTarget(refused, "password")).toBe(

@@ -4,6 +4,8 @@ const mockEnqueueCopyMoveEntries = vi.fn();
 const mockShowConfirm = vi.fn<(...args: unknown[]) => Promise<boolean>>();
 const mockInvoke = vi.fn<(...args: unknown[]) => Promise<unknown>>();
 const mockClearSelection = vi.fn();
+const mockSftpListDir = vi.fn<(...args: unknown[]) => Promise<unknown>>();
+const mockSftpRename = vi.fn<(...args: unknown[]) => Promise<unknown>>();
 
 /** Mirrors the transfers.ts EnqueueResult for an accepted batch. */
 function acceptedEnqueue(entries: unknown[]): {
@@ -35,9 +37,15 @@ vi.mock("@tauri-apps/api/core", () => ({
   invoke: (...args: unknown[]) => mockInvoke(...args),
 }));
 
+vi.mock("../sftp-commands.ts", () => ({
+  sftpListDir: (...args: unknown[]) => mockSftpListDir(...args),
+  sftpRename: (...args: unknown[]) => mockSftpRename(...args),
+}));
+
 function renderCopyMoveFixture(): void {
   document.body.innerHTML = `
     <div id="copy-move-overlay">
+      <h2 id="copy-move-heading">Copy / move</h2>
       <p id="copy-move-desc"></p>
       <select id="copy-move-bucket"></select>
       <label for="copy-move-path"></label>
@@ -218,10 +226,11 @@ describe("copy/move validation", () => {
       document.getElementById("copy-move-copy-btn") as HTMLButtonElement
     ).click();
     await vi.waitFor(() => {
-      expect(document.getElementById("status")?.textContent).toContain(
+      expect(document.getElementById("copy-move-error")?.textContent).toContain(
         "Destination path is required",
       );
     });
+    expect(document.getElementById("status")?.textContent).toBe("");
     expect(mockEnqueueCopyMoveEntries).not.toHaveBeenCalled();
   });
 
@@ -680,6 +689,7 @@ describe("copy/move conflict routing", () => {
     );
     // Recents store the destination folder, not the full key.
     expect(raw).toContain('"path":"archive/"');
+    expect(raw).toContain('"protocol":"s3"');
   });
 });
 
@@ -1020,5 +1030,267 @@ describe("copy/move consumes the queue's enqueue result", () => {
         ?.classList.contains("active"),
     ).toBe(false);
     expect(mockClearSelection).toHaveBeenCalled();
+  });
+});
+
+/*
+ * Failure modes, written before the change:
+ * - A name_lossy SFTP selection opens the dialog (H-17).
+ * - Heading stays "Copy / move" over SFTP or without move (H-19a).
+ * - Recents mix S3 buckets and SFTP hosts (H-19b).
+ * - A capped SFTP folder list offers "Load more" forever (H-19c).
+ * - An empty destination reports behind the modal (H-19d).
+ * - A closed SFTP move changes the new session's state (H-19e).
+ */
+async function setSftpSession(): Promise<void> {
+  const { state } = await import("../state.ts");
+  state.protocol = "sftp";
+  state.connected = true;
+  state.connectionId = "sftp-1";
+  state.connectionIdentity = "sftp-ident-1";
+  state.endpoint = "sftp://files.example.test:22";
+  state.currentBucket = "files.example.test";
+  state.currentPrefix = "";
+  state.sftpHomePath = "/home/demo";
+  state.buckets = [];
+  state.objects = [];
+  state.selectedKeys.clear();
+  state.selectedPrefixes.clear();
+  state.selectedKeys.add("home/demo/notes.txt");
+  state.conditionalDeleteSupported = false;
+}
+
+function sftpDir(name: string) {
+  return {
+    name,
+    path: `/home/demo/${name}`,
+    kind: "dir",
+    size: null,
+    mtime: null,
+    permissions: null,
+    uid: null,
+    gid: null,
+    owner: null,
+    group: null,
+    name_lossy: false,
+  };
+}
+
+describe("copy/move over SFTP", () => {
+  beforeEach(async () => {
+    vi.resetModules();
+    mockEnqueueCopyMoveEntries.mockReset().mockImplementation(acceptedEnqueue);
+    mockShowConfirm.mockReset();
+    mockClearSelection.mockReset();
+    mockInvoke.mockReset();
+    mockInvoke.mockImplementation(async () => undefined);
+    mockSftpListDir.mockReset().mockResolvedValue({
+      path: "/",
+      entries: [],
+      truncated: false,
+    });
+    mockSftpRename.mockReset().mockResolvedValue(undefined);
+    localStorage.clear();
+    renderCopyMoveFixture();
+    await setSftpSession();
+  });
+
+  it("refuses a selection that holds a name_lossy folder before opening the dialog", async () => {
+    const { state } = await import("../state.ts");
+    state.selectedKeys.clear();
+    state.selectedPrefixes.add("home/demo/bad�/");
+    const { openCopyMoveDialog } = await import("../app-copy-move.ts");
+    const { SFTP_LOSSY_REASON } = await import("../sftp-move.ts");
+
+    openCopyMoveDialog();
+
+    expect(
+      document
+        .getElementById("copy-move-overlay")
+        ?.classList.contains("active"),
+    ).toBe(false);
+    expect(document.getElementById("status")?.textContent).toBe(
+      SFTP_LOSSY_REASON,
+    );
+    expect(mockSftpListDir).not.toHaveBeenCalled();
+  });
+
+  it("titles the dialog Move to folder over SFTP", async () => {
+    const { openCopyMoveDialog } = await import("../app-copy-move.ts");
+    openCopyMoveDialog();
+    expect(document.getElementById("copy-move-heading")?.textContent).toBe(
+      "Move to folder",
+    );
+  });
+
+  it("keeps the S3 heading Copy / move when the provider can move", async () => {
+    const { state } = await import("../state.ts");
+    state.protocol = "s3";
+    state.endpoint = "https://s3.example.com";
+    state.currentBucket = "bucket-a";
+    state.buckets = [{ name: "bucket-a", creation_date: "" }];
+    state.conditionalDeleteSupported = true;
+    const { openCopyMoveDialog } = await import("../app-copy-move.ts");
+    openCopyMoveDialog();
+    expect(document.getElementById("copy-move-heading")?.textContent).toBe(
+      "Copy / move",
+    );
+  });
+
+  it("titles an S3 dialog Copy when the provider cannot move", async () => {
+    const { state } = await import("../state.ts");
+    state.protocol = "s3";
+    state.endpoint = "https://s3.example.com";
+    state.currentBucket = "bucket-a";
+    state.buckets = [{ name: "bucket-a", creation_date: "" }];
+    state.conditionalDeleteSupported = false;
+    const { openCopyMoveDialog } = await import("../app-copy-move.ts");
+    openCopyMoveDialog();
+    expect(document.getElementById("copy-move-heading")?.textContent).toBe(
+      "Copy",
+    );
+  });
+
+  it("shows only the current protocol's recents: SFTP hosts match, S3 buckets and other hosts do not", async () => {
+    localStorage.setItem(
+      "s3-sidekick.recent-copy-move-destinations.v1",
+      JSON.stringify([
+        { bucket: "bucket-a", path: "archive/" },
+        { protocol: "sftp", bucket: "files.example.test", path: "uploads/" },
+        { protocol: "sftp", bucket: "other.example.test", path: "elsewhere/" },
+      ]),
+    );
+    const { openCopyMoveDialog } = await import("../app-copy-move.ts");
+    openCopyMoveDialog();
+
+    const items = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(
+        "#copy-move-recent-list .copy-move-recent-item",
+      ),
+    ).map((button) => button.textContent);
+    expect(items).toEqual(["files.example.test/uploads/"]);
+  });
+
+  it("does not show SFTP recents to an S3 dialog", async () => {
+    localStorage.setItem(
+      "s3-sidekick.recent-copy-move-destinations.v1",
+      JSON.stringify([
+        { protocol: "sftp", bucket: "files.example.test", path: "uploads/" },
+      ]),
+    );
+    const { state } = await import("../state.ts");
+    state.protocol = "s3";
+    state.endpoint = "https://s3.example.com";
+    state.currentBucket = "bucket-a";
+    state.buckets = [{ name: "bucket-a", creation_date: "" }];
+    const { openCopyMoveDialog } = await import("../app-copy-move.ts");
+    openCopyMoveDialog();
+    expect(
+      (document.getElementById("copy-move-recent-wrap") as HTMLElement).hidden,
+    ).toBe(true);
+  });
+
+  it("tags a remembered SFTP destination with the protocol and host", async () => {
+    const { openCopyMoveDialog } = await import("../app-copy-move.ts");
+    openCopyMoveDialog();
+    (document.getElementById("copy-move-path") as HTMLInputElement).value =
+      "uploads";
+    (
+      document.getElementById("copy-move-move-btn") as HTMLButtonElement
+    ).click();
+    await vi.waitFor(() => {
+      const raw = localStorage.getItem(
+        "s3-sidekick.recent-copy-move-destinations.v1",
+      );
+      expect(raw).toContain('"protocol":"sftp"');
+      expect(raw).toContain('"bucket":"files.example.test"');
+    });
+  });
+
+  it("shows a non-interactive cap note instead of Load more when the folder listing is capped", async () => {
+    mockSftpListDir.mockResolvedValue({
+      path: "/home/demo",
+      entries: [sftpDir("bundle")],
+      truncated: true,
+    });
+    const { openCopyMoveDialog } = await import("../app-copy-move.ts");
+    openCopyMoveDialog();
+    (
+      document.getElementById("copy-move-browse-toggle") as HTMLButtonElement
+    ).click();
+
+    await vi.waitFor(() => {
+      expect(
+        document.querySelector(
+          "#copy-move-browser-list .copy-move-folder-item",
+        ),
+      ).not.toBeNull();
+    });
+    const list = document.getElementById(
+      "copy-move-browser-list",
+    ) as HTMLElement;
+    expect(list.querySelector(".copy-move-browser-more")).toBeNull();
+    expect(
+      Array.from(list.querySelectorAll("button")).some(
+        (button) => button.textContent === "Load more folders",
+      ),
+    ).toBe(false);
+    expect(
+      list.querySelector(".copy-move-browser-note")?.textContent,
+    ).toContain("5,000");
+  });
+
+  it("reports an empty SFTP destination inline, not on the status bar", async () => {
+    const { openCopyMoveDialog } = await import("../app-copy-move.ts");
+    openCopyMoveDialog();
+    (document.getElementById("copy-move-path") as HTMLInputElement).value =
+      "   ";
+    (
+      document.getElementById("copy-move-move-btn") as HTMLButtonElement
+    ).click();
+    await vi.waitFor(() => {
+      expect(document.getElementById("copy-move-error")?.textContent).toContain(
+        "Destination folder is required",
+      );
+    });
+    expect(document.getElementById("status")?.textContent).toBe("");
+    expect(mockSftpRename).not.toHaveBeenCalled();
+  });
+
+  it("does not touch the new session's selection or status when the dialog closes mid-move", async () => {
+    const { state } = await import("../state.ts");
+    let finishRename: ((value: unknown) => void) | undefined;
+    mockSftpRename.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finishRename = resolve;
+        }),
+    );
+    const { openCopyMoveDialog, closeCopyMoveDialog } =
+      await import("../app-copy-move.ts");
+    openCopyMoveDialog();
+    (document.getElementById("copy-move-path") as HTMLInputElement).value =
+      "uploads";
+    (
+      document.getElementById("copy-move-move-btn") as HTMLButtonElement
+    ).click();
+    await vi.waitFor(() => {
+      expect(finishRename).toBeDefined();
+    });
+
+    closeCopyMoveDialog();
+    // A new session is current by the time the old move finishes.
+    state.connectionId = "sftp-2";
+    state.connectionIdentity = "sftp-ident-2";
+    state.selectedKeys.clear();
+    state.selectedKeys.add("home/demo/other.txt");
+    document.getElementById("status")!.textContent = "Connected.";
+
+    finishRename?.(undefined);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(mockClearSelection).not.toHaveBeenCalled();
+    expect(state.selectedKeys.has("home/demo/other.txt")).toBe(true);
+    expect(document.getElementById("status")?.textContent).toBe("Connected.");
   });
 });

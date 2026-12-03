@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { SETTING_DEFAULTS, parseSettingsRaw } from "../settings-model.ts";
 
@@ -22,6 +23,7 @@ const mockShowConfirmWithCheckbox =
     (...args: unknown[]) => Promise<{ confirmed: boolean; checked: boolean }>
   >();
 const mockPickTextExport = vi.fn<() => Promise<unknown>>();
+const mockClearLastSftpPinFor = vi.fn<(...args: unknown[]) => void>();
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: mockInvoke,
@@ -50,6 +52,10 @@ vi.mock("../bookmarks.ts", () => ({
 vi.mock("../updater.ts", () => ({
   isUpdaterEnabled: mockIsUpdaterEnabled,
   setUpdateChannel: mockSetUpdateChannel,
+}));
+
+vi.mock("../app-connection.ts", () => ({
+  clearLastSftpPinFor: mockClearLastSftpPinFor,
 }));
 
 vi.mock("../security.ts", () => ({
@@ -784,6 +790,21 @@ describe("settings module", () => {
     await flushMicrotasks();
     expect(mockRemoveBookmark).toHaveBeenCalledWith(saved);
     expect(mockRenderBookmarkList).toHaveBeenCalledTimes(2);
+
+    // M-15: deleting an SFTP entry forgets the host key pinned for its user.
+    const sftpSaved = {
+      name: "Box",
+      endpoint: "box.example:22",
+      access_key: "alice",
+      protocol: "sftp",
+    };
+    mockShowConfirm.mockResolvedValueOnce(true);
+    await onDelete(sftpSaved);
+    await flushMicrotasks();
+    expect(mockClearLastSftpPinFor).toHaveBeenCalledWith(
+      "box.example:22",
+      "alice",
+    );
   });
 
   it("alerts when bookmark deletion fails", async () => {
@@ -1377,12 +1398,13 @@ describe("settings module", () => {
     mockExportBookmarksJson.mockClear();
     exportBtn.click();
     await flushMicrotasks(4);
+    // M-29: the warning covers SFTP passwords, passphrases and private keys too.
     expect(mockShowConfirmWithCheckbox).toHaveBeenCalledWith(
       "Export saved connections (secrets and session tokens optional)",
-      expect.any(String),
+      expect.stringMatching(/SFTP passwords.*SSH private keys/),
       expect.objectContaining({
         okLabel: "Export",
-        checkboxLabel: expect.stringContaining("secret keys"),
+        checkboxLabel: expect.stringContaining("SSH private keys"),
       }),
     );
     expect(mockExportBookmarksJson).not.toHaveBeenCalled();
@@ -2404,5 +2426,106 @@ describe("saved connection edit form", () => {
     // The newer form survives the older save's completion.
     expect(editFormHidden()).toBe(false);
     expect(field("bookmark-edit-name").value).toBe("beta");
+  });
+
+  it("a vault lock drops the open edit form, typed secrets and the list (H-09b)", async () => {
+    mountEditForm();
+    (document.getElementById("bookmark-list") as HTMLElement).innerHTML =
+      "<li>alpha</li>";
+    await openEdit();
+    field("bookmark-edit-secret-key").value = "typed-secret";
+    field("bookmark-edit-session-token").value = "typed-token";
+
+    const settings = await import("../settings.ts");
+    await settings.closeSettingsModalForLock();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(editFormHidden()).toBe(true);
+    expect(field("bookmark-edit-secret-key").value).toBe("");
+    expect(field("bookmark-edit-session-token").value).toBe("");
+    expect(
+      (document.getElementById("bookmark-list") as HTMLElement).children,
+    ).toHaveLength(0);
+
+    // The edit target is gone too: saving after the lock writes nothing.
+    (
+      document.getElementById("bookmark-edit-save") as HTMLButtonElement
+    ).click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(mockUpdateBookmark).not.toHaveBeenCalled();
+  });
+
+  it("resetting an SFTP host key forgets the pin for that user (M-15)", async () => {
+    mountEditForm();
+    const form = document.getElementById("bookmark-edit") as HTMLElement;
+    form.insertAdjacentHTML(
+      "beforeend",
+      `<div id="bookmark-edit-sftp" hidden>
+         <span id="bookmark-edit-sftp-host"></span>
+         <span id="bookmark-edit-sftp-port"></span>
+         <span id="bookmark-edit-sftp-username"></span>
+         <span id="bookmark-edit-sftp-auth"></span>
+         <span id="bookmark-edit-sftp-hostkey"></span>
+       </div>
+       <button type="button" id="bookmark-edit-reset-hostkey">Reset host key</button>`,
+    );
+    const sftpBookmark = {
+      name: "box",
+      endpoint: "sftp://box.example:22",
+      region: "",
+      access_key: "alice",
+      secret_key: "",
+      protocol: "sftp" as const,
+      sftp: { auth: "password" as const, host_key: "SHA256:abc" },
+    };
+    const settings = await import("../settings.ts");
+    settings.editSavedConnection(sftpBookmark);
+    mockShowConfirm.mockResolvedValueOnce(true);
+    mockUpdateBookmark.mockResolvedValueOnce(true);
+
+    (
+      document.getElementById(
+        "bookmark-edit-reset-hostkey",
+      ) as HTMLButtonElement
+    ).click();
+
+    await vi.waitFor(() =>
+      expect(mockClearLastSftpPinFor).toHaveBeenCalledWith(
+        "sftp://box.example:22",
+        "alice",
+      ),
+    );
+  });
+});
+
+describe("settings search reaches the SFTP security notes (L-23)", () => {
+  it("finds the SFTP section by its heading and by a host key note", async () => {
+    const html = readFileSync("src/index.html", "utf8");
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    const securityPanel = doc.getElementById("settings-panel-security");
+    expect(securityPanel).not.toBeNull();
+    document.body.innerHTML = `
+      <div id="settings-overlay" class="modal-overlay active">
+        <div class="settings-tabs">
+          <button class="settings-tab" data-settings-tab="security">Security</button>
+        </div>
+        <div class="settings-panel" data-settings-panel="__search">
+          <p class="settings-search-empty" hidden></p>
+        </div>
+      </div>`;
+    document
+      .getElementById("settings-overlay")
+      ?.append(document.importNode(securityPanel as Element, true));
+
+    const settings = await import("../settings.ts");
+    for (const query of ["sftp", "host key"]) {
+      settings.updateSettingsSearch(query);
+      const groups = document.querySelectorAll(".settings-search-group");
+      const text = Array.from(groups)
+        .map((group) => group.textContent ?? "")
+        .join(" ")
+        .toLowerCase();
+      expect(text, `query "${query}"`).toContain("sftp");
+    }
   });
 });

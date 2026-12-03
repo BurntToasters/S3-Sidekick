@@ -772,7 +772,20 @@ export async function installLayoutTauriMock(
           case "path_exists":
             return false;
           case "head_object":
-            return { content_length: 1024 };
+            // Every field of the native HeadObjectResponse. The inspector
+            // iterates `metadata`, so omitting it fails the docked pane load.
+            return {
+              content_type: "application/octet-stream",
+              content_length: 1024,
+              last_modified: "2025-01-01T12:00:00.000Z",
+              etag: '"layout-etag"',
+              storage_class: "STANDARD",
+              cache_control: "",
+              content_disposition: "",
+              content_encoding: "",
+              server_side_encryption: "",
+              metadata: {},
+            };
           case "copy_object_to": {
             const sourceKey = String(args.srcKey ?? "source");
             const destinationKey = String(args.dstKey ?? "destination");

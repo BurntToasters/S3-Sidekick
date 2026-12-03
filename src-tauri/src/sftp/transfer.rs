@@ -36,13 +36,11 @@
 //! - A checkpoint records bytes that are not on disk. The scratch is fsynced before a checkpoint
 //!   records its length.
 
-use std::future::Future;
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::fs::File as RemoteFile;
 use russh_sftp::protocol::{FileAttributes, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -50,8 +48,8 @@ use tauri::Emitter;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use super::fs::{
-    already_exists, call, classify, free_backup_path, is_dir, is_symlink, kind_of,
-    leftover_backup_warning, validated_path, CallError, LEASE_NAMESPACE, MAX_NAME_BYTES,
+    already_exists, call, free_backup_path, is_dir, is_symlink, kind_of, leftover_backup_warning,
+    settle, validated_path, CallError, LEASE_NAMESPACE, MAX_NAME_BYTES,
 };
 use super::path::{join_remote, split_parent};
 use super::session::{map_sftp_error, require_session, RegisteredSftp, SftpHandle};
@@ -135,7 +133,11 @@ pub(crate) async fn sftp_upload_inner<R: tauri::Runtime>(
     let token = registered.token();
     let _storage_guard = acquire_transfer_storage_cancellable(&token).await?;
     // Re-check the grant and keep the opened handle. The bytes sent are then the bytes it named.
-    let source = crate::path_authority::revalidate_upload_source(&upload_token)?;
+    // The grant re-check opens and inspects the local file, so it runs off the async workers.
+    let source = crate::security::run_blocking(move || {
+        crate::path_authority::revalidate_upload_source(&upload_token)
+    })
+    .await?;
     let expected = source.size;
     let mut file = tokio::fs::File::from_std(source.file);
     let _lease = crate::acquire_s3_mutation_cancellable(
@@ -309,7 +311,11 @@ pub(crate) async fn sftp_download_inner<R: tauri::Runtime>(
         _ => None,
     };
     if checkpoint.is_some() {
-        crate::validate_transfer_recovery_session(&app, &recovery_session)?;
+        let (app, session) = (app.clone(), recovery_session.clone());
+        crate::security::run_blocking(move || {
+            crate::validate_transfer_recovery_session(&app, &session)
+        })
+        .await?;
     }
     // The destination is a file the user picked, or one backend-validated name inside a folder
     // they picked. The webview never supplies an absolute path.
@@ -504,8 +510,27 @@ fn throttle_delay(moved: u64, bytes_per_second: u64, elapsed: Duration) -> Optio
     if bytes_per_second == 0 {
         return None;
     }
-    let target = Duration::from_secs_f64(moved as f64 / bytes_per_second as f64);
+    // A budget too far away to represent is a very long wait, not a panic. The wait is capped by
+    // the transfer's cancel token, so an unreachable budget still never runs unbounded.
+    let seconds = moved as f64 / bytes_per_second as f64;
+    let target = Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX);
     target.checked_sub(elapsed).filter(|wait| !wait.is_zero())
+}
+
+/// The read length for the next chunk, bounded by the stream buffer. The remainder is converted
+/// with a checked conversion, so a 32-bit `usize` cannot truncate a large remainder to a short
+/// read.
+fn next_chunk(remaining: u64) -> usize {
+    usize::try_from(remaining).map_or(STREAM_BUFFER_BYTES, |left| left.min(STREAM_BUFFER_BYTES))
+}
+
+/// Whether an overwrite's temp starts at the private mode. It does when the target exists, so the
+/// new bytes are never more readable than the file they replace. It also does when the user
+/// consented to replace without copying the mode, because the target may appear after the check
+/// and the copy may then be refused. Without consent, a target that appears later refuses the
+/// mode copy, so the server default is safe there.
+fn temp_starts_private(overwrite: bool, replaces_file: bool, allow_mode_change: bool) -> bool {
+    overwrite && (replaces_file || allow_mode_change)
 }
 
 /// The file identity a download must hold on both sides of the transfer.
@@ -559,16 +584,6 @@ async fn remote_identity(
     remote_identity_of(&attrs, path)
 }
 
-/// Await an SFTP call without the cancel race. Finalization steps use this, so a commit either
-/// finishes or fails cleanly.
-async fn settle<T>(
-    handle: &SftpHandle,
-    context: &str,
-    future: impl Future<Output = Result<T, SftpError>>,
-) -> Result<T, CallError> {
-    future.await.map_err(|err| classify(handle, context, &err))
-}
-
 fn rename_message(err: CallError, path: &str) -> String {
     match err {
         CallError::NotFound => format!("Destination folder not found for {}", path),
@@ -617,8 +632,8 @@ fn replaceable(attrs: &FileAttributes, path: &str) -> Result<(), String> {
     }
 }
 
-/// Refuse a target that cannot be published, before any bytes are sent. Returns true when an
-/// overwrite will replace an existing file, so the temp starts private.
+/// Refuse a target that cannot be published, before any bytes are sent. Returns true when the
+/// target exists and an overwrite will replace it.
 async fn check_target(
     handle: &SftpHandle,
     token: &CancelToken,
@@ -837,7 +852,7 @@ async fn stream_source<S: AsyncRead + Unpin, R: tauri::Runtime>(
         if token.is_cancelled() {
             return Err(cancelled_error());
         }
-        let want = STREAM_BUFFER_BYTES.min((expected - sent) as usize);
+        let want = next_chunk(expected - sent);
         let read = read_source(source, &mut buffer[..want], token).await?;
         if read == 0 {
             return Err(format!(
@@ -1162,16 +1177,9 @@ async fn upload_stream<S: AsyncRead + Unpin, R: tauri::Runtime>(
     let (parent, leaf) = split_parent(path)?;
     check_parent(handle, &token, &context, path, &parent).await?;
     let replaces_file = check_target(handle, &token, &context, path, overwrite).await?;
-    let (temp, mut remote) = create_temp(
-        handle,
-        &token,
-        &context,
-        path,
-        &parent,
-        &leaf,
-        replaces_file,
-    )
-    .await?;
+    let private = temp_starts_private(overwrite, replaces_file, allow_mode_change);
+    let (temp, mut remote) =
+        create_temp(handle, &token, &context, path, &parent, &leaf, private).await?;
     let started_at = Instant::now();
     let mut progress = Progress {
         app,
@@ -1237,37 +1245,7 @@ async fn upload_stream<S: AsyncRead + Unpin, R: tauri::Runtime>(
 /// no-follow open itself.
 #[cfg(unix)]
 fn no_follow_flag() -> std::io::Result<i32> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        Ok(0x0002_0000)
-    }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "dragonfly",
-        target_os = "openbsd",
-        target_os = "netbsd"
-    ))]
-    {
-        Ok(0x0000_0100)
-    }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "dragonfly",
-        target_os = "openbsd",
-        target_os = "netbsd"
-    )))]
-    {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "no-follow download scratch opens are unsupported on this Unix platform",
-        ))
-    }
+    Ok(crate::path_authority::no_follow_open_flag())
 }
 
 #[cfg(unix)]
@@ -1333,6 +1311,17 @@ fn scratch_identity(_file: &std::fs::File) -> std::io::Result<Option<ScratchId>>
 /// Open the scratch read-write without following links, owner-only, and report its identity.
 /// With `create` false, a missing scratch is an error.
 fn open_scratch(path: &Path, create: bool) -> std::io::Result<(std::fs::File, Option<ScratchId>)> {
+    open_scratch_with(path, create, crate::harden_private_file)
+}
+
+/// `open_scratch`, with the path-based hardening injected. Hardening runs only after the opened
+/// handle is a regular file and its identity has been checked, so a reparse point is refused
+/// before any DACL is rewritten.
+fn open_scratch_with(
+    path: &Path,
+    create: bool,
+    harden: impl FnOnce(&Path) -> Result<(), String>,
+) -> std::io::Result<(std::fs::File, Option<ScratchId>)> {
     let mut options = std::fs::OpenOptions::new();
     options
         .read(true)
@@ -1364,14 +1353,14 @@ fn open_scratch(path: &Path, create: bool) -> std::io::Result<(std::fs::File, Op
         // `mode` applies only on creation, so tighten a scratch left under a laxer umask too.
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
-    if let Err(err) = crate::harden_private_file(path) {
+    let identity = scratch_identity(&file)?;
+    if let Err(err) = harden(path) {
         eprintln!(
             "Download scratch '{}' could not be restricted to its owner: {}",
             path.display(),
             err
         );
     }
-    let identity = scratch_identity(&file)?;
     Ok((file, identity))
 }
 
@@ -1595,7 +1584,7 @@ async fn download_body<R: tauri::Runtime>(
         if token.is_cancelled() {
             return Err(Stop::Failed(cancelled_error()));
         }
-        let want = STREAM_BUFFER_BYTES.min((remote.size - *written) as usize);
+        let want = next_chunk(remote.size - *written);
         let read = read_remote(
             handle,
             context,
@@ -1746,7 +1735,15 @@ async fn run_download<R: tauri::Runtime>(
         .len();
     let mut offset = 0u64;
     if let Some((id, session)) = &target.checkpoint {
-        let stored = crate::load_transfer_checkpoint_json(app, id, session).map_err(|err| {
+        // Checkpoint I/O and decryption run off the async workers.
+        let loaded = {
+            let (app, id, session) = (app.clone(), id.clone(), session.clone());
+            crate::security::run_blocking(move || {
+                crate::load_transfer_checkpoint_json(&app, &id, &session)
+            })
+            .await
+        };
+        let stored = loaded.map_err(|err| {
             format!(
                 "Failed to load resumable download checkpoint '{}'; checkpoint and scratch data were retained: {}",
                 id, err
@@ -2072,5 +2069,99 @@ mod tests {
             mode_copy_outcome("/home/u/report.txt", detail.to_string(), false, true),
             Ok(())
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_scratch_refuses_a_symlinked_scratch_path() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!(
+            "s3-sidekick-sftp-scratch-symlink-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("important.bin");
+        std::fs::write(&target, b"SAFE").unwrap();
+        let link = dir.join("download.tmp");
+        symlink(&target, &link).unwrap();
+
+        assert!(
+            open_scratch(&link, false).is_err(),
+            "a read-write scratch open must refuse a symlinked scratch path"
+        );
+        assert!(
+            open_scratch(&link, true).is_err(),
+            "a creating scratch open must refuse a symlinked scratch path"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"SAFE");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scratch_hardening_runs_only_after_a_regular_file_is_opened() {
+        use std::cell::Cell;
+
+        let dir = std::env::temp_dir().join(format!(
+            "s3-sidekick-sftp-scratch-harden-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hardened = Cell::new(0u32);
+
+        let scratch = dir.join("download.tmp");
+        let (_file, identity) = open_scratch_with(&scratch, true, |_| {
+            hardened.set(hardened.get() + 1);
+            Ok(())
+        })
+        .unwrap();
+        assert!(identity.is_some());
+        assert_eq!(hardened.get(), 1);
+
+        // A refused open never reaches the path-based hardening, so a link's target keeps its
+        // permissions.
+        let target = dir.join("important.bin");
+        std::fs::write(&target, b"SAFE").unwrap();
+        let link = dir.join("link.tmp");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(open_scratch_with(&link, false, |_| {
+            hardened.set(hardened.get() + 1);
+            Ok(())
+        })
+        .is_err());
+        assert_eq!(hardened.get(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_throttle_wait_too_long_to_represent_is_a_wait_not_a_panic() {
+        // One byte per second with u64::MAX bytes moved asks for more seconds than a Duration holds.
+        assert!(throttle_delay(u64::MAX, 1, Duration::ZERO).is_some());
+    }
+
+    #[test]
+    fn the_next_stream_chunk_is_bounded_by_the_buffer_and_never_truncated() {
+        assert_eq!(next_chunk(3), 3);
+        assert_eq!(
+            next_chunk(STREAM_BUFFER_BYTES as u64 + 1),
+            STREAM_BUFFER_BYTES
+        );
+        // On a 32-bit target a bare cast would keep only the low 32 bits: 4 GiB + 5 becomes 5.
+        assert_eq!(next_chunk((1u64 << 32) + 5), STREAM_BUFFER_BYTES);
+    }
+
+    #[test]
+    fn an_overwrite_temp_starts_private_whenever_the_target_may_keep_its_mode() {
+        // The target is still absent at the check, so only the consent path makes the temp private.
+        assert!(temp_starts_private(true, true, false));
+        assert!(temp_starts_private(true, false, true));
+        assert!(temp_starts_private(true, true, true));
+        // Without consent, a target that appears later refuses the mode copy and is kept.
+        assert!(!temp_starts_private(true, false, false));
+        // A create-only upload replaces nothing, so the server default applies.
+        assert!(!temp_starts_private(false, false, true));
     }
 }

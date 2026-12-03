@@ -196,6 +196,30 @@ body.titlebar-custom #context-menu {
   background: var(--bg-hover);
 }
 
+/* Settings rows: the activatable part is a real button that fills the row. */
+.bookmark-item__select {
+  flex: 1;
+  min-width: 0;
+  display: block;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.bookmark-item__select .bookmark__name,
+.bookmark-item__select .bookmark__endpoint {
+  display: block;
+}
+
+.bookmark-item__select:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: 1px;
+}
+
 .bookmark__name {
   font-size: var(--text-md);
   font-weight: 500;
@@ -235,8 +259,7 @@ body.titlebar-custom #context-menu {
   background: var(--bg-hover);
 }
 
-.bookmark__delete:focus-visible,
-.bookmark-item:focus-visible {
+.bookmark__delete:focus-visible {
   outline: var(--focus-ring-width) solid var(--focus-ring-color);
   outline-offset: 1px;
 }

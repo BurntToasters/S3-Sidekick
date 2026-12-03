@@ -60,6 +60,7 @@ import {
   updateBookmark,
   type Bookmark,
   type BookmarkPatch,
+  type SftpBookmarkPatch,
 } from "./bookmarks.ts";
 import { friendlyError, isLocalEndpoint, plural, escapeHtml } from "./utils.ts";
 import { logActivity } from "./activity-log.ts";
@@ -85,10 +86,38 @@ interface ConnectAttempt {
 const CREDENTIAL_FIELD_IDS = [
   "conn-endpoint",
   "conn-region",
+  "conn-r2-account",
   "conn-access-key",
   "conn-secret-key",
   "conn-session-token",
+  "conn-sftp-host",
+  "conn-sftp-port",
+  "conn-sftp-username",
+  "conn-sftp-auth",
+  "conn-sftp-password",
+  "conn-sftp-passphrase",
+  "conn-sftp-key-choose",
 ];
+
+/**
+ * Add or remove one id in a field's aria-describedby. Other ids (such as a hint)
+ * stay, so an error never overwrites the field's own description.
+ */
+function setDescribedByToken(
+  field: Element,
+  token: string,
+  present: boolean,
+): void {
+  const tokens = (field.getAttribute("aria-describedby") ?? "")
+    .split(/\s+/)
+    .filter((t) => t !== "" && t !== token);
+  if (present) tokens.push(token);
+  if (tokens.length > 0) {
+    field.setAttribute("aria-describedby", tokens.join(" "));
+  } else {
+    field.removeAttribute("aria-describedby");
+  }
+}
 
 let pendingConnectAttempt: ConnectAttempt | null = null;
 /** Access key of the live session; identifies the active saved connection. */
@@ -696,12 +725,7 @@ async function resetSftpHostKey(): Promise<void> {
     );
     return;
   }
-  if (
-    lastSftpPin?.endpoint === identity.endpoint &&
-    lastSftpPin.username === identity.username
-  ) {
-    lastSftpPin = null;
-  }
+  clearLastSftpPinFor(identity.endpoint, identity.username);
   refreshSftpResetButton();
   logActivity(`Reset the saved host key for ${label}.`, "warning");
   showToast(
@@ -710,20 +734,52 @@ async function resetSftpHostKey(): Promise<void> {
   );
 }
 
-/**
- * A live SFTP session lost its connection. Disconnect through the usual flow and
- * say so. Resolves false for anything else, so callers keep their own handling.
- */
-export async function handleSftpConnectionLost(
-  error: unknown,
-): Promise<boolean> {
-  if (state.protocol !== "sftp" || !isSftpConnectionLost(error)) return false;
+/** The connection-lost run in flight for each session, keyed by connection ID. */
+const sftpConnectionLostInFlight = new Map<string, Promise<void>>();
+
+async function reportSftpConnectionLost(): Promise<void> {
   await handleDisconnect();
   const message = "The SFTP connection was lost. Reconnect to continue.";
   setStatus(message, 8000);
   logActivity(message, "warning");
   showToast(message, { type: "warning", duration: 8000 });
+}
+
+/**
+ * A live SFTP session lost its connection. Disconnect through the usual flow and
+ * say so. Concurrent failures of the same session share one run, so the session
+ * is disconnected and reported once. Resolves false for anything else, so
+ * callers keep their own handling.
+ */
+export async function handleSftpConnectionLost(
+  error: unknown,
+): Promise<boolean> {
+  if (state.protocol !== "sftp" || !isSftpConnectionLost(error)) return false;
+  const connectionId = state.connectionId;
+  const inFlight = sftpConnectionLostInFlight.get(connectionId);
+  if (inFlight) {
+    await inFlight;
+    return true;
+  }
+  const run = reportSftpConnectionLost();
+  sftpConnectionLostInFlight.set(connectionId, run);
+  try {
+    await run;
+  } finally {
+    sftpConnectionLostInFlight.delete(connectionId);
+  }
   return true;
+}
+
+/**
+ * Forget the last SFTP host-key pin when it belongs to this endpoint and user.
+ * Called when a saved connection's host key is reset or the connection is
+ * deleted, so the old pin cannot come back on the next connect.
+ */
+export function clearLastSftpPinFor(endpoint: string, username: string): void {
+  if (lastSftpPin?.endpoint === endpoint && lastSftpPin.username === username) {
+    lastSftpPin = null;
+  }
 }
 
 /** Store a host key learned by a trusted connect in the saved bookmark that has none. */
@@ -977,7 +1033,8 @@ function setSwitcherMenuOpen(open: boolean): void {
   if (open) void refreshSwitcherVaultStatus();
 }
 
-function closeSwitcherMenu(): void {
+/** Close the connection switcher if it is open. Lock teardown calls this (H-09a). */
+export function closeSwitcherMenu(): void {
   if (isSwitcherMenuOpen()) setSwitcherMenuOpen(false);
 }
 
@@ -1325,15 +1382,50 @@ export function resetSecretRevealState(): void {
   }
 }
 
+/**
+ * Clear connection-form state that must not survive a vault lock: the last SFTP
+ * host-key pin, the connection name, the R2 account, the inline edit, and every
+ * typed credential (S3 and SFTP, including a picked key). Reveal masks are reset
+ * by resetSecretRevealState().
+ */
+export function clearConnectionFormForLock(): void {
+  lastSftpPin = null;
+  setInlineEditBookmark(null);
+  const nameInput = document.getElementById(
+    "conn-name",
+  ) as HTMLInputElement | null;
+  if (nameInput) nameInput.value = "";
+  setConnectionInputs("", "", "", "");
+  resetProviderPresetFields();
+  setConnectionFormError(null);
+}
+
+/**
+ * Set the Save button's text without touching its icon. The label is a span
+ * inside the button; a button without one gets it, and loses its bare text.
+ */
+function setBookmarkSaveLabel(text: string): void {
+  const btn = document.getElementById("bookmark-save-btn");
+  if (!btn) return;
+  let label = btn.querySelector<HTMLElement>(".bookmark-save-btn__label");
+  if (!label) {
+    for (const node of Array.from(btn.childNodes)) {
+      if (node.nodeType === Node.TEXT_NODE) node.remove();
+    }
+    label = document.createElement("span");
+    label.className = "bookmark-save-btn__label";
+    btn.appendChild(label);
+  }
+  label.textContent = text;
+}
+
 function setInlineEditBookmark(bookmark: Bookmark | null): void {
   inlineEditRevision += 1;
   inlineEditingBookmark = bookmark;
   duplicateDraft = false;
   // A saved connection keeps its protocol: the radios stay put while editing.
   setProtocolRadiosDisabled(bookmark !== null || formDisabledByWork);
-  const saveBtn = document.getElementById("bookmark-save-btn");
-  if (saveBtn)
-    saveBtn.textContent = bookmark ? "Update connection" : "Save connection";
+  setBookmarkSaveLabel(bookmark ? "Update connection" : "Save connection");
   const nameInput = document.getElementById(
     "conn-name",
   ) as HTMLInputElement | null;
@@ -1342,6 +1434,20 @@ function setInlineEditBookmark(bookmark: Bookmark | null): void {
 
 /** Open the connect form prefilled for editing one saved connection. */
 export function editSavedConnectionInline(bookmark: Bookmark): void {
+  if (!state.connected) {
+    applySavedConnectionEdit(bookmark);
+    return;
+  }
+  // The live session must end first. The form stays as it is unless the user
+  // confirms and the disconnect succeeds.
+  void (async () => {
+    if (!(await confirmSessionTeardown("Editing a saved connection"))) return;
+    if (!(await handleDisconnect())) return;
+    applySavedConnectionEdit(bookmark);
+  })();
+}
+
+function applySavedConnectionEdit(bookmark: Bookmark): void {
   setInlineEditBookmark(bookmark);
   if (bookmark.protocol === "sftp" && bookmark.sftp) {
     setSftpConnectionInputs(sftpValuesFromBookmark(bookmark));
@@ -1355,13 +1461,6 @@ export function editSavedConnectionInline(bookmark: Bookmark): void {
     );
   }
   setConnectionFormError(null);
-  if (state.connected) {
-    void (async () => {
-      if (await confirmSessionTeardown("Editing a saved connection")) {
-        await handleDisconnect();
-      }
-    })();
-  }
   const endpoint = document.getElementById(
     "conn-endpoint",
   ) as HTMLInputElement | null;
@@ -1465,6 +1564,7 @@ export function refreshSavedConnectionsList(): void {
         try {
           await removeBookmark(bookmark);
           forgetConnectionLocation(bookmark.name, bookmark.endpoint);
+          clearLastSftpPinFor(bookmark.endpoint, bookmark.access_key);
           if (isInlineEditing()) setInlineEditBookmark(null);
         } catch (err) {
           const message = `Could not delete "${bookmark.name}": ${friendlyError(err)}`;
@@ -1489,12 +1589,15 @@ export function refreshSavedConnectionsList(): void {
       onEdit: (bookmark) => {
         editSavedConnectionInline(bookmark);
       },
+      isBusy: () => formDisabledByWork,
       onDuplicate: (bookmark) => {
         duplicateSavedConnection(bookmark);
       },
     },
   );
   labelSftpSavedRows(savedList, filterInput?.value ?? "");
+  // A list re-rendered during a busy connect keeps its buttons disabled.
+  setSavedListButtonsDisabled(savedList, formDisabledByWork);
   const loadError = getBookmarkLoadError();
   if (loadError) {
     // The list may be the readable backup, but it is read-only. Say so where
@@ -1609,6 +1712,8 @@ export function refreshBookmarkBar(): void {
 }
 
 export async function handleNewConnection(): Promise<void> {
+  // A connect or test owns the form; clearing it now would pull inputs from under it.
+  if (formDisabledByWork) return;
   if (state.connected) {
     if (!(await confirmSessionTeardown("Starting a new connection"))) return;
     if (!(await handleDisconnect())) return;
@@ -1616,6 +1721,7 @@ export async function handleNewConnection(): Promise<void> {
   setConnectionInputs("", "", "", "");
   setInlineEditBookmark(null);
   resetProviderPresetFields();
+  resetSecretRevealState();
   setConnectionFormError(null);
   (document.getElementById("conn-endpoint") as HTMLInputElement).focus();
   setStatus("Ready for a new connection.", 5000);
@@ -1655,6 +1761,14 @@ const MISSING_SECRET_COPY: Record<
   },
 };
 
+/**
+ * An S3 secret key is trimmed, as its stored form always was. An SFTP password
+ * or passphrase is sent exactly as typed, spaces included.
+ */
+function normalizeTypedSecret(kind: MissingSecretKind, value: string): string {
+  return kind === "secret" ? value.trim() : value;
+}
+
 async function promptForMissingSecret(
   name: string,
   kind: MissingSecretKind = "secret",
@@ -1664,27 +1778,37 @@ async function promptForMissingSecret(
     inputType: "password",
     inputPlaceholder: copy.placeholder,
     okLabel: "Connect",
-    validate: async (value: string) => value.trim().length > 0 || copy.empty,
+    validate: async (value: string) =>
+      normalizeTypedSecret(kind, value).length > 0 || copy.empty,
   });
   if (entered === null) {
     setStatus("Connection cancelled.", 5000);
     return null;
   }
-  return entered.trim();
+  return normalizeTypedSecret(kind, entered);
 }
+
+/** The word the secret prompts and store offers use for each kind of secret. */
+const SECRET_NOUN: Record<MissingSecretKind, string> = {
+  secret: "secret key",
+  password: "password",
+  passphrase: "passphrase",
+};
 
 async function offerToStoreSecret(
   name: string,
   endpoint: string,
   accessKey: string,
   secretKey: string,
-): Promise<void> {
+  kind: MissingSecretKind = "secret",
+): Promise<boolean> {
+  const noun = SECRET_NOUN[kind];
   const store = await showConfirm(
-    "Store secret key?",
-    `Save the secret key with "${name}" so you are not asked for it next time?`,
+    `Store ${noun}?`,
+    `Save the ${noun} with "${name}" so you are not asked for it next time?`,
     { okLabel: "Store" },
   );
-  if (!store) return;
+  if (!store) return false;
   try {
     const updated = await updateBookmark(
       { endpoint, access_key: accessKey },
@@ -1692,12 +1816,73 @@ async function offerToStoreSecret(
     );
     setStatus(
       updated
-        ? `Stored the secret key for "${name}".`
+        ? `Stored the ${noun} for "${name}".`
         : "That saved connection is no longer saved.",
       5000,
     );
+    return updated;
   } catch (err) {
-    setStatus(`Could not store the secret key: ${friendlyError(err)}`, 8000);
+    setStatus(`Could not store the ${noun}: ${friendlyError(err)}`, 8000);
+    return false;
+  }
+}
+
+/**
+ * The connect wrote the last-connection record without a typed secret. When the
+ * user agreed to store it, the record is written again with it, so a restart
+ * restores the secret as it did before. A declined store never reaches here.
+ */
+async function rememberAgreedSecretS3(
+  endpoint: string,
+  accessKey: string,
+  secret: string,
+  sessionToken: string,
+): Promise<void> {
+  const connectionId = state.connectionId;
+  if (!connectionId) return;
+  try {
+    await saveConnection(
+      connectionId,
+      endpoint,
+      getConnectionInputs().region,
+      accessKey,
+      secret,
+      sessionToken,
+    );
+  } catch (err) {
+    logActivity(
+      `Could not update the last connection: ${friendlyError(err)}`,
+      "warning",
+    );
+  }
+}
+
+/** SFTP twin of rememberAgreedSecretS3: the record keeps its host key and key. */
+async function rememberAgreedSecretSftp(
+  bookmark: Bookmark,
+  secret: string,
+): Promise<void> {
+  const connectionId = state.connectionId;
+  const sftp = bookmark.sftp;
+  if (!connectionId || !sftp) return;
+  const input: SftpSavedConnectionInput = {
+    endpoint: bookmark.endpoint,
+    username: bookmark.access_key,
+    secret,
+    auth: sftp.auth,
+  };
+  if (sftp.auth === "key" && sftp.private_key) {
+    input.privateKey = sftp.private_key;
+  }
+  const hostKey = sftpPinFor(bookmark.endpoint, bookmark.access_key);
+  if (hostKey) input.hostKey = hostKey;
+  try {
+    await saveSftpConnection(connectionId, input);
+  } catch (err) {
+    logActivity(
+      `Could not update the last connection: ${friendlyError(err)}`,
+      "warning",
+    );
   }
 }
 
@@ -1743,14 +1928,17 @@ export async function switchToBookmark(
   // starts a newer connect generation that wins via generation guards.
   setConnectionInputs(endpoint, region, accessKey, secret, sessionToken);
   setStatus(`Connecting to "${name}"…`, 5000);
-  await handleConnect();
+  await handleConnect({ secretIsOneTime: secretWasPrompted });
   if (
     secretWasPrompted &&
     state.connected &&
     state.endpoint === endpoint &&
     connectedAccessKey === accessKey
   ) {
-    await offerToStoreSecret(name, endpoint, accessKey, secret);
+    const stored = await offerToStoreSecret(name, endpoint, accessKey, secret);
+    if (stored) {
+      await rememberAgreedSecretS3(endpoint, accessKey, secret, sessionToken);
+    }
   }
 }
 
@@ -1781,7 +1969,11 @@ async function switchToSftpBookmark(bookmark: Bookmark): Promise<void> {
   );
   setStatus(`Connecting to "${bookmark.name}"…`, 5000);
   const passphraseSink: { value: string | null } = { value: null };
-  await handleConnect({ promptForPassphrase: true, passphraseSink });
+  await handleConnect({
+    promptForPassphrase: true,
+    passphraseSink,
+    secretIsOneTime: secretWasPrompted,
+  });
   const enteredSecret =
     passphraseSink.value ?? (secretWasPrompted ? secret : null);
   if (
@@ -1790,12 +1982,14 @@ async function switchToSftpBookmark(bookmark: Bookmark): Promise<void> {
     state.endpoint === bookmark.endpoint &&
     connectedAccessKey === bookmark.access_key
   ) {
-    await offerToStoreSecret(
+    const stored = await offerToStoreSecret(
       bookmark.name,
       bookmark.endpoint,
       bookmark.access_key,
       enteredSecret,
+      values.auth === "key" ? "passphrase" : "password",
     );
+    if (stored) await rememberAgreedSecretSftp(bookmark, enteredSecret);
   }
 }
 
@@ -1814,7 +2008,7 @@ export function setConnectionFormError(
     const field = document.getElementById(id);
     if (!field) continue;
     field.removeAttribute("aria-invalid");
-    field.removeAttribute("aria-describedby");
+    setDescribedByToken(field, "conn-form-error", false);
   }
   const el = document.getElementById("conn-form-error");
   if (el) {
@@ -1830,7 +2024,7 @@ export function setConnectionFormError(
     const field = document.getElementById(invalidFieldId);
     if (field) {
       field.setAttribute("aria-invalid", "true");
-      if (el) field.setAttribute("aria-describedby", "conn-form-error");
+      if (el) setDescribedByToken(field, "conn-form-error", true);
       if (shouldFocus) field.focus();
     }
   }
@@ -1880,6 +2074,7 @@ function setConnectionFormDisabled(disabled: boolean): void {
     "conn-switcher-new",
     "conn-saved-filter",
     "bookmark-save-btn",
+    "reconnect-card-btn",
   ];
   for (const id of ids) {
     const el = document.getElementById(id) as
@@ -1898,12 +2093,23 @@ function setConnectionFormDisabled(disabled: boolean): void {
   const savedList = document.getElementById("conn-saved-list");
   if (savedList) {
     savedList.classList.toggle("conn-saved-list--disabled", disabled);
-    savedList
-      .querySelectorAll<HTMLElement>(".bookmark-item")
-      .forEach((item) => {
-        item.tabIndex = disabled ? -1 : 0;
-      });
+    setSavedListButtonsDisabled(savedList, disabled);
   }
+}
+
+/**
+ * Disable or enable the buttons inside each saved row. The rows themselves keep
+ * their tab order; the buttons are what a keyboard user reaches.
+ */
+function setSavedListButtonsDisabled(
+  list: HTMLElement,
+  disabled: boolean,
+): void {
+  list
+    .querySelectorAll<HTMLButtonElement>(".bookmark-item button")
+    .forEach((button) => {
+      button.disabled = disabled;
+    });
 }
 
 /** Cancel the in-flight connect. Any session it establishes is torn down. */
@@ -2179,6 +2385,12 @@ export interface ConnectOptions {
   promptForPassphrase?: boolean;
   /** Receives a passphrase the user typed for that prompt, so it can be offered for storage. */
   passphraseSink?: { value: string | null };
+  /**
+   * The secret in the form was typed at a prompt for this connect, not read from
+   * the saved connection. It is left out of the last-connection record, so a
+   * declined store leaves nothing behind and the next connect asks again.
+   */
+  secretIsOneTime?: boolean;
 }
 
 /** True when the connect ended because the user cancelled a dialog, not because of a failure. */
@@ -2260,6 +2472,8 @@ async function connectSftpForForm(
         "passphrase",
       );
       if (entered === null) throw new Error(USER_CANCELLED_CONNECT);
+      // Cancel can land while the prompt is open: never reconnect after it.
+      if (isCancelled()) throw new Error(USER_CANCELLED_CONNECT);
       passphrase = entered;
       if (options.passphraseSink) options.passphraseSink.value = entered;
     }
@@ -2320,6 +2534,13 @@ export async function handleConnect(
   }
 
   setConnectionFormError(null);
+  // Confirm cleartext before this connect takes the pending slot or the busy
+  // state. A declined dialog then cannot reset a connect that is still running,
+  // and a dialog left open cannot be cancelled as if it were the connect.
+  if (!(await confirmCleartextEndpoint(endpoint))) {
+    setStatus("Connection cancelled.", 5000);
+    return;
+  }
   state.connecting = true;
   const attempt: ConnectAttempt = { cancelled: false, sessionId: "" };
   pendingConnectAttempt = attempt;
@@ -2331,12 +2552,6 @@ export async function handleConnect(
   let focusAfterFailure: string | null = null;
 
   try {
-    if (!(await confirmCleartextEndpoint(endpoint))) {
-      setStatus("Connection cancelled.", 5000);
-      return;
-    }
-    if (attempt.cancelled) return;
-
     setStatus("Connecting…");
     const connectionAttempt: Promise<{
       region: string;
@@ -2373,22 +2588,24 @@ export async function handleConnect(
     }
     try {
       if (sftpForm && resolved.sftp) {
-        await saveSftpConnection(
-          establishedConnectionId,
-          sftpSaveInput(
-            sftpForm,
-            endpoint,
-            resolved.sftp.hostKey,
-            options.passphraseSink?.value ?? sftpForm.passphrase,
-          ),
+        const record = sftpSaveInput(
+          sftpForm,
+          endpoint,
+          resolved.sftp.hostKey,
+          options.passphraseSink?.value ?? sftpForm.passphrase,
         );
+        const secretIsOneTime =
+          options.secretIsOneTime === true ||
+          typeof options.passphraseSink?.value === "string";
+        if (secretIsOneTime) record.secret = "";
+        await saveSftpConnection(establishedConnectionId, record);
       } else {
         await saveConnection(
           establishedConnectionId,
           endpoint,
           resolved.region,
           accessKey,
-          secretKey,
+          options.secretIsOneTime === true ? "" : secretKey,
           sessionToken,
         );
       }
@@ -2517,17 +2734,22 @@ export async function handleConnect(
         )
       : "conn-endpoint";
   } finally {
-    if (pendingConnectAttempt === attempt) pendingConnectAttempt = null;
-    if (workflowGeneration) {
-      finishConnecting(workflowGeneration);
-    } else if (!state.connected) {
-      state.connecting = false;
-    }
-    if (
-      !workflowGeneration ||
-      currentConnectionGeneration() === workflowGeneration
-    ) {
-      setConnectButtonBusy(false);
+    // Shared busy state belongs to the attempt that holds the pending slot. A
+    // superseded attempt must not reset what a newer connect now owns.
+    const ownsAttempt = pendingConnectAttempt === attempt;
+    if (ownsAttempt) pendingConnectAttempt = null;
+    if (ownsAttempt) {
+      if (workflowGeneration) {
+        finishConnecting(workflowGeneration);
+      } else if (!state.connected) {
+        state.connecting = false;
+      }
+      if (
+        !workflowGeneration ||
+        currentConnectionGeneration() === workflowGeneration
+      ) {
+        setConnectButtonBusy(false);
+      }
     }
     if (focusAfterFailure) focusConnectionField(focusAfterFailure);
     refreshSftpResetButton();
@@ -2654,6 +2876,14 @@ async function endTestSession(
   await disconnect(testSessionId);
 }
 
+/** A test's throwaway session would not close, so it may still be open: say so. */
+function reportTestSessionCleanupFailure(err: unknown): void {
+  const message = `Connection test cleanup failed, and the test session may still be open: ${friendlyError(err)}`;
+  setStatus(message, 8000);
+  logActivity(message, "error");
+  showToast(message, { type: "error", duration: 8000 });
+}
+
 /**
  * Abandon an in-flight connection test (lock paths). The throwaway session it
  * may already have published is released; the workflow's own generation guard
@@ -2671,7 +2901,9 @@ export function cancelPendingTestConnection(): void {
   setTestButtonBusy(false);
   if (!state.connecting && !inlineEditSaving) setConnectionFormDisabled(false);
   if (attempt?.sessionId) {
-    void endTestSession(attempt.sessionId, attempt.generation);
+    void endTestSession(attempt.sessionId, attempt.generation).catch(
+      reportTestSessionCleanupFailure,
+    );
   }
 }
 
@@ -2763,17 +2995,20 @@ export async function handleTestConnection(): Promise<void> {
   } finally {
     // Belt and braces: a test never leaves a live session behind, and it
     // never closes a newer real session that replaced its throwaway one.
+    const ownsAttempt = pendingTestAttempt === attempt;
     try {
       await endTestSession(attempt.sessionId, attempt.generation);
-    } catch {
-      // Already reported through the catch path above when relevant.
+    } catch (cleanupErr) {
+      reportTestSessionCleanupFailure(cleanupErr);
     }
-    if (pendingTestAttempt === attempt) pendingTestAttempt = null;
-    testConnectionInFlight = false;
-    dom.connectBtn.disabled = false;
-    if (!state.connecting && !inlineEditSaving)
-      setConnectionFormDisabled(false);
-    setTestButtonBusy(false);
+    if (ownsAttempt) {
+      pendingTestAttempt = null;
+      testConnectionInFlight = false;
+      dom.connectBtn.disabled = false;
+      if (!state.connecting && !inlineEditSaving)
+        setConnectionFormDisabled(false);
+      setTestButtonBusy(false);
+    }
     refreshConnectionSwitcher();
   }
 }
@@ -2828,17 +3063,20 @@ async function handleSftpTestConnection(): Promise<void> {
     setStatus(message, 8000);
     logActivity(message, "error");
   } finally {
+    const ownsAttempt = pendingTestAttempt === attempt;
     try {
       await endTestSession(attempt.sessionId, attempt.generation);
-    } catch {
-      // Already reported through the catch path above when relevant.
+    } catch (cleanupErr) {
+      reportTestSessionCleanupFailure(cleanupErr);
     }
-    if (pendingTestAttempt === attempt) pendingTestAttempt = null;
-    testConnectionInFlight = false;
-    dom.connectBtn.disabled = false;
-    if (!state.connecting && !inlineEditSaving)
-      setConnectionFormDisabled(false);
-    setTestButtonBusy(false);
+    if (ownsAttempt) {
+      pendingTestAttempt = null;
+      testConnectionInFlight = false;
+      dom.connectBtn.disabled = false;
+      if (!state.connecting && !inlineEditSaving)
+        setConnectionFormDisabled(false);
+      setTestButtonBusy(false);
+    }
     refreshConnectionSwitcher();
   }
 }
@@ -3262,26 +3500,67 @@ async function saveDraftAsBookmark(draft: {
   const existing = getBookmarks().find(
     (b) => b.endpoint === endpoint && b.access_key === accessKey,
   );
+  // SFTP forms have no access key field: their collision names the username.
+  const sftpDraft = draft.sftp;
+  const identity = sftpDraft
+    ? {
+        fieldId: "conn-sftp-username",
+        pair: "host and username",
+        change: "Change the username or host",
+      }
+    : {
+        fieldId: "conn-access-key",
+        pair: "endpoint and access key",
+        change: "Change the access key or endpoint",
+      };
+  const secretNoun = sftpDraft
+    ? sftpDraft.auth === "key"
+      ? "passphrase"
+      : "password"
+    : "secret key";
   if (existing && duplicateDraft) {
-    const message =
-      "A saved connection already uses this endpoint and access key. Change the access key or endpoint to save a copy.";
-    setConnectionFormError(message, "conn-access-key");
+    const message = `A saved connection already uses this ${identity.pair}. ${identity.change} to save a copy.`;
+    setConnectionFormError(message, identity.fieldId);
     setStatus(message);
     return;
   }
   if (existing) {
-    if (secretKey && secretKey !== existing.secret_key) {
+    // An SFTP save can change the auth method and the key. Those change with
+    // the secret, as one block, after the same confirmation S3 uses.
+    const settingsChanged =
+      sftpDraft !== undefined &&
+      existing.sftp !== undefined &&
+      (sftpDraft.auth !== existing.sftp.auth ||
+        sftpDraft.private_key !== existing.sftp.private_key);
+    const secretChanged = secretKey !== "" && secretKey !== existing.secret_key;
+    if (settingsChanged || secretChanged) {
       const replace = await showConfirm(
         "Update saved connection",
-        `"${existing.name}" already uses this endpoint and access key. Replace its stored secret key with the one you entered?`,
+        settingsChanged
+          ? `"${existing.name}" already uses this ${identity.pair}. Replace its sign-in settings and stored ${secretNoun} with the ones you entered?`
+          : `"${existing.name}" already uses this ${identity.pair}. Replace its stored ${secretNoun} with the one you entered?`,
         { okLabel: "Replace" },
       );
       if (replace) {
         try {
-          await updateBookmark(existing, { secret_key: secretKey });
-          showToast(`Updated the secret key for "${existing.name}".`, {
-            type: "success",
-          });
+          if (sftpDraft && settingsChanged) {
+            const sftpPatch: SftpBookmarkPatch = {
+              auth: sftpDraft.auth,
+              private_key: sftpDraft.private_key ?? null,
+            };
+            const hostKey = sftpPinFor(endpoint, accessKey);
+            if (hostKey) sftpPatch.host_key = hostKey;
+            await updateBookmark(existing, {
+              secret_key: secretKey,
+              sftp: sftpPatch,
+            });
+            showToast(`Updated "${existing.name}".`, { type: "success" });
+          } else {
+            await updateBookmark(existing, { secret_key: secretKey });
+            showToast(`Updated the ${secretNoun} for "${existing.name}".`, {
+              type: "success",
+            });
+          }
         } catch (err) {
           setConnectionFormError(
             `Could not update "${existing.name}": ${friendlyError(err)}`,

@@ -197,7 +197,12 @@ pub(super) fn map_create_only_write_error<E: std::fmt::Debug>(
     action: &str,
 ) -> String {
     if overwrite {
-        return format!("Failed to {} '{}': {:?}", action, key, err);
+        return format!(
+            "Failed to {} '{}': {}",
+            action,
+            key,
+            redact_sensitive(&format!("{:?}", err))
+        );
     }
     if is_destination_occupied(err) {
         return destination_conflict_error(key);
@@ -213,7 +218,12 @@ pub(super) fn map_create_only_write_error<E: std::fmt::Debug>(
             ),
         );
     }
-    format!("Failed to {} '{}': {:?}", action, key, err)
+    format!(
+        "Failed to {} '{}': {}",
+        action,
+        key,
+        redact_sensitive(&format!("{:?}", err))
+    )
 }
 
 /// A create-only write can commit while its response is lost. The SDK (or the
@@ -376,7 +386,13 @@ fn is_aws_s3_service_host(host: &str) -> bool {
         || ends_with(&["s3-fips", "dualstack", "<region>"])
         || ends_with(&["s3-accelerate"])
         || ends_with(&["s3-accelerate", "dualstack"])
-        || ends_with(&["<vpce>", "s3", "<region>", "vpce"])
+        // Labels in front of the interface endpoint id name a bucket. An
+        // `accesspoint` or `control` label names another service, so those
+        // hosts fail closed rather than inheriting the object API's authority.
+        || (ends_with(&["<vpce>", "s3", "<region>", "vpce"])
+            && !labels[..labels.len() - 4]
+                .iter()
+                .any(|label| matches!(*label, "accesspoint" | "control")))
 }
 
 pub(super) fn apply_aws_copy_create_only_guard(
@@ -440,7 +456,11 @@ pub(super) async fn destination_object_exists(
     match result {
         Ok(_) => Ok(true),
         Err(err) if is_not_found(&err) => Ok(false),
-        Err(err) => Err(format!("Failed to check destination '{}': {}", key, err)),
+        Err(err) => Err(format!(
+            "Failed to check destination '{}': {}",
+            key,
+            redact_sensitive(&err.to_string())
+        )),
     }
 }
 
@@ -461,7 +481,13 @@ pub(super) async fn prefix_has_content(
         _ = cancel.cancelled() => return Err(cancelled_error()),
         result = request => result,
     }
-    .map_err(|e| format!("Failed to check destination prefix '{}': {}", prefix, e))?;
+    .map_err(|e| {
+        format!(
+            "Failed to check destination prefix '{}': {}",
+            prefix,
+            redact_sensitive(&e.to_string())
+        )
+    })?;
     // Some S3-compatible providers omit KeyCount, so the returned entries are
     // authoritative when present.
     Ok(output.key_count().unwrap_or(0) > 0

@@ -406,7 +406,70 @@ describe("bookmark import/export/list rendering", () => {
       () => {},
       () => {},
     );
-    expect(emptyList.textContent).toContain("No bookmarks saved");
+    expect(emptyList.textContent).toContain("No saved connections");
+  });
+
+  it("makes each Settings row a real button for activation, not an ARIA button", async () => {
+    standardMock([alphaBookmark]);
+    const bookmarks = await loadBookmarksModule();
+    await bookmarks.loadBookmarks();
+
+    const list = document.createElement("ul");
+    const onSelect = vi.fn();
+    bookmarks.renderBookmarkList(list, onSelect, vi.fn());
+
+    const row = list.querySelector(".bookmark-item") as HTMLLIElement;
+    expect(row.getAttribute("role")).toBeNull();
+    expect(row.getAttribute("tabindex")).toBeNull();
+    const select = row.querySelector(
+      "button.bookmark-item__select",
+    ) as HTMLButtonElement;
+    expect(select).not.toBeNull();
+    expect(select.getAttribute("type")).toBe("button");
+    // Button and text layout lives in the stylesheet, not in inline styles.
+    expect(select.getAttribute("style")).toBeNull();
+    expect(row.querySelector("[style]")).toBeNull();
+
+    select.click();
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    expect(onSelect).toHaveBeenCalledWith(alphaBookmark);
+  });
+
+  it("Escape on an open row menu closes only that menu", async () => {
+    standardMock([alphaBookmark]);
+    const bookmarks = await loadBookmarksModule();
+    await bookmarks.loadBookmarks();
+
+    const list = document.createElement("ul");
+    document.body.appendChild(list);
+    const onDocumentKeydown = vi.fn();
+    document.addEventListener("keydown", onDocumentKeydown);
+    try {
+      bookmarks.renderBookmarkList(list, vi.fn(), vi.fn(), {
+        layout: "connection",
+        onRename: vi.fn(),
+      });
+      const menuButton = list.querySelector(
+        ".bookmark__menu",
+      ) as HTMLButtonElement;
+      const menu = list.querySelector(".bookmark-row-menu") as HTMLElement;
+      menuButton.click();
+      expect(menu.hidden).toBe(false);
+
+      const escape = new KeyboardEvent("keydown", {
+        key: "Escape",
+        bubbles: true,
+        cancelable: true,
+      });
+      menuButton.dispatchEvent(escape);
+
+      expect(menu.hidden).toBe(true);
+      expect(escape.defaultPrevented).toBe(true);
+      expect(onDocumentKeydown).not.toHaveBeenCalled();
+    } finally {
+      document.removeEventListener("keydown", onDocumentKeydown);
+      list.remove();
+    }
   });
 
   it("ignores removeBookmark for a bookmark that is not saved", async () => {
@@ -990,5 +1053,91 @@ describe("SFTP host key edits", () => {
     ).rejects.toThrow("Those details are not valid");
     expect(bookmarks.getBookmarks()).toEqual([sftpBookmark]);
     expect(commandCalls("save_bookmarks")).toHaveLength(0);
+  });
+});
+
+describe("SFTP auth, key, and secret patches", () => {
+  const sftpIdentity = {
+    endpoint: "sftp://example.com:22",
+    access_key: "alice",
+  };
+
+  it("changes the auth method, the private key, and the secret together", async () => {
+    standardMock([sftpBookmark]);
+    const bookmarks = await loadBookmarksModule();
+    await bookmarks.loadBookmarks();
+
+    await expect(
+      bookmarks.updateBookmark(sftpIdentity, {
+        secret_key: "new-password",
+        sftp: { auth: "password", private_key: null },
+      }),
+    ).resolves.toBe(true);
+
+    const row = bookmarks.getBookmarks()[0];
+    expect(row.secret_key).toBe("new-password");
+    expect(row.sftp).toEqual({
+      auth: "password",
+      host_key: "ssh-ed25519 AAAAC3",
+    });
+    const saves = commandCalls("save_bookmarks");
+    const persisted = JSON.parse(
+      (saves.at(-1)![1] as { json: string }).json,
+    ) as Array<{ secret_key: string; sftp: Record<string, unknown> }>;
+    expect(persisted[0].secret_key).toBe("new-password");
+    expect(persisted[0].sftp).toEqual({
+      auth: "password",
+      host_key: "ssh-ed25519 AAAAC3",
+    });
+  });
+
+  it("replaces the private key without touching the auth method", async () => {
+    standardMock([sftpBookmark]);
+    const bookmarks = await loadBookmarksModule();
+    await bookmarks.loadBookmarks();
+
+    await expect(
+      bookmarks.updateBookmark(sftpIdentity, {
+        sftp: { private_key: "NEW-KEY-TEXT" },
+      }),
+    ).resolves.toBe(true);
+    expect(bookmarks.getBookmarks()[0].sftp).toEqual({
+      auth: "key",
+      private_key: "NEW-KEY-TEXT",
+      host_key: "ssh-ed25519 AAAAC3",
+    });
+  });
+});
+
+describe("saved-connection row clicks while the form is busy", () => {
+  it("connect buttons and rows do nothing while busy, and work once idle", async () => {
+    standardMock([alphaBookmark]);
+    const bookmarks = await loadBookmarksModule();
+    await bookmarks.loadBookmarks();
+    let busy = true;
+
+    const connectionList = document.createElement("ul");
+    const onSelect = vi.fn();
+    bookmarks.renderBookmarkList(connectionList, onSelect, () => {}, {
+      layout: "connection",
+      isBusy: () => busy,
+    });
+    (
+      connectionList.querySelector("[data-connect]") as HTMLButtonElement
+    ).click();
+    expect(onSelect).not.toHaveBeenCalled();
+
+    const defaultList = document.createElement("ul");
+    bookmarks.renderBookmarkList(defaultList, onSelect, () => {}, {
+      isBusy: () => busy,
+    });
+    (defaultList.querySelector(".bookmark-item") as HTMLLIElement).click();
+    expect(onSelect).not.toHaveBeenCalled();
+
+    busy = false;
+    (
+      connectionList.querySelector("[data-connect]") as HTMLButtonElement
+    ).click();
+    expect(onSelect).toHaveBeenCalledWith(alphaBookmark);
   });
 });

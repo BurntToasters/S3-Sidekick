@@ -1,26 +1,47 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 // The registry only needs the pure rules here, so the modules it drives are
 // replaced with empty stand-ins (the same graph the context-menu suite uses).
-vi.mock("../browser.ts", () => ({}));
+vi.mock("../browser.ts", () => ({
+  CONNECTION_RESET_EVENT: "s3-sidekick:connection-reset",
+}));
 vi.mock("../info-panel.ts", () => ({
   infoPanelShowsEntries: () => false,
   openInfoPanel: () => Promise.resolve(),
 }));
-vi.mock("../preview.ts", () => ({}));
-vi.mock("../app-objects.ts", () => ({}));
+vi.mock("../preview.ts", () => ({
+  canPreview: () => false,
+  openPreview: () => Promise.resolve(),
+}));
+vi.mock("../app-objects.ts", () => ({
+  isAwsEndpoint: () => false,
+}));
 vi.mock("../app-downloads.ts", () => ({}));
 vi.mock("../app-upload.ts", () => ({}));
 vi.mock("../app-copy-move.ts", () => ({}));
 vi.mock("../activity-log.ts", () => ({}));
 vi.mock("../app-status.ts", () => ({}));
-vi.mock("../app-layout.ts", () => ({}));
-vi.mock("../connection.ts", () => ({ invokeS3: () => Promise.resolve("") }));
+vi.mock("../app-layout.ts", () => ({ syncModalLayerState: () => undefined }));
+vi.mock("../connection.ts", () => ({
+  invokeS3: () => Promise.resolve(""),
+  invokeS3For: () => Promise.resolve(""),
+  captureConnectionSnapshot: () => ({
+    connectionId: "conn-1",
+    connectionIdentity: "ident-1",
+    endpoint: "https://s3.example.test",
+    bucket: "reports",
+    prefix: "",
+  }),
+  connectionIdentityChanged: () => false,
+}));
 
 import {
   getObjectAction,
   isOfferedFor,
+  openShareLinkDialog,
   resolveActionLabel,
+  restoreBarDeleteAfterRun,
+  syncSelectionBar,
   type ObjectActionContext,
 } from "../object-actions.ts";
 import { state } from "../state.ts";
@@ -256,5 +277,182 @@ describe("download availability for folders", () => {
       total: 1,
     });
     expect(available("download", value)).toBe(true);
+  });
+});
+
+/*
+ * Failure modes, written before the change:
+ * - The macOS Delete chord is frozen at import, while platformName is still
+ *   "unknown", so the menu and palette show "Delete" (M-30).
+ * - The Share link dialog title carries the menu's ellipsis (L-24c).
+ * - The Copy/move bar button keeps its first title and aria-label after the
+ *   label changes to Move to… or Copy to… (H-19f).
+ * - A name_lossy selection can re-enable Delete after a run, and a run's
+ *   end leaves Delete disabled with no reason (H-17).
+ */
+describe("shortcut labels resolve against the live platform", () => {
+  let previousPlatform = "";
+  beforeEach(() => {
+    previousPlatform = state.platformName;
+  });
+
+  it("shows the macOS Delete chord once the platform is known", () => {
+    state.platformName = "macos";
+    expect(getObjectAction("delete")?.shortcut).toBe("\u2318\u232b");
+    expect(getObjectAction("rename")?.shortcut).toBe("F2");
+    state.platformName = previousPlatform;
+  });
+
+  it("shows plain Delete off macOS", () => {
+    state.platformName = "windows";
+    expect(getObjectAction("delete")?.shortcut).toBe("Delete");
+    state.platformName = previousPlatform;
+  });
+});
+
+describe("share link dialog title", () => {
+  it("is titled Share link without the menu ellipsis", () => {
+    state.currentBucket = "reports";
+    state.connected = true;
+    state.selectedKeys.clear();
+    state.selectedKeys.add("a.txt");
+    document.body.innerHTML = "";
+    openShareLinkDialog();
+    expect(document.getElementById("share-link-title")?.textContent).toBe(
+      "Share link",
+    );
+    const shareAction = getObjectAction("share-link");
+    expect(shareAction && resolveActionLabel(shareAction, context())).toBe(
+      "Share link\u2026",
+    );
+    document.getElementById("share-link-overlay")?.remove();
+    state.selectedKeys.clear();
+  });
+});
+
+describe("selection bar sync", () => {
+  beforeEach(() => {
+    document.body.innerHTML = `
+      <div id="batch-toolbar-actions">
+        <button id="batch-copy-move" title="Copy / move…" aria-label="Copy / move…">
+          <span class="batch-toolbar__label">Copy / move…</span>
+        </button>
+        <button id="batch-delete" title="Delete">
+          <span class="batch-toolbar__label">Delete</span>
+        </button>
+      </div>
+    `;
+    state.selectedKeys.clear();
+    state.selectedPrefixes.clear();
+    state.objects = [];
+  });
+
+  it("keeps the Copy/move title and aria-label equal to the visible Move label over SFTP", () => {
+    state.protocol = "sftp";
+    state.selectedKeys.add("home/demo/notes.txt");
+    syncSelectionBar();
+    const button = document.getElementById("batch-copy-move") as HTMLElement;
+    expect(button.querySelector(".batch-toolbar__label")?.textContent).toBe(
+      "Move to\u2026",
+    );
+    expect(button.getAttribute("aria-label")).toBe("Move to\u2026");
+    expect(button.title).toBe("Move to\u2026");
+    state.selectedKeys.clear();
+    state.protocol = "s3";
+  });
+
+  it("follows the S3 label to Copy to when the provider cannot move", () => {
+    state.protocol = "s3";
+    state.conditionalDeleteSupported = false;
+    state.selectedKeys.add("a.txt");
+    syncSelectionBar();
+    const button = document.getElementById("batch-copy-move") as HTMLElement;
+    expect(button.getAttribute("aria-label")).toBe("Copy to\u2026");
+    expect(button.title).toBe("Copy to\u2026");
+    state.selectedKeys.clear();
+  });
+
+  it("disables Delete with the lossy reason for a name_lossy folder", () => {
+    state.protocol = "sftp";
+    state.selectedPrefixes.add("docs/bad\uFFFD/");
+    syncSelectionBar();
+    const button = document.getElementById("batch-delete") as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    expect(button.title).toBe(SFTP_LOSSY_REASON);
+    state.selectedPrefixes.clear();
+    state.protocol = "s3";
+  });
+
+  it("re-enables Delete with its count after a run, when the selection is clean", () => {
+    state.protocol = "sftp";
+    state.selectedKeys.add("home/demo/notes.txt");
+    const button = document.getElementById("batch-delete") as HTMLButtonElement;
+    button.disabled = true;
+    button.title = "Delete in progress";
+    button.dataset.operationInFlight = "false";
+    restoreBarDeleteAfterRun();
+    expect(button.disabled).toBe(false);
+    expect(button.title).toBe("Delete 1 selected item");
+    state.selectedKeys.clear();
+    state.protocol = "s3";
+  });
+
+  /*
+   * Regression: the Playwright folder-download spec reads the Download
+   * tooltip that browser.ts sets. A later registry sync must not replace it.
+   */
+  it("keeps the folder download hint that browser.ts set through a bar sync", () => {
+    document.body.innerHTML = `
+      <div id="batch-toolbar-actions">
+        <button id="batch-download" title="Download">
+          <span class="batch-toolbar__label">Download</span>
+        </button>
+      </div>
+    `;
+    state.protocol = "sftp";
+    state.selectedPrefixes.add("home/demo/bundle/");
+    const download = document.getElementById("batch-download") as HTMLElement;
+    download.title =
+      "Download \u2014 folders download the files directly inside them";
+    syncSelectionBar();
+    expect(download.title).toBe(
+      "Download \u2014 folders download the files directly inside them",
+    );
+    state.selectedPrefixes.clear();
+    state.protocol = "s3";
+  });
+
+  it("leaves Delete's tooltip to browser.ts when no registry reason applies", () => {
+    document.body.innerHTML = `
+      <div id="batch-toolbar-actions">
+        <button id="batch-delete" title="Delete 2 selected items">
+          <span class="batch-toolbar__label">Delete</span>
+        </button>
+      </div>
+    `;
+    state.protocol = "sftp";
+    state.selectedKeys.add("home/demo/notes.txt");
+    syncSelectionBar();
+    const button = document.getElementById("batch-delete") as HTMLButtonElement;
+    expect(button.title).toBe("Delete 2 selected items");
+    state.selectedKeys.clear();
+    state.protocol = "s3";
+  });
+
+  it("leaves the Delete button alone while a run is in flight", () => {
+    state.protocol = "sftp";
+    state.selectedKeys.add("home/demo/notes.txt");
+    const button = document.getElementById("batch-delete") as HTMLButtonElement;
+    button.dataset.operationInFlight = "true";
+    button.disabled = true;
+    button.title = "Delete in progress";
+    syncSelectionBar();
+    expect(button.disabled).toBe(true);
+    expect(button.title).toBe("Delete in progress");
+    expect(button.querySelector(".batch-toolbar__label")?.textContent).toBe(
+      "Delete",
+    );
+    state.selectedKeys.clear();
+    state.protocol = "s3";
   });
 });

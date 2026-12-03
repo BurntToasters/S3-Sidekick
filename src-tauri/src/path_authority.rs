@@ -171,7 +171,8 @@ impl GrantedPath {
     }
 }
 
-fn metadata_is_link_or_reparse(metadata: &Metadata) -> bool {
+/// True for a symbolic link or, on Windows, a reparse point of any kind.
+pub(crate) fn metadata_is_link_or_reparse(metadata: &Metadata) -> bool {
     if metadata.file_type().is_symlink() {
         return true;
     }
@@ -397,20 +398,22 @@ pub(crate) struct OpenedUploadSource {
     pub size: u64,
 }
 
+/// `O_NOFOLLOW` for this Unix target, from libc. Every no-follow open in the
+/// crate uses this one helper: a hardcoded value is wrong on some targets
+/// (Linux ARM64 uses 0x8000, not the x86_64 0x20000) and then the open
+/// silently follows a final-component symlink.
+#[cfg(unix)]
+pub(crate) fn no_follow_open_flag() -> i32 {
+    libc::O_NOFOLLOW
+}
+
 #[cfg(unix)]
 fn open_upload_source_no_follow(path: &Path) -> std::io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    const O_NOFOLLOW: i32 = 0o400000;
-    #[cfg(target_os = "macos")]
-    const O_NOFOLLOW: i32 = 0x0100;
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
-    const O_NOFOLLOW: i32 = 0;
-
     OpenOptions::new()
         .read(true)
-        .custom_flags(O_NOFOLLOW)
+        .custom_flags(no_follow_open_flag())
         .open(path)
 }
 
@@ -534,6 +537,13 @@ pub(crate) struct DroppedPathGrant {
     pub is_dir: bool,
 }
 
+/// Whether a dropped entry may become a grant. A symbolic link or Windows
+/// reparse point never may: the grant would name the link, not the item the
+/// user dropped (L-04).
+fn drop_entry_is_grantable(metadata: &Metadata) -> bool {
+    !metadata_is_link_or_reparse(metadata)
+}
+
 /// Take the paths of the most recent native drop as freshly minted grants.
 pub(crate) fn take_native_drop_grants() -> Vec<DroppedPathGrant> {
     let mut queue = match pending_drops().lock() {
@@ -545,7 +555,7 @@ pub(crate) fn take_native_drop_grants() -> Vec<DroppedPathGrant> {
         let Ok(metadata) = path.symlink_metadata() else {
             continue;
         };
-        if metadata.file_type().is_symlink() {
+        if !drop_entry_is_grantable(&metadata) {
             continue;
         }
         let is_dir = metadata.is_dir();
@@ -837,6 +847,43 @@ mod tests {
         assert!(!first[0].is_dir);
         assert!(authorize(&first[0].token, GrantUse::ReadUploadFile).is_ok());
         assert!(take_native_drop_grants().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_follow_open_flag_is_the_libc_value_for_this_target() {
+        assert_eq!(no_follow_open_flag(), libc::O_NOFOLLOW);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn upload_source_open_refuses_a_final_symlink() {
+        let dir = scratch_dir("open-symlink");
+        let target = dir.join("target.txt");
+        std::fs::write(&target, b"target").unwrap();
+        let link = dir.join("link.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(
+            open_upload_source_no_follow(&link).is_err(),
+            "the no-follow open must refuse a final symlink"
+        );
+        assert!(open_upload_source_no_follow(&target).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dropped_symlink_is_never_granted() {
+        let dir = scratch_dir("drop-symlink");
+        let target = dir.join("target.txt");
+        std::fs::write(&target, b"t").unwrap();
+        let link = dir.join("link.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let link_meta = link.symlink_metadata().unwrap();
+        assert!(!drop_entry_is_grantable(&link_meta));
+        let target_meta = target.symlink_metadata().unwrap();
+        assert!(drop_entry_is_grantable(&target_meta));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -630,11 +630,15 @@ export async function handleDownload(): Promise<void> {
     );
     return;
   }
-  const sensitiveEntries = resolvedEntries.filter((entry) =>
-    isShellStartupOrDotfile(
-      entry.destinationName ?? pathLeaf(entry.destination),
-    ),
-  );
+  // A single file was already confirmed by the save-dialog branch above, so
+  // asking again here would show the same "Replace shell startup file?" twice.
+  const sensitiveEntries = singleFile
+    ? []
+    : resolvedEntries.filter((entry) =>
+        isShellStartupOrDotfile(
+          entry.destinationName ?? pathLeaf(entry.destination),
+        ),
+      );
   if (sensitiveEntries.length > 0) {
     const names = sensitiveEntries
       .slice(0, 3)

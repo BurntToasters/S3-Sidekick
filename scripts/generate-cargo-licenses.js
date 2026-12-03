@@ -139,11 +139,44 @@ export function stripLicensePaths(licenses) {
   );
 }
 
+/** License of the app itself; matches `license` in src-tauri/Cargo.toml. */
+export const OWN_PACKAGE_LICENSE = "MPL-2.0";
+
+/**
+ * license-checker reports the root package as UNLICENSED because package.json
+ * is `"private": true`. Keep the app's own entry, but give it the app license.
+ */
+export function applyOwnPackageLicense(
+  licenses,
+  { ownPackagePrefix: prefix = "", license = OWN_PACKAGE_LICENSE } = {},
+) {
+  if (!prefix || !licenses || typeof licenses !== "object") return licenses;
+  if (Array.isArray(licenses)) return licenses;
+  return Object.fromEntries(
+    Object.entries(licenses).map(([key, entry]) => {
+      if (
+        !key.startsWith(prefix) ||
+        !entry ||
+        typeof entry !== "object" ||
+        Array.isArray(entry)
+      ) {
+        return [key, entry];
+      }
+      return [key, { ...entry, licenses: license }];
+    }),
+  );
+}
+
 function stripNpmLicensePaths() {
   if (!existsSync(npmOutputPath)) return 0;
   const raw = readFileSync(npmOutputPath, "utf8");
   const parsed = JSON.parse(raw);
-  const sanitized = stripLicensePaths(parsed);
+  const packageJson = JSON.parse(
+    readFileSync(join(repoRoot, "package.json"), "utf8"),
+  );
+  const sanitized = applyOwnPackageLicense(stripLicensePaths(parsed), {
+    ownPackagePrefix: ownPackagePrefix(packageJson),
+  });
   const next = `${JSON.stringify(sanitized, null, 2)}\n`;
   if (next !== raw) writeFileSync(npmOutputPath, next, "utf8");
   return Object.keys(sanitized).length;

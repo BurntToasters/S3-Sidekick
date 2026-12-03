@@ -66,7 +66,7 @@ pub(super) async fn preflight_prefix_copy_sources(
         let output = tokio::select! {
             _ = cancel.cancelled() => return Err(cancelled_error()),
             result = request.send() => result.map_err(|err| {
-                format!("Failed to preflight prefix sources: {}", err)
+                format!("Failed to preflight prefix sources: {}", redact_sensitive(&err.to_string()))
             })?,
         };
 
@@ -246,7 +246,7 @@ pub(super) async fn list_all_keys_under_prefix(
         let output = tokio::select! {
             _ = cancel.cancelled() => return Err(cancelled_error()),
             result = request => {
-                result.map_err(|e| format!("Failed to list objects: {}", e))?
+                result.map_err(|e| format!("Failed to list objects: {}", redact_sensitive(&e.to_string())))?
             }
         };
 

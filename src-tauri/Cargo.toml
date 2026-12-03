@@ -23,6 +23,11 @@ aws-sdk-s3 = { version = "=1.144.0", default-features = false, features = [
     "rt-tokio",
     "sigv4a",
 ] }
+# Direct use of the SDK's HTTP client builder and DNS resolver trait, so the S3
+# client can check every lookup (H-07). Pinned to the versions the SDK already
+# resolves to; the rustls-aws-lc feature matches the SDK's default HTTPS client.
+aws-smithy-http-client = { version = "=1.5.2", features = ["rustls-aws-lc"] }
+aws-smithy-runtime-api = "=1.21.0"
 tokio = { version = "=1.53.3", features = ["full"] }
 aes-gcm = "=0.10.3"
 argon2 = "=0.6.0"
@@ -54,6 +59,12 @@ tauri-plugin-updater = { version = "=2.13.0", default-features = false, features
     "rustls-tls",
     "system-proxy",
 ] }
+
+[target.'cfg(unix)'.dependencies]
+# O_NOFOLLOW differs by target (0x8000 on Linux ARM, 0x20000 on x86_64 Linux,
+# 0x100 on macOS). Hardcoded values opened symlinks on other Linux targets.
+# Already in the lock file through the graph; pinned to the locked version.
+libc = "=0.2.191"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "=0.6.4"

@@ -9,6 +9,10 @@
 
 Do not publish credential material in an issue. Describe impact and reproduction privately first. The app has no crash telemetry; reports must be sent through one of the channels above.
 
+## SSH key picker in the Flatpak opens the portal default folder
+
+The Flatpak sandbox cannot read `~/.ssh`, so the SSH private key picker does not open that folder. The desktop file chooser opens through the portal (`xdg-desktop-portal`) in its default folder instead. Browse to `~/.ssh` from there and pick the key file. The portal grants access only to the file you pick. Other installs, such as the AppImage, open `~/.ssh` directly when it exists.
+
 ## Links and "Show in folder" do nothing
 
 External links, **Open folder** and **Show in folder** start the operating system's launcher from a fixed location; the app never searches `PATH`, so a same-named program placed earlier on `PATH` cannot intercept them.

@@ -534,8 +534,8 @@
 
 /* A focused row scrolled out of the virtual window stays mounted at zero
    height so focus is not lost to <body>. It takes no space and shows nothing. */
-.object-row--parked,
-.object-row--parked > td {
+.object-table tbody .object-row.object-row--parked,
+.object-table tbody .object-row.object-row--parked > td {
   height: 0;
   padding-top: 0;
   padding-bottom: 0;

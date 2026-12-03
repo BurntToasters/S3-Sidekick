@@ -29,6 +29,7 @@ const refreshObjectsMock = vi.fn(
 
 vi.mock("../connection.ts", () => ({
   refreshObjects: refreshObjectsMock,
+  CONNECTION_MEMORY_STORAGE_KEY: "s3-sidekick.connection-memory",
 }));
 
 vi.mock("../info-panel.ts", () => ({

@@ -49,8 +49,18 @@ async function getSecurityStatus(): Promise<SecurityStatus> {
   return invoke<SecurityStatus>("get_security_status");
 }
 
+/** Fired when encrypted storage is seen locked; open lock-time UI closes on it. */
+export const SECURITY_LOCKED_EVENT = "s3-sidekick:security-locked";
+
+function announceSecurityLocked(): void {
+  window.dispatchEvent(new Event(SECURITY_LOCKED_EVENT));
+}
+
 function announceSecurityReady(status: SecurityStatus): void {
   if (!status.encryption_enabled || status.unlocked) {
+    // The watcher treats this unlock as the newest state, so a lock that
+    // follows is an unlock-to-lock transition even before its next poll.
+    lastSeenUnlocked = true;
     window.dispatchEvent(new Event("s3-sidekick:security-ready"));
   }
 }
@@ -112,7 +122,9 @@ async function changeSecurityPassword(
 }
 
 async function lockSecurity(): Promise<SecurityStatus> {
-  return invoke<SecurityStatus>("lock_security");
+  const status = await invoke<SecurityStatus>("lock_security");
+  if (!status.encryption_enabled || !status.unlocked) announceSecurityLocked();
+  return status;
 }
 
 async function setLockTimeoutMinutes(minutes: number): Promise<SecurityStatus> {
@@ -504,8 +516,11 @@ function promptLockView(
         return;
       }
       if (event.key !== "Tab") return;
+      // While the biometric wait is open it owns focus: the controls behind it
+      // are covered, so Tab cycles only through the overlay's own buttons.
+      const scope = bioOverlay.hidden ? lockView : bioOverlay;
       const focusable = Array.from(
-        lockView.querySelectorAll<HTMLElement>(
+        scope.querySelectorAll<HTMLElement>(
           "button, input, select, textarea, a[href]",
         ),
       ).filter((el) => !el.hasAttribute("disabled") && !el.closest("[hidden]"));
@@ -1099,6 +1114,20 @@ export function noteManualLock(): void {
   lastSeenUnlocked = false;
 }
 
+let lastActivityTouch = 0;
+
+/**
+ * Record user or long-running work as auto-lock activity. Input events and
+ * foreground work such as an SFTP folder delete call this; the backend
+ * restarts its inactivity timer at most once per ACTIVITY_TOUCH_INTERVAL_MS.
+ */
+export function noteAutoLockActivity(): void {
+  const now = Date.now();
+  if (now - lastActivityTouch < ACTIVITY_TOUCH_INTERVAL_MS) return;
+  lastActivityTouch = now;
+  void invoke("touch_security_activity").catch(() => undefined);
+}
+
 /**
  * Enforce the auto-lock timeout in the running app.
  *
@@ -1108,41 +1137,46 @@ export function noteManualLock(): void {
  * clear secrets, re-prompt) when an inactivity timeout has locked it. User
  * input and running transfers count as activity, so the timeout measures
  * idle time.
+ *
+ * Cleanup is decided from the state still held when the vault reads locked:
+ * an open session, unlocked saved connections (`hasUnlockedState`), or a
+ * transition the watcher saw as unlocked. It does not depend on the last poll
+ * alone, which can lag an unlock by a whole interval.
  */
-export function startAutoLockWatcher(onLocked: () => Promise<boolean>): void {
+export function startAutoLockWatcher(
+  onLocked: () => Promise<boolean>,
+  hasUnlockedState: () => boolean = () => false,
+  activeTransferCount: () => number = () => state.runningTransferCount,
+): void {
   if (autoLockTimer !== null) return;
   let stopped = false;
   stopAutoLockChecks = () => {
     stopped = true;
   };
-  let lastTouch = 0;
   let handling = false;
   let checking = false;
   let pendingAutoLockCleanup = false;
-  const touch = (): void => {
-    const now = Date.now();
-    if (now - lastTouch < ACTIVITY_TOUCH_INTERVAL_MS) return;
-    lastTouch = now;
-    void invoke("touch_security_activity").catch(() => undefined);
-  };
   const onWindowActive = (): void => {
     // A focus or pageshow event while the window is hidden must not skip the
     // check the next visible poll would have run.
     if (document.visibilityState !== "visible") return;
     void checkAutoLockNow().catch(() => undefined);
   };
-  document.addEventListener("pointerdown", touch, true);
-  document.addEventListener("keydown", touch, true);
+  document.addEventListener("pointerdown", noteAutoLockActivity, true);
+  document.addEventListener("keydown", noteAutoLockActivity, true);
   window.addEventListener("focus", onWindowActive);
   window.addEventListener("pageshow", onWindowActive);
   document.addEventListener("visibilitychange", onWindowActive);
   removeAutoLockListeners = () => {
-    document.removeEventListener("pointerdown", touch, true);
-    document.removeEventListener("keydown", touch, true);
+    document.removeEventListener("pointerdown", noteAutoLockActivity, true);
+    document.removeEventListener("keydown", noteAutoLockActivity, true);
     window.removeEventListener("focus", onWindowActive);
     window.removeEventListener("pageshow", onWindowActive);
     document.removeEventListener("visibilitychange", onWindowActive);
   };
+
+  const holdsLiveState = (): boolean =>
+    state.connected || Boolean(state.connectionId) || hasUnlockedState();
 
   const verifyNativeLock = async (): Promise<boolean> => {
     // The status read can fail while the backend still holds the key. Force a
@@ -1195,7 +1229,7 @@ export function startAutoLockWatcher(onLocked: () => Promise<boolean>): void {
       // A running transfer counts as activity. Locking would disconnect the
       // session and interrupt it (uploads restart from zero); the timeout
       // starts once the queue is idle.
-      if (state.runningTransferCount > 0) {
+      if (activeTransferCount() > 0) {
         await invoke("touch_security_activity").catch(() => undefined);
       }
 
@@ -1208,8 +1242,7 @@ export function startAutoLockWatcher(onLocked: () => Promise<boolean>): void {
         if (
           pendingAutoLockCleanup ||
           lastSeenUnlocked === true ||
-          state.connected ||
-          Boolean(state.connectionId)
+          holdsLiveState()
         ) {
           pendingAutoLockCleanup = true;
           setConnectionAccessLocked(true);
@@ -1219,7 +1252,6 @@ export function startAutoLockWatcher(onLocked: () => Promise<boolean>): void {
       }
 
       const unlocked = !status.encryption_enabled || status.unlocked;
-      const wasUnlocked = lastSeenUnlocked;
       if (unlocked) {
         lastSeenUnlocked = true;
         // A fresh unlock means no lock cleanup is due. Without this, the
@@ -1228,11 +1260,12 @@ export function startAutoLockWatcher(onLocked: () => Promise<boolean>): void {
         pendingAutoLockCleanup = false;
         await retryLockedCleanup();
         return;
-      } else if (
-        wasUnlocked === true ||
-        (wasUnlocked === null &&
-          (state.connected || Boolean(state.connectionId)))
-      ) {
+      }
+
+      announceSecurityLocked();
+      // The previous poll may have said locked, or never run since the unlock
+      // (lastSeenUnlocked false or null). What is still held decides.
+      if (lastSeenUnlocked === true || holdsLiveState()) {
         pendingAutoLockCleanup = true;
         setConnectionAccessLocked(true);
       } else if (!pendingAutoLockCleanup) {

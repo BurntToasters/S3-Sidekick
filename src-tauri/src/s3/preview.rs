@@ -107,7 +107,12 @@ pub(super) async fn preview_object_inner(
         _ = cancel.cancelled() => return Err(cancelled_error()),
         result = head_request => result,
     }
-    .map_err(|e| format!("Failed to get object info: {}", e))?;
+    .map_err(|e| {
+        format!(
+            "Failed to get object info: {}",
+            redact_sensitive(&e.to_string())
+        )
+    })?;
 
     let total_size = head.content_length().unwrap_or(0);
     let content_type = head
@@ -162,7 +167,12 @@ pub(super) async fn preview_object_inner(
         _ = cancel.cancelled() => return Err(cancelled_error()),
         result = request => result,
     }
-    .map_err(|e| format!("Failed to download preview: {}", e))?;
+    .map_err(|e| {
+        format!(
+            "Failed to download preview: {}",
+            redact_sensitive(&e.to_string())
+        )
+    })?;
 
     if head_truncated {
         ensure_range_honoured(

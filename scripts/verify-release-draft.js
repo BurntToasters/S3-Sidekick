@@ -23,6 +23,7 @@ const {
   assertNoMisnamedVersionDrafts,
   isExpectedRelease,
 } = require("./release-draft-metadata.cjs");
+const { assertStableReleaseOverridesAllowed } = require("./release-policy.cjs");
 const { releaseTargetMatchesCommit } = require("./release-draft-target.cjs");
 const {
   verifyReleaseAssetIntegrity,
@@ -291,7 +292,7 @@ async function verifyUpdaterArtifacts(release, assets, manifests) {
           `Draft asset ${name}.sig does not match updater signature in its manifest.`,
         );
       }
-      verifyUpdaterSignature(artifactPath, signaturePath);
+      verifyUpdaterSignature(artifactPath, signaturePath, VERSION);
     }
   } finally {
     fs.rmSync(temp, { force: true, recursive: true });
@@ -346,6 +347,7 @@ function writeVerificationReceipt(receiptPath, release, assets, fingerprint) {
 async function main() {
   assertProductionSignatureEnvironment(process.env);
   assertNoSignatureSkips(process.env);
+  assertStableReleaseOverridesAllowed(process.env, VERSION);
   assertGitHubCliAuthenticated();
   const release = loadDraft();
   const assets = [];

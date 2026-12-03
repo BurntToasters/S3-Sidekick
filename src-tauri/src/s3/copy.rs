@@ -132,7 +132,7 @@ pub(super) async fn preflight_immutable_source_version(
     let head = tokio::select! {
         _ = cancel.cancelled() => return Err(cancelled_error()),
         result = request => result.map_err(|err| {
-            format!("Failed to verify move source '{}': {}", key, err)
+            format!("Failed to verify move source '{}': {}", key, redact_sensitive(&err.to_string()))
         })?,
     };
     require_immutable_move_version(head.version_id(), key)
@@ -400,6 +400,31 @@ pub(super) async fn destination_identity_from_head(
     })
 }
 
+/// What a refused completion proves once the destination has been read back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefusedCompletion {
+    /// HEAD proves this copy wrote the destination. Keep it; never abort.
+    WrittenByThisCopy,
+    /// Ownership cannot be proven. Retain the upload ID and report pending;
+    /// never abort, because the completion may still be publishing.
+    Unproven,
+}
+
+/// `head_matches` is `Some(true)` when HEAD matches this copy's source,
+/// `Some(false)` when it describes another object, and `None` when HEAD
+/// failed. Only a matching destination proves this copy wrote it.
+///
+/// A 412 is not proof of a foreign writer. The server may have committed the
+/// first completion and dropped its response; the SDK's automatic retry then
+/// sees the destination this copy wrote and gets 412. So a 412 with a
+/// mismatched HEAD is `Unproven`, the same as a 404 with a mismatched HEAD.
+fn classify_refused_completion(head_matches: Option<bool>) -> RefusedCompletion {
+    match head_matches {
+        Some(true) => RefusedCompletion::WrittenByThisCopy,
+        Some(false) | None => RefusedCompletion::Unproven,
+    }
+}
+
 /// Identity of a destination a create-only retry found occupied after an
 /// earlier attempt may have committed. Only an unversioned HEAD is available,
 /// so the identity is marked ambiguous (see `DestinationIdentity`).
@@ -482,7 +507,7 @@ pub(super) async fn describe_object(
     let head = tokio::select! {
         _ = cancel.cancelled() => return Err(cancelled_error()),
         result = head_request => {
-            result.map_err(|e| format!("Failed to get object info for '{}': {}", key, e))?
+            result.map_err(|e| format!("Failed to get object info for '{}': {}", key, redact_sensitive(&e.to_string())))?
         }
     };
     let mut info = source_info_from_head(&head);
@@ -676,7 +701,11 @@ pub(super) async fn copy_one(
                         src_key
                     ));
                 }
-                return Err(format!("Failed to copy '{}': {}", src_key, err));
+                return Err(format!(
+                    "Failed to copy '{}': {}",
+                    src_key,
+                    redact_sensitive(&err.to_string())
+                ));
             }
         }
     };
@@ -847,7 +876,10 @@ pub(super) async fn copy_object_multipart(
                     include_acl = false;
                     continue;
                 }
-                return Err(format!("Failed to create multipart copy: {}", err));
+                return Err(format!(
+                    "Failed to create multipart copy: {}",
+                    redact_sensitive(&err.to_string())
+                ));
             }
         }
     };
@@ -909,7 +941,11 @@ pub(super) async fn copy_object_multipart(
             }
             Err(e) => {
                 abort_multipart_upload_bounded(client, dst_bucket, dest_key, &upload_id).await;
-                return Err(format!("Failed to copy part {}: {}", part_number, e));
+                return Err(format!(
+                    "Failed to copy part {}: {}",
+                    part_number,
+                    redact_sensitive(&e.to_string())
+                ));
             }
         }
     }
@@ -962,8 +998,9 @@ pub(super) async fn copy_object_multipart(
         Err(e) => {
             if is_no_such_upload(&e) || is_destination_occupied(&e) {
                 // The upload ID may be consumed because an earlier completion
-                // committed. Accept only a destination whose size and copied
-                // metadata prove it is this copy; otherwise report pending.
+                // committed, or refused because the destination is occupied.
+                // Accept only a destination whose size and copied metadata
+                // prove it is this copy; otherwise report ambiguous ownership.
                 let head = client.head_object().bucket(dst_bucket).key(dest_key).send();
                 let head = tokio::select! {
                     _ = cancel.cancelled() => return Err(encode_transfer_error(
@@ -977,22 +1014,27 @@ pub(super) async fn copy_object_multipart(
                     )),
                     result = head => result,
                 };
-                match head {
-                    Ok(head) if copy_destination_head_matches_source(&head, info) => {
-                        return ambiguous_destination_identity(&head, dest_key);
+                let head_matches = match &head {
+                    Ok(head) => Some(copy_destination_head_matches_source(head, info)),
+                    Err(_) => None,
+                };
+                match classify_refused_completion(head_matches) {
+                    RefusedCompletion::WrittenByThisCopy => {
+                        if let Ok(head) = &head {
+                            return ambiguous_destination_identity(head, dest_key);
+                        }
                     }
-                    Ok(_) | Err(_) => {
-                        return Err(encode_transfer_error(
-                            "completion_pending",
-                            true,
-                            None,
-                            format!(
-                                "Copy to '{}' returned an ambiguous ownership result: the destination may have committed, but it does not prove this copy wrote it. The multipart upload ID '{}' was retained; verify the destination before retrying.",
-                                dest_key, upload_id
-                            ),
-                        ));
-                    }
+                    RefusedCompletion::Unproven => {}
                 }
+                return Err(encode_transfer_error(
+                    "completion_pending",
+                    true,
+                    None,
+                    format!(
+                        "Copy to '{}' returned an ambiguous ownership result: the destination may have committed, but it does not prove this copy wrote it. The multipart upload ID '{}' was retained; verify the destination before retrying.",
+                        dest_key, upload_id
+                    ),
+                ));
             }
             let ambiguous = completion_outcome_is_ambiguous(&e);
             if ambiguous {
@@ -1016,7 +1058,10 @@ pub(super) async fn copy_object_multipart(
                     "complete multipart copy",
                 ));
             }
-            return Err(format!("Failed to complete multipart copy: {}", e));
+            return Err(format!(
+                "Failed to complete multipart copy: {}",
+                redact_sensitive(&e.to_string())
+            ));
         }
     };
     // A provider can ignore `copy_source_if_match` on UploadPartCopy. Re-HEAD
@@ -1409,4 +1454,24 @@ pub(crate) async fn rename_object(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refused_completion_is_proven_only_by_a_matching_destination() {
+        use RefusedCompletion::{Unproven, WrittenByThisCopy};
+
+        // HEAD proves this copy wrote the destination: keep it, never abort.
+        assert_eq!(classify_refused_completion(Some(true)), WrittenByThisCopy);
+        // A mismatched destination after a refusal (412 or 404) is not proof
+        // of a foreign writer: the first completion may have committed and
+        // its response been dropped. Keep the upload ID, never abort.
+        assert_eq!(classify_refused_completion(Some(false)), Unproven);
+        // A failed or cancelled HEAD cannot prove ownership either way: keep
+        // the upload ID and report pending (fail closed).
+        assert_eq!(classify_refused_completion(None), Unproven);
+    }
 }

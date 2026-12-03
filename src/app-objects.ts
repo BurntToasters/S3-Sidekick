@@ -56,6 +56,8 @@ import { logActivity, exportActivityLogText } from "./activity-log.ts";
 import { basename, friendlyError, plural } from "./utils.ts";
 import { setStatus } from "./app-status.ts";
 import { dismissToastById, showToast } from "./toast.ts";
+import { restoreBarDeleteAfterRun } from "./object-actions.ts";
+import { noteAutoLockActivity } from "./security.ts";
 import { allocateOperationId } from "./transfers.ts";
 import { openDrawer } from "./bottom-drawer.ts";
 import {
@@ -224,19 +226,16 @@ function setDeleteOperationBusy(busy: boolean): void {
   const label = button.querySelector<HTMLElement>(".batch-toolbar__label");
   button.dataset.operationInFlight = String(busy);
   button.setAttribute("aria-busy", String(busy));
-  if (label) label.textContent = busy ? "Deleting\u2026" : "Delete";
   if (busy) {
+    if (label) label.textContent = "Deleting\u2026";
     button.disabled = true;
     button.title = "Delete in progress";
-  } else {
-    const selectedCount =
-      getSelectedFileKeys().length + getSelectedPrefixes().length;
-    button.disabled = selectedCount === 0;
-    button.title =
-      selectedCount > 0
-        ? `Delete ${plural(selectedCount, "selected item")}`
-        : "Select items to delete";
+    return;
   }
+  // The registry owns Delete's enabled state, label and title once a run ends.
+  // A name_lossy selection therefore stays disabled with its reason.
+  if (label) label.textContent = "Delete";
+  restoreBarDeleteAfterRun();
 }
 
 export function isDeleteInProgress(): boolean {
@@ -493,6 +492,8 @@ async function refreshSftpListing(target: ConnectionSnapshot): Promise<void> {
 
 /** Fixed id so the folder-delete progress toast can be dismissed on every exit. */
 const SFTP_DELETE_PROGRESS_TOAST_ID = "sftp-delete-progress";
+/** While an SFTP delete runs, the auto-lock clock is refreshed at this cadence. */
+const SFTP_DELETE_ACTIVITY_INTERVAL_MS = 10_000;
 
 async function performSftpDelete(
   keys: string[],
@@ -555,10 +556,13 @@ async function performSftpDelete(
     showToast(`Deleting ${plural(prefixes.length, "folder")}…`, {
       type: "info",
       duration: 0,
+      // Cancel is the only way to stop the walk, so the toast keeps it on screen.
+      dismissible: false,
       id: SFTP_DELETE_PROGRESS_TOAST_ID,
       actionLabel: "Cancel",
       onAction: () => {
         cancelled = true;
+        setStatus("Cancelling\u2026");
         const operationId = runningOperationId;
         if (operationId === null) return;
         void invoke("cancel_transfer", {
@@ -568,6 +572,14 @@ async function performSftpDelete(
       },
     });
   }
+  // A long delete is user work in progress: it keeps the auto-lock clock
+  // running, and each finished folder counts as progress. The security helper
+  // throttles the native touch itself.
+  noteAutoLockActivity();
+  const activityKeepAlive = setInterval(
+    noteAutoLockActivity,
+    SFTP_DELETE_ACTIVITY_INTERVAL_MS,
+  );
   setStatus("Deleting…");
   try {
     if (keys.length > 0) {
@@ -597,6 +609,7 @@ async function performSftpDelete(
       ).finally(() => {
         runningOperationId = null;
       });
+      noteAutoLockActivity();
       if (result.failed.length === 0) {
         deleted += 1;
         pending = pending.filter(
@@ -627,6 +640,7 @@ async function performSftpDelete(
       failures.push(detail);
     }
   } finally {
+    clearInterval(activityKeepAlive);
     dismissToastById(SFTP_DELETE_PROGRESS_TOAST_ID);
   }
 

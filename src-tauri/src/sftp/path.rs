@@ -67,6 +67,19 @@ pub(crate) fn normalize_remote_path(path: &str) -> Result<String, String> {
     Ok(path.to_string())
 }
 
+/// Validate the home directory REALPATH returned, with a trailing slash removed.
+///
+/// `/` stays `/`. The result must pass [`normalize_remote_path`].
+pub(crate) fn normalize_home_path(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim_end_matches('/');
+    let path = if trimmed.is_empty() && raw.starts_with('/') {
+        "/"
+    } else {
+        trimmed
+    };
+    normalize_remote_path(path)
+}
+
 /// Reject a name that cannot be one child segment of a remote path.
 fn validate_child_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
@@ -656,6 +669,24 @@ mod tests {
         ] {
             let (host, port) = parse_sftp_endpoint(endpoint).expect("parse");
             assert_eq!(format_sftp_endpoint(&host, port).expect("format"), endpoint);
+        }
+    }
+
+    #[test]
+    fn a_home_path_with_trailing_slashes_is_normalized_and_root_stays_root() {
+        assert_eq!(normalize_home_path("/home/u/"), Ok("/home/u".to_string()));
+        assert_eq!(normalize_home_path("/home/u//"), Ok("/home/u".to_string()));
+        assert_eq!(normalize_home_path("/"), Ok("/".to_string()));
+        assert_eq!(normalize_home_path("//"), Ok("/".to_string()));
+    }
+
+    #[test]
+    fn a_home_path_is_still_refused_when_it_is_not_a_clean_absolute_path() {
+        for raw in ["", "relative/", "/home/../u", "/home/./u/", "/home//u"] {
+            assert!(
+                normalize_home_path(raw).is_err(),
+                "home path must be refused: {raw:?}"
+            );
         }
     }
 }

@@ -8,6 +8,7 @@ import {
 } from "@tauri-apps/plugin-notification";
 import { invoke } from "./ipc.ts";
 import { state } from "./state.ts";
+import { setStatus as setAppStatus } from "./app-status.ts";
 import { logActivity } from "./activity-log.ts";
 import { type UpdateChannel } from "./settings-model.ts";
 
@@ -115,8 +116,9 @@ async function notify(title: string, body: string): Promise<void> {
 }
 
 function setStatus(text: string): void {
-  const el = document.getElementById("status");
-  if (el) el.textContent = text;
+  // The shared helper cancels any pending auto-reset timer. Without it, an
+  // earlier notice could clear progress text such as "Downloading update…".
+  if (document.getElementById("status")) setAppStatus(text);
   // The status bar sits behind the Settings overlay, so mirror progress there.
   if (settingsOpen()) setInlineUpdateStatus(text, false);
 }
@@ -237,7 +239,13 @@ Restart anyway?`,
   if (restart) {
     setStatus("Installing update…");
     await install();
-    await invoke("relaunch_app");
+    try {
+      await invoke("relaunch_app");
+    } catch {
+      // The install already succeeded. If the relaunch command fails, reload
+      // the webview rather than reporting a failed update check.
+      window.location.assign(window.location.href);
+    }
   } else {
     await notify("S3 Sidekick", notInstalledText(version));
     setStatus("");

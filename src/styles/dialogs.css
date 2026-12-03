@@ -253,7 +253,6 @@ body.modal-open #titlebar-win-controls * {
   max-height: 520px;
   overflow-x: hidden;
   overflow-y: auto;
-  pointer-events: auto;
 }
 
 body.modal-open .toast-region {

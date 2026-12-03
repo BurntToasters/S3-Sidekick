@@ -7,13 +7,31 @@ const SECRET_MARKERS: &[&str] = &[
     "X-Amz-Credential",
     "X-Amz-Signature",
     "AWSAccessKeyId",
+    "SignatureProvided",
+    "StringToSignBytes",
+    "StringToSign",
+    "CanonicalRequestBytes",
+    "CanonicalRequest",
+    "SecretAccessKey",
     "secret_access_key",
+    "SessionToken",
     "session_token",
     "secret_key",
     "access_key",
     "Authorization",
     "Signature",
     "password",
+];
+
+/// Signing material that spans spaces and line breaks (a canonical request is
+/// several lines; a string-to-sign has spaces). Unquoted values of these
+/// markers run to a line break, quote, tag, brace, or bracket, so the value
+/// does not stop at the first space.
+const BULK_SECRET_MARKERS: &[&str] = &[
+    "StringToSignBytes",
+    "StringToSign",
+    "CanonicalRequestBytes",
+    "CanonicalRequest",
 ];
 
 /// Redact credentials from a diagnostic string before it reaches stderr.
@@ -37,10 +55,13 @@ pub(super) fn redact_sensitive(input: &str) -> String {
 /// while bounding the line (M11).
 const MAX_DIAGNOSTIC_BODY_CHARS: usize = 4_000;
 
+/// Redact first, then bound. Bounding before redaction could cut a credential
+/// element in half and leave its secret prefix in the window.
 fn diagnostic_body(body: &str) -> String {
+    let body = redact_sensitive(body);
     let total = body.chars().count();
     if total <= MAX_DIAGNOSTIC_BODY_CHARS {
-        return body.to_string();
+        return body;
     }
     let mut truncated: String = body.chars().take(MAX_DIAGNOSTIC_BODY_CHARS).collect();
     truncated.push_str(&format!(
@@ -56,12 +77,38 @@ fn redact_marker(input: &str, marker: &str) -> String {
     let needle = marker.to_ascii_lowercase();
     let bytes = input.as_bytes();
     let authorization = marker.eq_ignore_ascii_case("Authorization");
+    let bulk = BULK_SECRET_MARKERS
+        .iter()
+        .any(|bulk_marker| bulk_marker.eq_ignore_ascii_case(marker));
     let mut output = String::with_capacity(input.len());
     let mut cursor = 0;
 
     while let Some(offset) = lower[cursor..].find(&needle) {
         let marker_start = cursor + offset;
         let marker_end = marker_start + marker.len();
+
+        // XML element form: <Marker>value</Marker>. The value runs to the
+        // closing tag, or to the next tag when the closing tag is missing, so
+        // a multi-line canonical request is redacted in full.
+        if marker_start > 0
+            && bytes[marker_start - 1] == b'<'
+            && bytes.get(marker_end) == Some(&b'>')
+        {
+            let value_start = marker_end + 1;
+            let value_end = match lower[value_start..].find(&format!("</{needle}>")) {
+                Some(close) => value_start + close,
+                None => input[value_start..]
+                    .find('<')
+                    .map_or(input.len(), |next| value_start + next),
+            };
+            output.push_str(&input[cursor..value_start]);
+            if value_end > value_start {
+                output.push_str("[REDACTED]");
+            }
+            cursor = value_end;
+            continue;
+        }
+
         let mut separator = marker_end;
         while separator < bytes.len() && matches!(bytes[separator], b' ' | b'\t' | b'"' | b'\'') {
             separator += 1;
@@ -85,6 +132,10 @@ fn redact_marker(input: &str, marker: &str) -> String {
             let byte = bytes[value_end];
             if authorization {
                 if byte == b'\r' || byte == b'\n' {
+                    break;
+                }
+            } else if bulk {
+                if matches!(byte, b'\r' | b'\n' | b'<' | b'"' | b'\'' | b'}' | b']') {
                     break;
                 }
             } else if matches!(
@@ -116,8 +167,8 @@ pub(super) fn format_sdk_error<E: std::fmt::Debug>(
         SdkError::ServiceError(ctx) => {
             let raw = ctx.raw();
             let status = raw.status().as_u16();
-            let body =
-                redact_sensitive(&String::from_utf8_lossy(raw.body().bytes().unwrap_or(&[])));
+            let raw_body = String::from_utf8_lossy(raw.body().bytes().unwrap_or(&[]));
+            let body = redact_sensitive(&raw_body);
             // Service bodies can embed multi-kilobyte XML Debug payloads. The
             // user-facing message keeps status plus a short excerpt; stderr
             // gets a bounded redacted body so one failing request cannot flood
@@ -130,7 +181,7 @@ pub(super) fn format_sdk_error<E: std::fmt::Debug>(
                 "S3 {} (HTTP {}): service body: {}",
                 prefix,
                 status,
-                diagnostic_body(&body)
+                diagnostic_body(&raw_body)
             );
             let mut message = format!("{} (HTTP {}): {}", prefix, status, excerpt);
             // Wrong-region buckets answer 301/307 with the authoritative
@@ -147,8 +198,13 @@ pub(super) fn format_sdk_error<E: std::fmt::Debug>(
             message
         }
         SdkError::DispatchFailure(err) => {
-            let detail = redact_sensitive(&format!("{:?}", err));
-            eprintln!("S3 {} (dispatch): full error: {}", prefix, detail);
+            let raw = format!("{:?}", err);
+            eprintln!(
+                "S3 {} (dispatch): full error: {}",
+                prefix,
+                diagnostic_body(&raw)
+            );
+            let detail = redact_sensitive(&raw);
             let mut excerpt = detail.chars().take(200).collect::<String>();
             if detail.chars().count() > 200 {
                 excerpt.push('…');
@@ -156,8 +212,9 @@ pub(super) fn format_sdk_error<E: std::fmt::Debug>(
             format!("{} (dispatch): {}", prefix, excerpt)
         }
         other => {
-            let detail = redact_sensitive(&format!("{:?}", other));
-            eprintln!("S3 {}: full error: {}", prefix, detail);
+            let raw = format!("{:?}", other);
+            eprintln!("S3 {}: full error: {}", prefix, diagnostic_body(&raw));
+            let detail = redact_sensitive(&raw);
             let mut excerpt = detail.chars().take(200).collect::<String>();
             if detail.chars().count() > 200 {
                 excerpt.push('…');
@@ -402,5 +459,122 @@ mod tests {
         assert!(!redacted.contains("super-secret-value"), "{redacted}");
         assert!(!redacted.contains("session-token"), "{redacted}");
         assert!(redacted.contains("Access Denied"), "{redacted}");
+    }
+
+    #[test]
+    fn redacts_xml_credential_elements() {
+        let input = "<Error><Code>SignatureDoesNotMatch</Code><AWSAccessKeyId>AKIAEXAMPLE</AWSAccessKeyId><SignatureProvided>deadbeef</SignatureProvided><StringToSign>AWS4-HMAC-SHA256\n20261023T000000Z\nSTRINGSCOPE</StringToSign><StringToSignBytes>535452494e47</StringToSignBytes><CanonicalRequest>GET\n/bucket/key\nCANONICALBODY</CanonicalRequest><CanonicalRequestBytes>43414e4f</CanonicalRequestBytes><SessionToken>session-token</SessionToken><RequestId>req-123</RequestId></Error>";
+        let redacted = redact_sensitive(input);
+
+        for secret in [
+            "AKIAEXAMPLE",
+            "deadbeef",
+            "STRINGSCOPE",
+            "535452494e47",
+            "CANONICALBODY",
+            "43414e4f",
+            "session-token",
+        ] {
+            assert!(!redacted.contains(secret), "{secret} leaked: {redacted}");
+        }
+        assert!(
+            redacted.contains("<Code>SignatureDoesNotMatch</Code>"),
+            "{redacted}"
+        );
+        assert!(
+            redacted.contains("<RequestId>req-123</RequestId>"),
+            "{redacted}"
+        );
+        assert!(
+            redacted.contains("<AWSAccessKeyId>[REDACTED]</AWSAccessKeyId>"),
+            "{redacted}"
+        );
+        assert!(
+            redacted.contains("<SignatureProvided>[REDACTED]</SignatureProvided>"),
+            "{redacted}"
+        );
+    }
+
+    #[test]
+    fn redacts_key_value_credential_forms() {
+        let input = "SignatureProvided=deadbeef1 AWSAccessKeyId: AKIAEXAMPLE2 StringToSign=AWS4-HMAC-SHA256 STRINGSCOPE3\nCanonicalRequest: GET /key CANONICALBODY4\nCanonicalRequestBytes=43414e4f5\nrequest-id: keep-me";
+        let redacted = redact_sensitive(input);
+
+        for secret in [
+            "deadbeef1",
+            "AKIAEXAMPLE2",
+            "STRINGSCOPE3",
+            "CANONICALBODY4",
+            "43414e4f5",
+        ] {
+            assert!(!redacted.contains(secret), "{secret} leaked: {redacted}");
+        }
+        assert!(redacted.contains("StringToSign=[REDACTED]\n"), "{redacted}");
+        assert!(
+            redacted.contains("CanonicalRequest: [REDACTED]\n"),
+            "{redacted}"
+        );
+        assert!(redacted.contains("request-id: keep-me"), "{redacted}");
+    }
+
+    #[test]
+    fn redacts_json_credential_fields_including_multiline_signing_strings() {
+        let input = r#"{"AWSAccessKeyId":"AKIAEXAMPLE","SignatureProvided":"deadbeef","StringToSign":"AWS4-HMAC-SHA256\n20261023T000000Z\nSTRINGSCOPE","CanonicalRequest":"GET\n/bucket/key\nCANONICALBODY","SessionToken":"session-token","Message":"Access Denied"}"#;
+        let redacted = redact_sensitive(input);
+
+        for secret in [
+            "AKIAEXAMPLE",
+            "deadbeef",
+            "STRINGSCOPE",
+            "CANONICALBODY",
+            "session-token",
+        ] {
+            assert!(!redacted.contains(secret), "{secret} leaked: {redacted}");
+        }
+        assert!(
+            redacted.contains(r#""SignatureProvided":"[REDACTED]""#),
+            "{redacted}"
+        );
+        assert!(
+            redacted.contains(r#""Message":"Access Denied""#),
+            "{redacted}"
+        );
+    }
+
+    #[test]
+    fn diagnostic_body_redacts_a_signature_element_that_crosses_the_cut() {
+        // The element opens 30 characters before the bound, so the first 11
+        // characters of its secret value sit inside the bounded window.
+        let prefix = "x".repeat(MAX_DIAGNOSTIC_BODY_CHARS - 30);
+        let body = format!(
+            "{prefix}<SignatureProvided>SECRETSIGNATUREVALUE</SignatureProvided>{}",
+            "tail".repeat(50)
+        );
+        let bounded = diagnostic_body(&body);
+
+        assert!(!bounded.contains("SECRET"), "{bounded}");
+        assert!(bounded.contains("[truncated"), "{bounded}");
+    }
+
+    #[test]
+    fn create_only_error_text_redacts_sdk_debug_output() {
+        // A transport error whose source text echoes a signing string.
+        let err: aws_sdk_s3::error::SdkError<()> = aws_sdk_s3::error::SdkError::timeout_error(
+            std::io::Error::other("StringToSign=AWS4-HMAC-SHA256 SECRETHASHVALUE"),
+        );
+
+        for overwrite in [true, false] {
+            let message = super::super::create_only::map_create_only_write_error(
+                "photos/a.txt",
+                &err,
+                overwrite,
+                "copy",
+            );
+            assert!(!message.contains("SECRETHASHVALUE"), "{message}");
+            assert!(
+                message.contains("Failed to copy 'photos/a.txt'"),
+                "{message}"
+            );
+        }
     }
 }

@@ -798,7 +798,6 @@
                   class="btn btn--icon"
                   title="Inspector (Ctrl+Shift+I)"
                   aria-label="Toggle inspector (Ctrl+Shift+I)"
-                  aria-pressed="false"
                   aria-expanded="false"
                   aria-controls="inspector-panel"
                 >
@@ -1361,6 +1360,8 @@
                   class="btn btn--icon btn--sm"
                   title="More transfer actions"
                   aria-label="More transfer actions"
+                  aria-haspopup="menu"
+                  aria-expanded="false"
                 >
                   <span class="lucide-icon" data-icon="more-horizontal"></span>
                 </button>
@@ -2553,11 +2554,8 @@
                   connections) deletes it.
                 </p>
               </div>
-              <section
-                class="settings-group"
-                aria-labelledby="sftp-note-heading"
-              >
-                <h3 id="sftp-note-heading" class="setting-section">SFTP</h3>
+              <div class="setting-item setting-item--stacked">
+                <span id="sftp-note-heading" class="setting-label">SFTP</span>
                 <p class="setting-description">
                   These limits apply to SFTP connections.
                 </p>
@@ -2608,7 +2606,7 @@
                     listed but cannot be opened, downloaded or changed.
                   </li>
                 </ul>
-              </section>
+              </div>
             </div>
 
             <div

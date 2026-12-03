@@ -18,13 +18,15 @@ use std::time::{Duration, Instant};
 
 use russh::client::{AuthResult, KeyboardInteractiveAuthResponse};
 use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
+use russh_sftp::client::rawsession::RawSftpSession;
 use russh_sftp::client::SftpSession;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::keyfile::inspect_private_key;
-use super::path::{format_sftp_endpoint, join_remote, validate_sftp_host};
+use super::keyfile::strip_byte_order_mark;
+use super::path::{format_sftp_endpoint, join_remote, normalize_home_path, validate_sftp_host};
 use super::session::SftpHandle;
 use super::types::{SftpConnectStep, SftpPrompt};
 use crate::s3::{
@@ -536,18 +538,7 @@ pub(crate) fn validate_connect_request(
 /// `host` is the validated host name. Every resolved address is classified, so
 /// one unsafe answer among safe ones refuses the whole connect.
 pub(crate) fn check_resolved_addresses(host: &str, addrs: &[SocketAddr]) -> Result<(), String> {
-    if is_blocked_metadata_host(host) {
-        return Err(format!(
-            "SFTP host {} names a cloud metadata service, which is not allowed.",
-            host
-        ));
-    }
-    if is_non_canonical_ipv4(host) {
-        return Err(format!(
-            "SFTP host {} is a non-canonical IPv4 literal; use the dotted-quad form.",
-            host
-        ));
-    }
+    check_host_before_resolution(host)?;
     if addrs.is_empty() {
         return Err(format!(
             "SFTP host {} did not resolve to any address.",
@@ -565,6 +556,53 @@ pub(crate) fn check_resolved_addresses(host: &str, addrs: &[SocketAddr]) -> Resu
         }
     }
     Ok(())
+}
+
+/// Host-name and literal-address policy. It runs before any DNS query, so a
+/// refused host never reaches the resolver.
+pub(crate) fn check_host_before_resolution(host: &str) -> Result<(), String> {
+    if is_blocked_metadata_host(host) {
+        return Err(format!(
+            "SFTP host {} names a cloud metadata service, which is not allowed.",
+            host
+        ));
+    }
+    if is_non_canonical_ipv4(host) || is_hex_ipv4_spelling(host) {
+        return Err(format!(
+            "SFTP host {} is a non-canonical IPv4 literal; use the dotted-quad form.",
+            host
+        ));
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if let Some(kind) = blocked_ip_kind(ip) {
+            return Err(format!(
+                "SFTP host {} is an unsafe {} address, which is not allowed.",
+                host, kind
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// True for a dotted host whose labels are all numeric, with at least one
+/// hexadecimal label (`0x7f.0.0.1`, `0x7f000001`). Resolvers read these as IPv4
+/// addresses, and `is_non_canonical_ipv4` does not classify them.
+fn is_hex_ipv4_spelling(host: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    let mut has_hex_label = false;
+    let all_numeric = host.split('.').all(|label| {
+        match label
+            .strip_prefix("0x")
+            .or_else(|| label.strip_prefix("0X"))
+        {
+            Some(digits) => {
+                has_hex_label = true;
+                digits.bytes().all(|byte| byte.is_ascii_hexdigit())
+            }
+            None => !label.is_empty() && label.bytes().all(|byte| byte.is_ascii_digit()),
+        }
+    });
+    has_hex_label && all_numeric
 }
 
 /// Message for a server key that does not match the saved pin.
@@ -752,14 +790,21 @@ fn lock_pending() -> Result<std::sync::MutexGuard<'static, Option<PendingAttempt
 
 /// Clear the pending slot, but only when it still holds this attempt.
 fn clear_pending(attempt_id: &str) {
-    if let Ok(mut slot) = PENDING.lock() {
-        if slot
-            .as_ref()
-            .is_some_and(|pending| pending.attempt_id == attempt_id)
-        {
-            *slot = None;
+    // Take the attempt out under the lock, then drop it after the lock is released.
+    let taken = match PENDING.lock() {
+        Ok(mut slot) => {
+            if slot
+                .as_ref()
+                .is_some_and(|pending| pending.attempt_id == attempt_id)
+            {
+                slot.take()
+            } else {
+                None
+            }
         }
-    }
+        Err(_) => None,
+    };
+    drop(taken);
 }
 
 /// True while a connect attempt is pending. Test-only probe for the E2E checks.
@@ -831,6 +876,7 @@ async fn finish_connect(
     let hardlink_supported = session.hardlink_supported;
     let handle = Arc::new(SftpHandle {
         sftp: session.sftp,
+        listing: tokio::sync::OnceCell::new(),
         ssh: session.ssh,
         endpoint: endpoint.clone(),
         username: username.clone(),
@@ -863,6 +909,19 @@ async fn finish_connect(
     })
 }
 
+/// Map one `sftp_connect_continue` call to the reply it carries. Both fields,
+/// or neither, is `Invalid`. The answers are wiped when the reply drops.
+fn continue_reply(
+    trust_host_key: Option<bool>,
+    responses: Option<Zeroizing<Vec<String>>>,
+) -> AttemptReply {
+    match (trust_host_key, responses) {
+        (Some(trust), None) => AttemptReply::TrustHostKey(trust),
+        (None, Some(mut answers)) => AttemptReply::Responses(std::mem::take(&mut *answers)),
+        _ => AttemptReply::Invalid,
+    }
+}
+
 /// Advance a pending connect attempt with the user's answer.
 ///
 /// `trust_host_key` answers a `host_key_unknown` step. `responses` answers a
@@ -888,6 +947,9 @@ async fn sftp_connect_continue_inner(
     trust_host_key: Option<bool>,
     responses: Option<Vec<String>>,
 ) -> Result<SftpConnectStep, String> {
+    // Wrapped before any check, so every early return wipes the answers.
+    let responses = responses.map(Zeroizing::new);
+    crate::security::require_s3_access()?;
     // Only the pending attempt with this exact ID may receive the answer.
     let (replies, attempt, events) = {
         let slot = lock_pending()?;
@@ -900,11 +962,7 @@ async fn sftp_connect_continue_inner(
             _ => return Err(ATTEMPT_EXPIRED.to_string()),
         }
     };
-    let reply = match (trust_host_key, responses) {
-        (Some(trust), None) => AttemptReply::TrustHostKey(trust),
-        (None, Some(answers)) => AttemptReply::Responses(answers),
-        _ => AttemptReply::Invalid,
-    };
+    let reply = continue_reply(trust_host_key, responses);
     if replies.send(reply).await.is_err() {
         clear_pending(&attempt_id);
         return Err(ATTEMPT_EXPIRED.to_string());
@@ -1088,17 +1146,33 @@ async fn resolve(
     request: &ConnectRequest,
     cancel: &CancelToken,
 ) -> Result<Vec<SocketAddr>, String> {
-    let host = request.host.clone();
-    let port = request.port;
+    resolve_with(request, cancel, system_lookup).await
+}
+
+/// The system resolver, as a lookup the policy can be tested around.
+async fn system_lookup(host: String, port: u16) -> io::Result<Vec<SocketAddr>> {
+    tokio::net::lookup_host((host.as_str(), port))
+        .await
+        .map(|found| found.collect())
+}
+
+/// Resolve the host through `lookup`, after the host-name policy has run.
+async fn resolve_with<F, Fut>(
+    request: &ConnectRequest,
+    cancel: &CancelToken,
+    lookup: F,
+) -> Result<Vec<SocketAddr>, String>
+where
+    F: FnOnce(String, u16) -> Fut,
+    Fut: Future<Output = io::Result<Vec<SocketAddr>>>,
+{
+    // A refused host never reaches the resolver, so no DNS query leaves for it.
+    check_host_before_resolution(&request.host)?;
     let addrs = bounded(
         cancel,
         TCP_CONNECT_TIMEOUT,
         "resolving the host",
-        async move {
-            tokio::net::lookup_host((host.as_str(), port))
-                .await
-                .map(|found| found.collect::<Vec<SocketAddr>>())
-        },
+        lookup(request.host.clone(), request.port),
     )
     .await?
     .map_err(|err| format!("Could not resolve {}: {}", request.endpoint, err))?;
@@ -1290,7 +1364,7 @@ async fn authenticate(
 
 /// Decode the private key with its passphrase, after the format checks.
 fn decode_private_key(secrets: &SftpSecrets) -> Result<PrivateKey, String> {
-    let text = secrets.private_key.as_deref().unwrap_or_default();
+    let text = strip_byte_order_mark(secrets.private_key.as_deref().unwrap_or_default());
     let (algorithm, encrypted) = inspect_private_key(text)?;
     let passphrase = secrets
         .passphrase
@@ -1481,8 +1555,34 @@ async fn open_sftp(
     if !home.starts_with('/') {
         return Err("The server returned a relative home directory.".to_string());
     }
+    let home = normalize_home_path(&home)
+        .map_err(|err| format!("The server returned an unusable home directory: {}", err))?;
     let hardlink_supported = probe_hardlink(&sftp, &home, cancel).await?;
     Ok((sftp, home, hardlink_supported))
+}
+
+/// Open a second SFTP subsystem channel for directory listing, the same way
+/// `open_sftp` opens the first. Every step has a time limit. Any error means the
+/// server refused the channel or its init failed; the caller then lists through
+/// `SftpSession::read_dir`.
+pub(crate) async fn open_listing_channel(
+    ssh: &russh::client::Handle<ClientHandler>,
+) -> Result<RawSftpSession, String> {
+    let channel = tokio::time::timeout(STEP_TIMEOUT, ssh.channel_open_session())
+        .await
+        .map_err(|_| "the listing channel did not open in time".to_string())?
+        .map_err(|_| "the listing channel was refused".to_string())?;
+    tokio::time::timeout(STEP_TIMEOUT, channel.request_subsystem(true, "sftp"))
+        .await
+        .map_err(|_| "the listing channel subsystem did not start in time".to_string())?
+        .map_err(|_| "the listing channel subsystem was refused".to_string())?;
+    let raw = RawSftpSession::new(channel.into_stream());
+    raw.set_timeout(SFTP_REQUEST_TIMEOUT_SECS);
+    tokio::time::timeout(STEP_TIMEOUT, raw.init())
+        .await
+        .map_err(|_| "the listing channel init did not finish in time".to_string())?
+        .map_err(|err| format!("listing channel init failed: {}", err))?;
+    Ok(raw)
 }
 
 /// Detect the hardlink extension without changing anything on the server.
@@ -1553,6 +1653,43 @@ mod tests {
     }
 
     // --- request validation -------------------------------------------------
+
+    const PKCS8_ED25519: &str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIKJ1mZNvv91Ek0sTsEJo6D3jUtZkiyO0gbzA1sbUGlPO\n-----END PRIVATE KEY-----\n";
+
+    #[test]
+    fn a_byte_order_mark_before_an_unencrypted_key_does_not_break_decoding() {
+        let with_mark = SftpSecrets {
+            password: None,
+            private_key: Some(format!("\u{feff}{PKCS8_ED25519}")),
+            passphrase: None,
+        };
+        assert!(decode_private_key(&with_mark).is_ok());
+    }
+
+    #[test]
+    fn a_continue_call_maps_its_one_answer_to_one_reply() {
+        assert!(matches!(
+            continue_reply(Some(true), None),
+            AttemptReply::TrustHostKey(true)
+        ));
+        match continue_reply(None, Some(Zeroizing::new(vec!["123456".to_string()]))) {
+            AttemptReply::Responses(ref answers) => {
+                assert_eq!(answers, &vec!["123456".to_string()])
+            }
+            _ => panic!("responses must map to a responses reply"),
+        }
+        assert!(matches!(
+            continue_reply(Some(true), Some(Zeroizing::new(vec!["x".to_string()]))),
+            AttemptReply::Invalid
+        ));
+        assert!(matches!(continue_reply(None, None), AttemptReply::Invalid));
+    }
+
+    #[test]
+    fn clearing_the_pending_slot_leaves_the_lock_free() {
+        clear_pending("no-such-attempt");
+        assert!(PENDING.try_lock().is_ok(), "the pending lock must be free");
+    }
 
     #[test]
     fn validation_accepts_a_password_request_and_builds_the_endpoint() {
@@ -1724,6 +1861,65 @@ mod tests {
     #[test]
     fn host_policy_refuses_non_canonical_ipv4_spellings() {
         assert!(check_resolved_addresses("127.1", &[addr("127.0.0.1")]).is_err());
+    }
+
+    #[test]
+    fn host_policy_refuses_hexadecimal_ipv4_spellings_before_resolution() {
+        for host in ["0x7f.0.0.1", "0X7F.0.0.1", "0x7f000001", "10.0x1.0.1"] {
+            assert!(
+                check_host_before_resolution(host).is_err(),
+                "hex spelling must be refused: {host}"
+            );
+        }
+        for host in ["example.com", "0xcafe.example.com", "10.0.0.5"] {
+            assert!(
+                check_host_before_resolution(host).is_ok(),
+                "ordinary host must be accepted: {host}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_host_never_reaches_the_resolver() {
+        let cancel: CancelToken = Arc::new(CancelFlag::default());
+        for host in [
+            "metadata.google.internal",
+            "instance-data.ec2.internal",
+            "169.254.169.254",
+            "fd00:ec2::254",
+            "127.1",
+            "0x7f.0.0.1",
+            "0x7f000001",
+        ] {
+            let request = validate_connect_request(host, 22, "alice", "password", &secrets(), None)
+                .expect("the host name is syntactically valid");
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counter = Arc::clone(&calls);
+            let outcome = resolve_with(&request, &cancel, move |_: String, _: u16| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                async { Ok(vec![addr("127.0.0.1")]) }
+            })
+            .await;
+            assert!(outcome.is_err(), "host must be refused: {host}");
+            assert_eq!(calls.load(Ordering::SeqCst), 0, "resolver ran for {host}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_allowed_host_is_resolved_once_and_its_answers_are_checked() {
+        let cancel: CancelToken = Arc::new(CancelFlag::default());
+        let request =
+            validate_connect_request("example.com", 22, "alice", "password", &secrets(), None)
+                .expect("valid request");
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let outcome = resolve_with(&request, &cancel, move |_: String, _: u16| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async { Ok(vec![addr("203.0.113.7")]) }
+        })
+        .await;
+        assert_eq!(outcome, Ok(vec![addr("203.0.113.7")]));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]

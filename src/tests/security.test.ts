@@ -131,6 +131,7 @@ describe("auto-lock watcher", () => {
 
   beforeEach(() => {
     vi.useFakeTimers();
+    mockSetConnectionAccessLocked.mockClear();
     mockState.connected = false;
     mockState.connectionId = "";
     mockState.runningTransferCount = 0;
@@ -257,6 +258,211 @@ describe("auto-lock watcher", () => {
     // underneath the user and onLocked runs again. Post-fix the unlocked
     // observation clears the pending flag and no lock call happens.
     expect(lockCalls).toBe(lockCallsAfterLock);
+  });
+
+  // H-08: cleanup must follow the state the backend reports and the session
+  // still held, not the last poll. A lock can land before the watcher ever
+  // saw an unlock (first interval after unlock, or wake from sleep), and a
+  // cleanup that cleared lastSeenUnlocked must still catch the next lock.
+  it("runs cleanup for a lock that lands before the watcher polls the unlock (H-08)", async () => {
+    let unlocked = false;
+    mockInvoke.mockImplementation(async (command) => {
+      if (command === "get_security_status") return makeStatus({ unlocked });
+      if (command === "lock_security") return makeStatus({ unlocked: false });
+      return undefined;
+    });
+    const security = await loadAutoLockWatcher();
+    stopWatcher = security.stopAutoLockWatcher;
+    const onLocked = vi.fn(async () => true);
+
+    security.startAutoLockWatcher(onLocked, () => false);
+    // First poll sees the locked vault with no session: nothing to clean up.
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(onLocked).not.toHaveBeenCalled();
+
+    // The user unlocks and connects; the next poll is still 15 s away.
+    unlocked = true;
+    mockState.connected = true;
+    mockState.connectionId = "conn-1";
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    // The vault locks inside that interval and the user returns to the window.
+    unlocked = false;
+    window.dispatchEvent(new Event("focus"));
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(onLocked).toHaveBeenCalledTimes(1);
+    expect(mockSetConnectionAccessLocked).toHaveBeenCalledWith(true);
+  });
+
+  it("runs cleanup for a lock after a simulated sleep that followed a manual lock (H-08)", async () => {
+    let unlocked = true;
+    mockInvoke.mockImplementation(async (command) => {
+      if (command === "get_security_status") return makeStatus({ unlocked });
+      if (command === "lock_security") return makeStatus({ unlocked: false });
+      return undefined;
+    });
+    const security = await loadAutoLockWatcher();
+    stopWatcher = security.stopAutoLockWatcher;
+    const onLocked = vi.fn(async () => true);
+
+    security.startAutoLockWatcher(onLocked, () => false);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(onLocked).not.toHaveBeenCalled();
+
+    // A manual lock is noted, then the user unlocks and reconnects.
+    security.noteManualLock();
+    mockState.connected = true;
+    mockState.connectionId = "conn-2";
+
+    // The machine sleeps; the backend expires the vault while asleep and the
+    // watcher is woken by a focus event before any poll runs.
+    unlocked = false;
+    window.dispatchEvent(new Event("focus"));
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(onLocked).toHaveBeenCalledTimes(1);
+  });
+
+  it("runs cleanup again after an earlier cleanup cleared the unlock flag (H-08)", async () => {
+    let unlocked = true;
+    mockInvoke.mockImplementation(async (command) => {
+      if (command === "get_security_status") return makeStatus({ unlocked });
+      if (command === "lock_security") return makeStatus({ unlocked: false });
+      return undefined;
+    });
+    const security = await loadAutoLockWatcher();
+    stopWatcher = security.stopAutoLockWatcher;
+    const onLocked = vi.fn(async () => true);
+
+    security.startAutoLockWatcher(onLocked, () => false);
+    window.dispatchEvent(new Event("focus"));
+    await vi.advanceTimersByTimeAsync(0);
+
+    // First lock: cleanup succeeds and clears the unlock flag.
+    unlocked = false;
+    mockState.connected = true;
+    window.dispatchEvent(new Event("focus"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onLocked).toHaveBeenCalledTimes(1);
+
+    // The user unlocks and reconnects; the watcher has no poll between the
+    // unlock and the next lock.
+    unlocked = true;
+    mockState.connected = true;
+    mockState.connectionId = "conn-3";
+    await vi.advanceTimersByTimeAsync(5_000);
+    unlocked = false;
+    window.dispatchEvent(new Event("focus"));
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(onLocked).toHaveBeenCalledTimes(2);
+  });
+
+  it("runs cleanup when saved connections are still unlocked with no session (H-08)", async () => {
+    mockInvoke.mockImplementation(async (command) => {
+      if (command === "get_security_status")
+        return makeStatus({ unlocked: false });
+      if (command === "lock_security") return makeStatus({ unlocked: false });
+      return undefined;
+    });
+    const security = await loadAutoLockWatcher();
+    stopWatcher = security.stopAutoLockWatcher;
+    const onLocked = vi.fn(async () => true);
+
+    security.startAutoLockWatcher(onLocked, () => true);
+    await vi.advanceTimersByTimeAsync(15_000);
+
+    expect(onLocked).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not loop cleanup when locked with no session and nothing unlocked (H-08)", async () => {
+    mockInvoke.mockImplementation(async (command) => {
+      if (command === "get_security_status")
+        return makeStatus({ unlocked: false });
+      if (command === "lock_security") return makeStatus({ unlocked: false });
+      return undefined;
+    });
+    const security = await loadAutoLockWatcher();
+    stopWatcher = security.stopAutoLockWatcher;
+    const onLocked = vi.fn(async () => true);
+
+    security.startAutoLockWatcher(onLocked, () => false);
+    await vi.advanceTimersByTimeAsync(45_000);
+    window.dispatchEvent(new Event("focus"));
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(onLocked).not.toHaveBeenCalled();
+    expect(mockSetConnectionAccessLocked).not.toHaveBeenCalled();
+  });
+
+  // M-21: a transfer parked on a user prompt is not activity. Only transfers
+  // that are actually moving bytes keep the vault from locking.
+  it("does not count a transfer waiting on a prompt as activity (M-21)", async () => {
+    mockState.runningTransferCount = 1;
+    mockInvoke.mockImplementation(async (command) => {
+      if (command === "get_security_status") return makeStatus();
+      return undefined;
+    });
+    const security = await loadAutoLockWatcher();
+    stopWatcher = security.stopAutoLockWatcher;
+
+    security.startAutoLockWatcher(
+      async () => true,
+      () => false,
+      () => 0,
+    );
+    window.dispatchEvent(new Event("focus"));
+    await vi.advanceTimersByTimeAsync(0);
+
+    const touches = mockInvoke.mock.calls.filter(
+      ([command]) => command === "touch_security_activity",
+    );
+    expect(touches).toHaveLength(0);
+  });
+
+  it("keeps recording activity while a transfer is actively moving (M-21)", async () => {
+    mockState.runningTransferCount = 1;
+    mockInvoke.mockImplementation(async (command) => {
+      if (command === "get_security_status") return makeStatus();
+      return undefined;
+    });
+    const security = await loadAutoLockWatcher();
+    stopWatcher = security.stopAutoLockWatcher;
+
+    security.startAutoLockWatcher(
+      async () => true,
+      () => false,
+      () => 1,
+    );
+    window.dispatchEvent(new Event("focus"));
+    await vi.advanceTimersByTimeAsync(0);
+
+    const touches = mockInvoke.mock.calls.filter(
+      ([command]) => command === "touch_security_activity",
+    );
+    expect(touches.length).toBeGreaterThan(0);
+  });
+
+  // M-21: long foreground work (for example an SFTP folder delete) reports
+  // activity through one exported entry point, throttled like input activity.
+  it("noteAutoLockActivity records activity at most once per 30 s (M-21)", async () => {
+    mockInvoke.mockImplementation(async () => undefined);
+    const security = await loadAutoLockWatcher();
+
+    const touches = () =>
+      mockInvoke.mock.calls.filter(
+        ([command]) => command === "touch_security_activity",
+      ).length;
+    security.noteAutoLockActivity();
+    security.noteAutoLockActivity();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(touches()).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(30_000);
+    security.noteAutoLockActivity();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(touches()).toBe(2);
   });
 
   it("does not stack checks on repeated focus and detaches on stop", async () => {

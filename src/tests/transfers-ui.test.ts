@@ -5,8 +5,10 @@ import {
   computeQueueAggregates,
   patchTransferRowElement,
   renderTransferRow,
+  syncTransferVisibility,
   transferRowLocations,
   updateQueueSummary,
+  updateTransferBadges,
 } from "../transfer-render.ts";
 import { isClaimable, markCancelled } from "../transfer-state.ts";
 
@@ -31,7 +33,7 @@ function renderFixture(): void {
       <span id="transfer-badge" style="display:none"></span>
     </button>
     <div id="transfer-queue-summary" class="transfer-queue-summary"></div>
-    <button id="transfer-more" type="button"></button>
+    <button id="transfer-more" type="button" aria-haspopup="menu" aria-expanded="false"></button>
     <button id="transfer-pause-all"></button>
     <button id="transfer-resume-all"></button>
     <div id="bottom-drawer" class="bottom-drawer" hidden>
@@ -139,6 +141,34 @@ beforeEach(() => {
 });
 
 describe("transfers UI shell", () => {
+  it("keeps the overflow button's aria-expanded in step with its menu (L-25)", async () => {
+    const transfers = await loadTransfersModule();
+    await transfers.initTransferQueueUI();
+    const more = document.getElementById("transfer-more") as HTMLElement;
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(more.getAttribute("aria-expanded")).toBe("false");
+
+    // Opening the menu sets it to true.
+    more.click();
+    expect(more.getAttribute("aria-expanded")).toBe("true");
+
+    // Escape dismisses the menu, which resets it.
+    await settle();
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    expect(document.getElementById("context-menu")).toBeNull();
+    expect(more.getAttribute("aria-expanded")).toBe("false");
+
+    // Choosing an action also closes the menu and resets it.
+    more.click();
+    expect(more.getAttribute("aria-expanded")).toBe("true");
+    // "Prioritize selected" is disabled without a selection, so pick an enabled action.
+    Array.from(document.querySelectorAll<HTMLElement>(".context-menu__item"))
+      .find((item) => item.textContent?.includes("Retry skipped"))
+      ?.click();
+    expect(more.getAttribute("aria-expanded")).toBe("false");
+  });
+
   it("expects summary and overflow elements used by the queue header", () => {
     document.body.innerHTML = `
       <div id="transfer-queue-summary" class="transfer-queue-summary"></div>
@@ -717,5 +747,98 @@ describe("transfer row locations", () => {
       source: "source-bucket/reports/report.csv",
       target: "destination-bucket/archive/report.csv",
     });
+  });
+});
+
+// Failure modes covered before implementation (audit 0.13.0 L-22, L-25e):
+// - The toggle reports collapsed while the transfers drawer is open.
+// - A paused summary says "upload finishing" for other operations.
+// - The toggle tooltip reports "0 active" when only failures exist.
+// - Generic spans in transfer rows carry an aria-label with no role.
+describe("transfer queue chrome (audit 0.13.0 L-22, L-25e)", () => {
+  it("leaves the toggle expanded while the transfers drawer is open", () => {
+    document.body.innerHTML = `
+      <button id="transfer-toggle" aria-expanded="true"></button>
+      <div id="bottom-drawer"></div>`;
+    syncTransferVisibility(false);
+    expect(
+      document.getElementById("transfer-toggle")?.getAttribute("aria-expanded"),
+    ).toBe("true");
+  });
+
+  it("collapses the toggle when the drawer is closed and the queue is empty", () => {
+    document.body.innerHTML = `
+      <button id="transfer-toggle" aria-expanded="true"></button>
+      <div id="bottom-drawer" hidden></div>`;
+    syncTransferVisibility(false);
+    expect(
+      document.getElementById("transfer-toggle")?.getAttribute("aria-expanded"),
+    ).toBe("false");
+  });
+
+  it("says transfers are finishing, not uploads, in a paused queue of downloads", () => {
+    document.body.innerHTML = `<div id="transfer-queue-summary"></div>`;
+    const queue = [
+      transferFixture({
+        operation: "download",
+        status: "uploading",
+        phase: "running",
+      }),
+    ];
+    updateQueueSummary(computeQueueAggregates(queue), {
+      waiting: true,
+      heldForDisconnect: false,
+      offline: false,
+      queuePaused: true,
+      awaitingEndpoint: null,
+    });
+    const text =
+      document.getElementById("transfer-queue-summary")?.textContent ?? "";
+    expect(text).toContain("Queue paused");
+    expect(text).toContain("finishing");
+    expect(text).not.toMatch(/upload/i);
+  });
+
+  it("does not report zero active transfers in the toggle tooltip when failures need attention", () => {
+    document.body.innerHTML = `
+      <button id="transfer-toggle"></button>
+      <span id="transfer-badge"></span>
+      <span id="drawer-transfer-badge"></span>`;
+    updateTransferBadges(
+      computeQueueAggregates([
+        transferFixture({ status: "error", error: "Access denied" }),
+      ]),
+    );
+    const title =
+      document.getElementById("transfer-toggle")?.getAttribute("title") ??
+      document.getElementById("transfer-toggle")?.title ??
+      "";
+    expect(title).not.toContain("0 active");
+    expect(title).toContain("needing attention");
+  });
+
+  it("puts no aria-label on the generic name and location spans of a row", () => {
+    for (const operation of ["upload", "download", "copy"] as const) {
+      const template = document.createElement("template");
+      template.innerHTML = renderTransferRow(
+        transferFixture({
+          operation,
+          bucket: "bucket-a",
+          key: "docs/a.txt",
+          sourceBucket: "bucket-a",
+          sourceKey: "docs/a.txt",
+          destinationBucket: "bucket-b",
+          destinationKey: "archive/a.txt",
+          destination: "/Users/demo/a.txt",
+          filePath: "/Users/demo/a.txt",
+        }),
+      );
+      expect(
+        template.content.querySelectorAll("span[aria-label]"),
+      ).toHaveLength(0);
+      expect(
+        template.content.querySelector(".transfer-name")?.getAttribute("title"),
+      ).toBeTruthy();
+    }
   });
 });

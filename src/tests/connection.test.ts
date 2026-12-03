@@ -939,6 +939,17 @@ describe("connection module", () => {
   });
 });
 
+describe("listing cap notice (pure logic)", () => {
+  it("asks for a prefix on S3 and a subfolder on SFTP", async () => {
+    const connection = await import("../connection.ts");
+    expect(connection.listingCapNotice("s3")).toContain("Narrow the prefix");
+    const sftp = connection.listingCapNotice("sftp");
+    expect(sftp).toContain("Listing capped");
+    expect(sftp).toContain("subfolder");
+    expect(sftp).not.toContain("prefix");
+  });
+});
+
 describe("SFTP connection flow and state", () => {
   const SFTP_PARAMS = {
     host: "Example.com",
@@ -1313,6 +1324,53 @@ describe("SFTP connection flow and state", () => {
       expect(commandCalls("sftp_connect_continue")).toHaveLength(0);
       expect(commandCalls("sftp_connect_cancel")).toEqual([
         ["sftp_connect_cancel", { attemptId: "att-1" }],
+      ]);
+      expect(state.connected).toBe(false);
+    } finally {
+      connection.setConnectionAccessLocked(false);
+    }
+  });
+
+  it("releases the session of a connect cancelled at the connected step", async () => {
+    route({ sftp_connect: SFTP_CONNECTED });
+    const connection = await import("../connection.ts");
+    const { state } = await import("../state.ts");
+    freshState(state);
+    const cb = callbacks({ isCancelled: () => true });
+
+    await expect(connection.connectSftp(SFTP_PARAMS, cb)).rejects.toThrow(
+      "Connection cancelled",
+    );
+
+    expect(commandCalls("disconnect")).toEqual([
+      ["disconnect", { connectionId: "sftp-1" }],
+    ]);
+    expect(state.connected).toBe(false);
+    expect(state.connectionId).toBe("");
+  });
+
+  it("releases the session of a connect superseded at the connected step", async () => {
+    let releaseConnect: ((value: unknown) => void) | undefined;
+    mockInvoke.mockImplementation(async (command) => {
+      if (command === "sftp_connect") {
+        return new Promise((resolve) => {
+          releaseConnect = resolve;
+        });
+      }
+      return undefined;
+    });
+    const connection = await import("../connection.ts");
+    const { state } = await import("../state.ts");
+    freshState(state);
+
+    const connecting = connection.connectSftp(SFTP_PARAMS, callbacks());
+    await vi.waitFor(() => expect(releaseConnect).toBeDefined());
+    connection.setConnectionAccessLocked(true);
+    try {
+      releaseConnect?.(SFTP_CONNECTED);
+      await expect(connecting).rejects.toThrow("superseded");
+      expect(commandCalls("disconnect")).toEqual([
+        ["disconnect", { connectionId: "sftp-1" }],
       ]);
       expect(state.connected).toBe(false);
     } finally {

@@ -31,6 +31,7 @@ const {
   verifyDownloadedArtifactSignature,
 } = require("./release-signature-gate.cjs");
 const { releaseTargetMatchesCommit } = require("./release-draft-target.cjs");
+const { assertStableReleaseOverridesAllowed } = require("./release-policy.cjs");
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const version = JSON.parse(
@@ -102,7 +103,7 @@ async function verifyUpdaterAssets(assets) {
       verifyDownloadedArtifactSignature(artifactName, artifactPath);
       downloadReleaseAsset(`${owner}/${repository}`, asset.id, signaturePath);
       normalizeUpdaterSignature(signaturePath);
-      verifyUpdaterSignature(artifactPath, signaturePath);
+      verifyUpdaterSignature(artifactPath, signaturePath, version);
     }
   } finally {
     fs.rmSync(temp, { force: true, recursive: true });
@@ -112,6 +113,7 @@ async function verifyUpdaterAssets(assets) {
 async function main() {
   assertProductionSignatureEnvironment(process.env);
   assertNoSignatureSkips(process.env);
+  assertStableReleaseOverridesAllowed(process.env, version);
   assertGitHubCliAuthenticated();
   const commit = currentCommit();
   const release = loadRelease();
@@ -153,7 +155,7 @@ async function main() {
   if (live.error) throw live.error;
   if (live.status !== 0) {
     throw new Error(
-      "Live /releases/latest updater verification failed; beta clients cannot discover this feed.",
+      `Live /releases/latest updater verification failed; ${isPrerelease ? "beta" : "stable"} clients cannot ${isPrerelease ? "discover" : "update from"} this feed.`,
     );
   }
   console.log(`verify-published: ok (${tag}, ${assets.length} assets).`);

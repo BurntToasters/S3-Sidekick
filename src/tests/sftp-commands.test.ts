@@ -197,14 +197,26 @@ describe("SFTP command wrappers", () => {
     await commands.sftpRename(CONNECTION_ID, "/a.txt", "/b.txt", true);
 
     expect(logActivity).toHaveBeenCalledWith(warning, "warning");
+    // Every leftover warning shares one key, so the toast folds them into a
+    // single summary instead of pushing earlier sticky alerts out.
     expect(showToast).toHaveBeenCalledWith(warning, {
       type: "warning",
       duration: 0,
+      key: "sftp-leftover-files",
     });
 
     mockInvoke.mockResolvedValueOnce({ warning: null });
     await commands.sftpRename(CONNECTION_ID, "/a.txt", "/c.txt", true);
     expect(logActivity).toHaveBeenCalledTimes(1);
+
+    mockInvoke.mockResolvedValueOnce({ warning: `${warning} again` });
+    await commands.sftpRename(CONNECTION_ID, "/a.txt", "/d.txt", true);
+    expect(showToast).toHaveBeenCalledTimes(2);
+    expect(showToast).toHaveBeenLastCalledWith(`${warning} again`, {
+      type: "warning",
+      duration: 0,
+      key: "sftp-leftover-files",
+    });
     vi.doUnmock("../activity-log.ts");
     vi.doUnmock("../toast.ts");
   });

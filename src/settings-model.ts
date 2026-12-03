@@ -311,6 +311,7 @@ const KNOWN_EXTRAS = new Set([
   "launchCount",
   "supportPromptDismissed",
   "transfersHintDismissed",
+  "windowMaximized",
 ]);
 
 export function parseSettingsRaw(json: string): LoadSettingsResult {

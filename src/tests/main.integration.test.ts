@@ -371,6 +371,7 @@ vi.mock("../transfers.ts", () => ({
   resumeRecoveredTransfersAfterConnect:
     mockResumeRecoveredTransfersAfterConnect,
   enqueueFiles: mockEnqueueFiles,
+  autoLockActivityTransferCount: vi.fn(() => 0),
   disposeTransferQueueUI: mockDisposeTransferQueueUI,
   enqueueDownloads: mockEnqueueDownloads,
   enqueueFolderEntries: mockEnqueueFolderEntries,
@@ -407,6 +408,7 @@ vi.mock("../security.ts", () => ({
   handleBiometricToggle: mockHandleBiometricToggle,
   setForgotPasswordHandler: vi.fn(),
   startAutoLockWatcher: vi.fn(),
+  SECURITY_LOCKED_EVENT: "s3-sidekick:security-locked",
 }));
 
 vi.mock("../dialogs.ts", () => ({
@@ -459,6 +461,15 @@ async function flushMicrotasks(cycles = 4): Promise<void> {
   for (let i = 0; i < cycles; i += 1) {
     await Promise.resolve();
   }
+}
+
+/**
+ * The browser mock never renders the selection, so the selection bar (and with
+ * it Delete's enabled state) is synced here, as updateSelectionUI does in the app.
+ */
+async function syncBarToSelection(): Promise<void> {
+  const objectActions = await import("../object-actions.ts");
+  objectActions.syncSelectionBar();
 }
 
 function setupMatchMedia(matches = false): void {
@@ -2123,6 +2134,7 @@ describe("main integration", () => {
       return true;
     });
 
+    await syncBarToSelection();
     (document.getElementById("batch-delete") as HTMLButtonElement).click();
     await flushMicrotasks(6);
 
@@ -2240,6 +2252,7 @@ describe("main integration", () => {
       expect(mockEnqueueDownloads).toHaveBeenCalled();
     });
 
+    await syncBarToSelection();
     (document.getElementById("batch-delete") as HTMLButtonElement).click();
     await flushMicrotasks(4);
     expect(mockInvoke).toHaveBeenCalledWith(
@@ -2736,6 +2749,7 @@ describe("main integration", () => {
     state.selectedKeys.clear();
     state.selectedPrefixes.add("docs/folder/");
     mockShowConfirm.mockResolvedValueOnce(false);
+    await syncBarToSelection();
     (document.getElementById("batch-delete") as HTMLButtonElement).click();
     await flushMicrotasks(4);
     expect(mockShowConfirm).toHaveBeenCalledWith(
@@ -2750,6 +2764,7 @@ describe("main integration", () => {
       ([cmd]) => cmd === "delete_objects",
     ).length;
     mockShowConfirm.mockResolvedValueOnce(false);
+    await syncBarToSelection();
     (document.getElementById("batch-delete") as HTMLButtonElement).click();
     await flushMicrotasks(4);
     expect(
@@ -2758,6 +2773,7 @@ describe("main integration", () => {
 
     failDelete = true;
     mockShowConfirm.mockResolvedValueOnce(true);
+    await syncBarToSelection();
     (document.getElementById("batch-delete") as HTMLButtonElement).click();
     await flushMicrotasks(6);
     expect(

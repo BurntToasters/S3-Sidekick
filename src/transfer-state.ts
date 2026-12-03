@@ -45,6 +45,18 @@ const PARK_MESSAGES: Record<ParkReason, string> = {
 };
 
 /**
+ * A row parked by a disconnect or live-session replacement, rather than by
+ * the user. Reconnects release these automatically; user pauses must stay
+ * paused. Keep this list in step with PARK_MESSAGES.
+ */
+const AUTO_PARK_MESSAGES: readonly string[] = [
+  "Disconnected — waiting to reconnect",
+  "Connect to resume",
+  "Connection changed — resume when the new session is ready",
+  "Offline — waiting for connection",
+];
+
+/**
  * Work a queue worker may start now. The queue loop and the claim use this
  * one predicate: if they disagree, the loop spins on work nobody claims.
  */
@@ -138,6 +150,9 @@ export function markDone(item: TransferItem): void {
 export function pause(item: TransferItem): boolean {
   item.paused = true;
   item.phase = "paused";
+  // A user pause must not inherit a disconnect hold message: the reconnect
+  // would release the row as if the user had not paused it.
+  if (AUTO_PARK_MESSAGES.includes(item.error ?? "")) item.error = "Paused";
   if (item.status !== "uploading") return false;
   item.pauseCancelInFlight = true;
   return true;
@@ -161,18 +176,6 @@ export function releaseHold(item: TransferItem): void {
   item.paused = false;
   item.phase = "running";
 }
-
-/**
- * A row parked by a disconnect or live-session replacement, rather than by
- * the user. Reconnects release these automatically; user pauses must stay
- * paused. Keep this list in step with PARK_MESSAGES.
- */
-const AUTO_PARK_MESSAGES: readonly string[] = [
-  "Disconnected — waiting to reconnect",
-  "Connect to resume",
-  "Connection changed — resume when the new session is ready",
-  "Offline — waiting for connection",
-];
 
 export function isAutoParked(item: TransferItem): boolean {
   if (item.status !== "queued" || !item.paused) return false;

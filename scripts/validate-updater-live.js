@@ -262,7 +262,7 @@ async function verifyDownloadedArtifacts(manifestBodies) {
       await downloadToFile(url, dest);
       const sigPath = path.join(artifactDir, `${name}.sig`);
       fs.writeFileSync(sigPath, signature);
-      verifyUpdaterSignature(dest, sigPath);
+      verifyUpdaterSignature(dest, sigPath, expectedVersion);
     }
   } finally {
     fs.rmSync(artifactDir, { recursive: true, force: true });

@@ -1,9 +1,13 @@
 //! Endpoint parsing, region inference and listing key decoding.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use aws_sdk_s3::types::EncodingType;
+use aws_smithy_runtime_api::client::dns::{DnsFuture, ResolveDns, ResolveDnsError};
 
 #[derive(serde::Serialize)]
 pub(crate) struct PreviewResponse {
@@ -169,10 +173,16 @@ pub(super) fn strip_aws_virtual_host(host: &str) -> Option<(String, String)> {
     let suffix = [".amazonaws.com", ".amazonaws.com.cn"]
         .into_iter()
         .find(|suffix| host.ends_with(suffix))?;
-    let labels: Vec<&str> = host.trim_end_matches(suffix).split('.').collect();
-    let s3_index = labels
-        .iter()
-        .position(|label| *label == "s3" || label.starts_with("s3-"))?;
+    // Strip exactly one suffix. `trim_end_matches` removed repeated suffixes, so
+    // `bucket.s3.amazonaws.com.amazonaws.com` became the real S3 endpoint.
+    let rest = host.strip_suffix(suffix)?;
+    let labels: Vec<&str> = rest.split('.').collect();
+    // An `amazonaws` label left in front of the partition suffix means the name
+    // is an AWS name nested inside another one, not a virtual-hosted bucket.
+    if labels.contains(&"amazonaws") {
+        return None;
+    }
+    let s3_index = labels.iter().position(|label| is_s3_service_label(label))?;
     // Only a single leading bucket label is a virtual-hosted address; an `s3`
     // label at position 0 means this is already the service endpoint.
     if s3_index != 1 {
@@ -183,6 +193,18 @@ pub(super) fn strip_aws_virtual_host(host: &str) -> Option<(String, String)> {
         return None;
     }
     Some((format!("{}{}", labels[1..].join("."), suffix), bucket))
+}
+
+/// The S3 service labels that may follow a virtual-hosted bucket: `s3`, its
+/// dash-form regional name (`s3-us-west-2`), and the fixed variants `s3-fips`,
+/// `s3-accelerate` and `s3-external-1`. Other `s3-` labels name other services
+/// (`s3-control`, `s3-accesspoint`, `s3-website-<region>`), so a bucket label in
+/// front of them is not a virtual-hosted S3 address.
+fn is_s3_service_label(label: &str) -> bool {
+    match label {
+        "s3" | "s3-fips" | "s3-accelerate" | "s3-external-1" => true,
+        _ => label.strip_prefix("s3-").is_some_and(is_region_like_label),
+    }
 }
 
 /// Hostnames that resolve to a cloud instance metadata service. These are
@@ -214,8 +236,10 @@ pub(crate) fn blocked_ip_kind(ip: std::net::IpAddr) -> Option<&'static str> {
             let octets = v4.octets();
             if v4.is_link_local() {
                 Some("IPv4 link-local")
-            } else if v4.is_unspecified() {
-                Some("unspecified")
+            } else if octets[0] == 0 {
+                // All of 0.0.0.0/8 ("this network"). Most of it reaches the local
+                // host on common stacks, so `0.0.0.0` alone is not enough.
+                Some("unspecified (0.0.0.0/8)")
             } else if v4.is_broadcast() {
                 Some("broadcast")
             } else if v4.is_multicast() {
@@ -241,6 +265,11 @@ pub(crate) fn blocked_ip_kind(ip: std::net::IpAddr) -> Option<&'static str> {
                 Some("IPv6 multicast")
             } else if (segments[0] & 0xffc0) == 0xfe80 {
                 Some("IPv6 link-local")
+            } else if v6.is_loopback() {
+                // `::1` would otherwise be read below as the IPv4-compatible
+                // address 0.0.0.1, which now falls in 0.0.0.0/8. Loopback stays
+                // allowed for local development endpoints.
+                None
             } else if segments[0] == 0xfd00 && segments[1] == 0x0ec2 {
                 // AWS IPv6 instance metadata lives in `fd00:ec2::/32`.
                 Some("IPv6 instance metadata")
@@ -265,12 +294,30 @@ pub(crate) fn blocked_ip_kind(ip: std::net::IpAddr) -> Option<&'static str> {
 /// a non-canonical spelling reach the resolver unclassified.
 pub(crate) fn is_non_canonical_ipv4(host: &str) -> bool {
     let host = host.trim_end_matches('.');
-    if host.is_empty()
-        || !host
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || byte == b'.')
-    {
+    if host.is_empty() {
         return false;
+    }
+    // Every label must be decimal or `0x` hexadecimal. A host with any other
+    // label is a name, not a numeric literal. Hex labels are refused outright:
+    // `0x7f000001` and `0x7f.0.0.1` name 127.0.0.1 to inet_aton-style resolvers.
+    let mut has_hex_label = false;
+    let numeric = host.split('.').all(|label| {
+        match label
+            .strip_prefix("0x")
+            .or_else(|| label.strip_prefix("0X"))
+        {
+            Some(digits) => {
+                has_hex_label = true;
+                digits.bytes().all(|byte| byte.is_ascii_hexdigit())
+            }
+            None => !label.is_empty() && label.bytes().all(|byte| byte.is_ascii_digit()),
+        }
+    });
+    if !numeric {
+        return false;
+    }
+    if has_hex_label {
+        return true;
     }
     if host.parse::<std::net::Ipv4Addr>().is_err() {
         return true;
@@ -331,12 +378,50 @@ fn validate_endpoint_host(host: &str, endpoint: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// True when the endpoint's scheme is plaintext `http`, in any letter case.
+pub(super) fn endpoint_is_plaintext_http(endpoint: &str) -> bool {
+    endpoint
+        .trim_start()
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+}
+
+/// Decide whether one resolved address may serve this endpoint. The connect
+/// check and the per-lookup resolver both call this, so they apply one policy.
+fn check_resolved_address(
+    endpoint: &str,
+    plaintext_http: bool,
+    address: std::net::IpAddr,
+) -> Result<(), String> {
+    if let Some(kind) = blocked_ip_kind(address) {
+        return Err(format!(
+            "Endpoint '{endpoint}' resolves to an unsafe {kind} address ({address}), which is not allowed."
+        ));
+    }
+    if plaintext_http && !is_private_or_loopback_ip(address) {
+        return Err(format!(
+            "Endpoint '{endpoint}' resolves to public address {address} over plaintext HTTP. Use \
+             https:// so credentials and object data are not sent in the clear."
+        ));
+    }
+    Ok(())
+}
+
+/// Operating-system lookup of a hostname, with no port.
+async fn system_lookup(host: &str) -> Result<Vec<std::net::IpAddr>, String> {
+    tokio::net::lookup_host((host, 0))
+        .await
+        .map(|addresses| addresses.map(|address| address.ip()).collect())
+        .map_err(|err| err.to_string())
+}
+
 /// Resolve a hostname and reject every address that names a metadata service.
 ///
-/// Checking only the literal endpoint string misses a hostname whose DNS answer
-/// points at `169.254.169.254`, `fd00:ec2::254`, or another metadata service.
-/// All returned addresses are classified, not just the first, so a mixed or
-/// rebinding answer cannot hide one unsafe target behind a safe one.
+/// This is the early, connect-time check, so a bad endpoint fails with a clear
+/// message. It does not stop DNS rebinding: the SDK resolves the host again for
+/// each request, and the S3 client checks every one of those lookups through
+/// `ValidatingResolver`. All returned addresses are classified, not just the
+/// first, so a mixed answer cannot hide one unsafe target behind a safe one.
 pub(super) async fn validate_endpoint_resolution(endpoint: &str) -> Result<(), String> {
     let host = parse_endpoint_host(endpoint).ok_or_else(|| {
         "Endpoint URL has no host; enter a full endpoint such as https://s3.amazonaws.com."
@@ -351,42 +436,113 @@ pub(super) async fn validate_endpoint_resolution(endpoint: &str) -> Result<(), S
         ));
     }
 
-    let port = parse_endpoint_port(endpoint).unwrap_or_else(|| {
-        if endpoint.trim().starts_with("http://") {
-            80
-        } else {
-            443
-        }
-    });
-    let resolved: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+    let resolved = system_lookup(&host)
         .await
-        .map_err(|err| format!("Endpoint '{endpoint}' could not be resolved: {err}"))?
-        .collect();
+        .map_err(|err| format!("Endpoint '{endpoint}' could not be resolved: {err}"))?;
     if resolved.is_empty() {
         return Err(format!(
             "Endpoint '{endpoint}' did not resolve to any address."
         ));
     }
-    let plaintext_http = endpoint
-        .trim_start()
-        .get(..7)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"));
+    let plaintext_http = endpoint_is_plaintext_http(endpoint);
     for address in resolved {
-        if let Some(kind) = blocked_ip_kind(address.ip()) {
-            return Err(format!(
-                "Endpoint '{endpoint}' resolves to an unsafe {kind} address ({}), which is not allowed.",
-                address.ip()
-            ));
-        }
-        if plaintext_http && !is_private_or_loopback_ip(address.ip()) {
-            return Err(format!(
-                "Endpoint '{endpoint}' resolves to public address {} over plaintext HTTP. Use \
-                 https:// so credentials and object data are not sent in the clear.",
-                address.ip()
-            ));
-        }
+        check_resolved_address(endpoint, plaintext_http, address)?;
     }
     Ok(())
+}
+
+/// The addresses of one lookup that pass the endpoint policy, in answer order.
+/// Refused addresses are dropped. When none pass, the error is the first
+/// refusal, or that nothing resolved.
+pub(crate) fn filter_resolved_addresses(
+    endpoint: &str,
+    plaintext_http: bool,
+    addresses: Vec<std::net::IpAddr>,
+) -> Result<Vec<std::net::IpAddr>, String> {
+    let mut allowed = Vec::with_capacity(addresses.len());
+    let mut first_refusal: Option<String> = None;
+    for address in addresses {
+        match check_resolved_address(endpoint, plaintext_http, address) {
+            Ok(()) => allowed.push(address),
+            Err(reason) => {
+                if first_refusal.is_none() {
+                    first_refusal = Some(reason);
+                }
+            }
+        }
+    }
+    if allowed.is_empty() {
+        return Err(first_refusal
+            .unwrap_or_else(|| format!("Endpoint '{endpoint}' did not resolve to any address.")));
+    }
+    Ok(allowed)
+}
+
+/// Future returned by a host lookup: the addresses a hostname resolves to.
+pub(crate) type HostLookupFuture =
+    Pin<Box<dyn Future<Output = Result<Vec<std::net::IpAddr>, String>> + Send>>;
+
+/// A hostname lookup. Production uses the operating-system resolver; tests
+/// inject a fixed or changing answer to exercise DNS rebinding.
+pub(crate) type HostLookup = Arc<dyn Fn(String) -> HostLookupFuture + Send + Sync>;
+
+pub(crate) fn system_host_lookup() -> HostLookup {
+    Arc::new(|host: String| -> HostLookupFuture {
+        Box::pin(async move { system_lookup(&host).await })
+    })
+}
+
+/// The DNS resolver the S3 HTTP client installs (H-07).
+///
+/// The SDK's connector asks this resolver for the endpoint host on every lookup
+/// and dials only the addresses it returns. Each answer is checked with the same
+/// policy as the connect check, so a lookup that rebinds to a metadata address
+/// is refused even after an earlier lookup passed. An answer where no address
+/// passes is an error.
+#[derive(Clone)]
+pub(crate) struct ValidatingResolver {
+    endpoint: String,
+    plaintext_http: bool,
+    lookup: HostLookup,
+}
+
+impl ValidatingResolver {
+    pub(crate) fn new(endpoint: &str, lookup: HostLookup) -> Self {
+        Self {
+            endpoint: endpoint.to_string(),
+            plaintext_http: endpoint_is_plaintext_http(endpoint),
+            lookup,
+        }
+    }
+
+    /// A resolver that uses the operating-system lookup.
+    pub(crate) fn system(endpoint: &str) -> Self {
+        Self::new(endpoint, system_host_lookup())
+    }
+
+    async fn resolve_checked(&self, host: &str) -> Result<Vec<std::net::IpAddr>, String> {
+        let addresses = (self.lookup)(host.to_string()).await?;
+        filter_resolved_addresses(&self.endpoint, self.plaintext_http, addresses)
+    }
+}
+
+impl fmt::Debug for ValidatingResolver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ValidatingResolver")
+            .field("endpoint", &self.endpoint)
+            .field("plaintext_http", &self.plaintext_http)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ResolveDns for ValidatingResolver {
+    fn resolve_dns<'a>(&'a self, name: &'a str) -> DnsFuture<'a> {
+        DnsFuture::new(async move {
+            self.resolve_checked(name)
+                .await
+                .map_err(ResolveDnsError::new)
+        })
+    }
 }
 
 /// The one port parser for endpoints. Provider detection and the address
@@ -407,6 +563,45 @@ pub(super) fn parse_endpoint_port(endpoint: &str) -> Option<u16> {
     port.parse().ok()
 }
 
+/// Split an endpoint authority (without userinfo) into host and optional port.
+///
+/// A bracketed IPv6 literal keeps its brackets in the host, and any text after
+/// the closing bracket must be `:port`. An unbracketed authority with several
+/// colons is an IPv6 address with no port. Otherwise the text after the last
+/// colon is the port, and it must parse as one (see `parse_strict_port`).
+fn split_host_and_port(host_port: &str) -> Result<(&str, Option<u16>), String> {
+    if let Some(rest) = host_port.strip_prefix('[') {
+        let close = rest
+            .find(']')
+            .ok_or_else(|| "has an unterminated IPv6 literal.".to_string())?;
+        let host = &host_port[..close + 2];
+        return match &rest[close + 1..] {
+            "" => Ok((host, None)),
+            after => match after.strip_prefix(':') {
+                Some(port) => Ok((host, Some(parse_strict_port(port)?))),
+                None => Err("has text after its IPv6 literal that is not a port.".to_string()),
+            },
+        };
+    }
+    if host_port.matches(':').count() > 1 {
+        return Ok((host_port, None));
+    }
+    match host_port.rsplit_once(':') {
+        Some((host, port)) => Ok((host, Some(parse_strict_port(port)?))),
+        None => Ok((host_port, None)),
+    }
+}
+
+/// A port is one to five ASCII digits whose value is 1 to 65535. An empty
+/// port, a zero port and a signed or non-numeric port are all refused.
+fn parse_strict_port(port: &str) -> Result<u16, String> {
+    let digits_only = !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit());
+    port.parse::<u16>()
+        .ok()
+        .filter(|value| digits_only && *value > 0)
+        .ok_or_else(|| "has an invalid port; use a number from 1 to 65535.".to_string())
+}
+
 /// Normalize an endpoint string into a full URL suitable for the AWS SDK.
 pub(super) fn normalize_endpoint(raw: &str) -> Result<(String, Option<String>), String> {
     let trimmed = raw.trim().trim_end_matches('/');
@@ -420,9 +615,18 @@ pub(super) fn normalize_endpoint(raw: &str) -> Result<(String, Option<String>), 
 
     // Infallible by construction above, but a panic here would abort the whole
     // app (panic = "abort"), so fail with a graceful error instead.
-    let (scheme, after_scheme) = with_scheme.split_once("://").ok_or_else(|| {
+    let (scheme_as_written, after_scheme) = with_scheme.split_once("://").ok_or_else(|| {
         "Endpoint URL is malformed; include a scheme such as https://.".to_string()
     })?;
+    // Scheme names are case-insensitive. Only HTTP(S) is an endpoint, and the
+    // URL built below carries the lowercase form, so the port default and the
+    // plaintext check see the same scheme the SDK connects with.
+    let scheme = scheme_as_written.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err(format!(
+            "Endpoint '{trimmed}' uses an unsupported scheme; use https:// (or http:// for a local endpoint)."
+        ));
+    }
     // Split authority, path, query, and fragment explicitly. Treating a query
     // or fragment as part of the host produced endpoints such as
     // `https://host?x=1`, which the SDK then failed to resolve.
@@ -438,22 +642,16 @@ pub(super) fn normalize_endpoint(raw: &str) -> Result<(String, Option<String>), 
     // `user@169.254.169.254` cannot smuggle a blocked address past validation.
     let host_port = authority.rsplit('@').next().unwrap_or(authority);
 
-    // Separate host from optional port. An unbracketed authority with more
-    // than one colon is an IPv6 literal, not a host plus port.
-    let (host, port) = if host_port.matches(':').count() > 1 && !host_port.starts_with('[') {
-        (host_port, None)
-    } else {
-        match host_port.rsplit_once(':') {
-            Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => (h, Some(p)),
-            _ => (host_port, None),
-        }
-    };
+    // Separate host from optional port. A malformed port is refused rather than
+    // folded into the host.
+    let (host, port) = split_host_and_port(host_port)
+        .map_err(|reason| format!("Endpoint '{trimmed}' {reason}"))?;
 
     let host_lower = host.to_ascii_lowercase();
     // SigV4 credentials, presigned URLs, and object bodies are all readable on
     // the wire. HTTPS is required for every public host; plaintext HTTP is kept
     // only for loopback/private development endpoints (MinIO on a LAN, etc.).
-    if scheme.eq_ignore_ascii_case("http") && !host_is_private_or_loopback(&host_lower) {
+    if scheme == "http" && !host_is_private_or_loopback(&host_lower) {
         return Err(format!(
             "Endpoint '{trimmed}' uses plaintext HTTP to a non-local host. Use https:// so \
              credentials and object data are not sent in the clear."
@@ -656,4 +854,313 @@ pub(super) fn listed_encoding_for(
         }
     }
     page
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Failure-mode inventory for endpoint parsing (M-07):
+    // - scheme case and allowlist: `HTTP://` kept uppercase, `ftp://` accepted
+    // - port: empty, zero, >65535 and non-numeric ports accepted
+    // - IPv4 spellings: hex `0x` labels read by the resolver, not refused
+    // - this-network block: only 0.0.0.0 blocked, not 0.0.0.0/8
+    // - virtual-host rewrite: trim_end_matches strips repeated suffixes, and
+    //   broad `s3-` prefix rewrites s3-control / s3-accesspoint hosts
+
+    #[test]
+    fn normalize_endpoint_accepts_only_http_and_https_schemes() {
+        assert_eq!(
+            normalize_endpoint("HTTPS://s3.example.com")
+                .expect("uppercase HTTPS is valid")
+                .0,
+            "https://s3.example.com"
+        );
+        assert_eq!(
+            normalize_endpoint("HTTP://localhost:9000")
+                .expect("uppercase HTTP is valid for a local host")
+                .0,
+            "http://localhost:9000"
+        );
+        for endpoint in [
+            "ftp://s3.example.com",
+            "s3://mybucket",
+            "gopher://localhost:9000",
+        ] {
+            assert!(
+                normalize_endpoint(endpoint).is_err(),
+                "{endpoint} must be refused by the scheme allowlist"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_endpoint_rejects_malformed_and_out_of_range_ports() {
+        for endpoint in [
+            "https://s3.example.com:",
+            "https://s3.example.com:0",
+            "https://s3.example.com:65536",
+            "https://s3.example.com:99999",
+            "https://s3.example.com:abc",
+            "https://[2001:db8::1]:",
+        ] {
+            assert!(
+                normalize_endpoint(endpoint).is_err(),
+                "{endpoint} must be refused as a bad port"
+            );
+        }
+        assert_eq!(
+            normalize_endpoint("https://s3.example.com:65535")
+                .expect("65535 is the highest port")
+                .0,
+            "https://s3.example.com:65535"
+        );
+        assert_eq!(
+            normalize_endpoint("http://[::1]:9000")
+                .expect("bracketed IPv6 with a port")
+                .0,
+            "http://[::1]:9000"
+        );
+    }
+
+    #[test]
+    fn hex_ipv4_spellings_are_non_canonical() {
+        for host in ["0x7f.0.0.1", "0X7F.0.0.1", "0x7f000001", "10.0x0.0.1"] {
+            assert!(is_non_canonical_ipv4(host), "{host} must be non-canonical");
+        }
+        for host in ["s3.example.com", "0xdeadbeef.example.com", "93.184.216.34"] {
+            assert!(!is_non_canonical_ipv4(host), "{host} must not be flagged");
+        }
+    }
+
+    #[test]
+    fn normalize_endpoint_refuses_hex_ipv4_spellings() {
+        for endpoint in [
+            "https://0x7f.0.0.1",
+            "https://0x7f000001:443",
+            "https://0xa9fea9fe",
+        ] {
+            assert!(
+                normalize_endpoint(endpoint).is_err(),
+                "{endpoint} must be refused as a non-canonical IPv4 literal"
+            );
+        }
+    }
+
+    #[test]
+    fn blocked_ip_kind_covers_the_whole_this_network_block() {
+        for ip in ["0.0.0.0", "0.1.2.3", "0.255.255.255"] {
+            let address: std::net::IpAddr = ip.parse().expect("literal IPv4");
+            assert!(
+                blocked_ip_kind(address).is_some(),
+                "{ip} is in 0.0.0.0/8 and must be blocked"
+            );
+        }
+        for ip in ["1.0.0.0", "10.0.0.1", "127.0.0.1", "93.184.216.34"] {
+            let address: std::net::IpAddr = ip.parse().expect("literal IPv4");
+            assert!(blocked_ip_kind(address).is_none(), "{ip} must stay allowed");
+        }
+    }
+
+    #[test]
+    fn normalize_endpoint_refuses_the_this_network_block_and_its_v6_mapping() {
+        for endpoint in [
+            "https://0.1.2.3",
+            "https://0.255.0.1:9000",
+            "https://[::ffff:0.1.2.3]",
+        ] {
+            assert!(
+                normalize_endpoint(endpoint).is_err(),
+                "{endpoint} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn strip_aws_virtual_host_only_rewrites_s3_service_labels() {
+        let stripped = |host: &str| strip_aws_virtual_host(host);
+        assert_eq!(
+            stripped("mybucket.s3.us-east-1.amazonaws.com"),
+            Some((
+                "s3.us-east-1.amazonaws.com".to_string(),
+                "mybucket".to_string()
+            ))
+        );
+        assert_eq!(
+            stripped("mybucket.s3-us-west-2.amazonaws.com"),
+            Some((
+                "s3-us-west-2.amazonaws.com".to_string(),
+                "mybucket".to_string()
+            ))
+        );
+        assert_eq!(
+            stripped("mybucket.s3-fips.us-east-2.amazonaws.com"),
+            Some((
+                "s3-fips.us-east-2.amazonaws.com".to_string(),
+                "mybucket".to_string()
+            ))
+        );
+        assert_eq!(
+            stripped("mybucket.s3-accelerate.amazonaws.com"),
+            Some((
+                "s3-accelerate.amazonaws.com".to_string(),
+                "mybucket".to_string()
+            ))
+        );
+        for host in [
+            "mybucket.s3-control.us-east-1.amazonaws.com",
+            "mybucket.s3-accesspoint.us-east-1.amazonaws.com",
+            "mybucket.s3-website-us-east-1.amazonaws.com",
+            "mybucket.s3-control.amazonaws.com",
+            "bucket.s3.amazonaws.com.amazonaws.com",
+            "s3.us-east-1.amazonaws.com",
+        ] {
+            assert_eq!(stripped(host), None, "{host} is not an S3 virtual host");
+        }
+    }
+
+    #[test]
+    fn normalize_endpoint_does_not_rewrite_control_or_access_point_hosts() {
+        for (endpoint, expected) in [
+            (
+                "https://mybucket.s3-control.us-east-1.amazonaws.com",
+                "https://mybucket.s3-control.us-east-1.amazonaws.com",
+            ),
+            (
+                "https://mybucket.s3-accesspoint.us-east-1.amazonaws.com",
+                "https://mybucket.s3-accesspoint.us-east-1.amazonaws.com",
+            ),
+        ] {
+            let (url, bucket) = normalize_endpoint(endpoint).expect("valid host");
+            assert_eq!(url, expected);
+            assert_eq!(bucket, None);
+        }
+    }
+
+    // H-07: the SDK resolves the host again for every request. These tests pin
+    // the resolver the S3 client installs: each lookup is checked, refused
+    // addresses never reach the connector, and an all-refused answer errors.
+
+    fn ip(literal: &str) -> std::net::IpAddr {
+        literal.parse().expect("literal IP address")
+    }
+
+    fn fixed_lookup(answer: Vec<std::net::IpAddr>) -> HostLookup {
+        std::sync::Arc::new(move |_host: String| -> HostLookupFuture {
+            let answer = answer.clone();
+            Box::pin(async move { Ok(answer) })
+        })
+    }
+
+    #[test]
+    fn endpoint_plaintext_check_ignores_scheme_case() {
+        assert!(endpoint_is_plaintext_http("HTTP://minio.local:9000"));
+        assert!(endpoint_is_plaintext_http("  http://localhost:9000"));
+        assert!(!endpoint_is_plaintext_http("HTTPS://s3.example.com"));
+    }
+
+    #[tokio::test]
+    async fn resolver_keeps_a_public_address() {
+        let resolver = ValidatingResolver::new(
+            "https://s3.example.com",
+            fixed_lookup(vec![ip("93.184.216.34")]),
+        );
+        let addresses = resolver
+            .resolve_dns("s3.example.com")
+            .await
+            .expect("a public address passes");
+        assert_eq!(addresses, vec![ip("93.184.216.34")]);
+    }
+
+    #[tokio::test]
+    async fn resolver_refuses_a_blocked_address() {
+        let resolver = ValidatingResolver::new(
+            "https://rebind.example.com",
+            fixed_lookup(vec![ip("169.254.169.254")]),
+        );
+        assert!(
+            resolver.resolve_dns("rebind.example.com").await.is_err(),
+            "a metadata address must never reach the connector"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolver_returns_only_the_allowed_addresses_of_a_mixed_answer() {
+        let resolver = ValidatingResolver::new(
+            "https://s3.example.com",
+            fixed_lookup(vec![
+                ip("169.254.169.254"),
+                ip("93.184.216.34"),
+                ip("fd00:ec2::254"),
+                ip("10.0.0.5"),
+            ]),
+        );
+        let addresses = resolver
+            .resolve_dns("s3.example.com")
+            .await
+            .expect("a mixed answer keeps its allowed addresses");
+        assert_eq!(addresses, vec![ip("93.184.216.34"), ip("10.0.0.5")]);
+    }
+
+    #[tokio::test]
+    async fn resolver_errors_when_every_address_is_blocked() {
+        let resolver = ValidatingResolver::new(
+            "https://s3.example.com",
+            fixed_lookup(vec![
+                ip("169.254.169.254"),
+                ip("0.1.2.3"),
+                ip("fd00:ec2::254"),
+            ]),
+        );
+        assert!(resolver.resolve_dns("s3.example.com").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn resolver_errors_on_an_empty_answer() {
+        let resolver = ValidatingResolver::new("https://s3.example.com", fixed_lookup(Vec::new()));
+        assert!(resolver.resolve_dns("s3.example.com").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn plaintext_resolver_refuses_public_addresses_and_keeps_private_ones() {
+        let public = ValidatingResolver::new(
+            "http://minio.example.com:9000",
+            fixed_lookup(vec![ip("93.184.216.34")]),
+        );
+        assert!(
+            public.resolve_dns("minio.example.com").await.is_err(),
+            "public address over plaintext HTTP must be refused"
+        );
+        let private = ValidatingResolver::new(
+            "http://minio.example.com:9000",
+            fixed_lookup(vec![ip("10.0.0.5"), ip("127.0.0.1")]),
+        );
+        let addresses = private
+            .resolve_dns("minio.example.com")
+            .await
+            .expect("private and loopback addresses stay allowed over HTTP");
+        assert_eq!(addresses, vec![ip("10.0.0.5"), ip("127.0.0.1")]);
+    }
+
+    #[tokio::test]
+    async fn resolver_rechecks_every_lookup_so_a_rebinding_answer_is_refused() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = calls.clone();
+        let lookup: HostLookup = std::sync::Arc::new(move |_host: String| -> HostLookupFuture {
+            let call = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let answer = if call == 0 {
+                ip("93.184.216.34")
+            } else {
+                ip("169.254.169.254")
+            };
+            Box::pin(async move { Ok(vec![answer]) })
+        });
+        let resolver = ValidatingResolver::new("https://rebind.example.com", lookup);
+        assert!(resolver.resolve_dns("rebind.example.com").await.is_ok());
+        assert!(
+            resolver.resolve_dns("rebind.example.com").await.is_err(),
+            "a later lookup that rebinds to metadata must be checked again"
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
 }

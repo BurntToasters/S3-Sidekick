@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { Bookmark } from "../bookmarks.ts";
 
 /**
  * Failure modes, written before the implementation:
@@ -12,6 +13,11 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
  *   SFTP session, is handled as a lost SFTP connection.
  * - An SFTP saved record is loaded through the S3 input setter.
  * - An SFTP endpoint is passed to the S3 connect path from the switcher.
+ * - A passphrase prompt answered after the connect was cancelled reconnects.
+ * - Several failures of one lost SFTP session each disconnect and warn.
+ * - A test session that fails to close is swallowed without a report.
+ * - A pin survives its bookmark's deletion or the vault lock and is sent on
+ *   the next connect.
  */
 
 const showToastMock = vi.fn();
@@ -26,13 +32,35 @@ const connectMock = vi.fn(async () => "");
 const connectSftpMock = vi.fn();
 const saveSftpConnectionMock = vi.fn(async () => undefined);
 const setStatusMock = vi.fn();
+const showPromptMock = vi.fn<(...args: unknown[]) => Promise<string | null>>(
+  async () => null,
+);
+const removeBookmarkMock = vi.fn<(...args: unknown[]) => Promise<void>>(
+  async () => undefined,
+);
+const renderBookmarkListMock = vi.fn<(...args: unknown[]) => void>();
+const getBookmarksMock = vi.fn((): Bookmark[] => []);
+const updateBookmarkMock = vi.fn(async () => true);
+const addBookmarkMock = vi.fn(async () => true);
 
 vi.mock("../toast.ts", () => ({ showToast: showToastMock }));
 
 vi.mock("../dialogs.ts", () => ({
   showConfirm: showConfirmMock,
-  showPrompt: vi.fn(async () => null),
+  showPrompt: showPromptMock,
 }));
+
+vi.mock("../bookmarks.ts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../bookmarks.ts")>();
+  return {
+    ...actual,
+    removeBookmark: removeBookmarkMock,
+    renderBookmarkList: renderBookmarkListMock,
+    getBookmarks: getBookmarksMock,
+    updateBookmark: updateBookmarkMock,
+    addBookmark: addBookmarkMock,
+  };
+});
 
 vi.mock("../inspector.ts", () => ({
   refreshInspectorEmptySummary: vi.fn(),
@@ -98,6 +126,9 @@ function renderFixture(): void {
     <input id="conn-region" />
     <input id="conn-access-key" />
     <input id="conn-secret-key" />
+    <input id="conn-session-token" />
+    <input id="conn-name" />
+    <div id="conn-r2-account-row" hidden><input id="conn-r2-account" /></div>
     <input id="conn-sftp-host" />
     <input id="conn-sftp-port" value="22" />
     <input id="conn-sftp-username" />
@@ -343,6 +374,27 @@ describe("handleSftpConnectionLost", () => {
     );
     expect(disconnectMock).not.toHaveBeenCalled();
   });
+
+  it("runs one disconnect and logs one warning when several failures of the same session arrive together", async () => {
+    const { logActivity } = await import("../activity-log.ts");
+    const app = await import("../app-connection.ts");
+    const lost = new Error("SFTP connection lost: keepalive timed out");
+
+    const results = await Promise.all([
+      app.handleSftpConnectionLost(lost),
+      app.handleSftpConnectionLost(lost),
+      app.handleSftpConnectionLost(lost),
+    ]);
+
+    expect(results).toEqual([true, true, true]);
+    expect(disconnectMock).toHaveBeenCalledTimes(1);
+    const warnings = vi
+      .mocked(logActivity)
+      .mock.calls.filter(([message]) =>
+        String(message).includes("The SFTP connection was lost"),
+      );
+    expect(warnings).toHaveLength(1);
+  });
 });
 
 describe("loading a saved SFTP record into the form", () => {
@@ -573,6 +625,51 @@ describe("SFTP connect from the form", () => {
     expect(app.currentFormProtocol()).toBe("sftp");
   });
 
+  it("reports a test session that fails to close instead of swallowing it", async () => {
+    publishSftpSession("ssh-ed25519 TRUSTED");
+    fillSftpFixture();
+    disconnectMock.mockRejectedValueOnce(new Error("socket already closed"));
+    const app = await import("../app-connection.ts");
+
+    await app.handleTestConnection();
+
+    expect(disconnectMock).toHaveBeenCalledWith("sftp-session-1");
+    expect(setStatusMock).toHaveBeenLastCalledWith(
+      expect.stringContaining("cleanup failed"),
+      8000,
+    );
+    expect(showToastMock).toHaveBeenCalledWith(
+      expect.stringContaining("cleanup failed"),
+      expect.objectContaining({ type: "error" }),
+    );
+  });
+
+  it("does not reconnect when the user cancels during the passphrase prompt", async () => {
+    const app = await import("../app-connection.ts");
+    app.loadSftpSavedConnectionIntoForm({
+      endpoint: sftpEndpoint,
+      region: "",
+      access_key: "demo",
+      secret_key: "",
+      protocol: "sftp",
+      sftp: { auth: "key", private_key: "-----BEGIN OPENSSH PRIVATE KEY-----" },
+    });
+    connectSftpMock
+      .mockRejectedValueOnce(
+        new Error("The private key is encrypted; a passphrase is needed."),
+      )
+      .mockRejectedValue(new Error("reconnected after cancel"));
+    showPromptMock.mockImplementationOnce(async () => {
+      app.cancelPendingConnect();
+      return "typed-passphrase";
+    });
+
+    await app.handleConnect({ promptForPassphrase: true });
+
+    expect(showPromptMock).toHaveBeenCalledTimes(1);
+    expect(connectSftpMock).toHaveBeenCalledTimes(1);
+  });
+
   it("resets the saved host key only after the user confirms", async () => {
     const { getBookmarks } = await import("../bookmarks.ts");
     const { state } = await import("../state.ts");
@@ -590,5 +687,422 @@ describe("SFTP connect from the form", () => {
     await vi.waitFor(() => expect(showConfirmMock).toHaveBeenCalled());
     expect(showConfirmMock.mock.calls[0]?.[0]).toBe("Reset host key?");
     expect(state.connected).toBe(false);
+  });
+});
+
+describe("SFTP host key pin cleared with its connection", () => {
+  const PINNED_RECORD = {
+    endpoint: sftpEndpoint,
+    region: "",
+    access_key: "demo",
+    secret_key: "stored-password",
+    protocol: "sftp" as const,
+    sftp: { auth: "password" as const, host_key: "ssh-ed25519 PINNED" },
+  };
+
+  beforeEach(async () => {
+    vi.resetModules();
+    showToastMock.mockReset();
+    setStatusMock.mockReset();
+    connectSftpMock.mockReset();
+    showConfirmMock.mockReset().mockResolvedValue(true);
+    renderBookmarkListMock.mockReset();
+    removeBookmarkMock.mockReset().mockResolvedValue(undefined);
+    renderFixture();
+    const { state } = await import("../state.ts");
+    state.connected = false;
+    state.connecting = false;
+    state.connectionId = "";
+    state.protocol = "s3";
+  });
+
+  /** Run one connect that is refused before any session exists, and return the pin it presented. */
+  async function presentedPin(
+    app: typeof import("../app-connection.ts"),
+  ): Promise<unknown> {
+    connectSftpMock.mockRejectedValueOnce(new Error("Connection cancelled"));
+    fillSftpFixture();
+    await app.handleConnect();
+    return connectSftpMock.mock.calls.at(-1)?.[0]?.pinnedHostKey;
+  }
+
+  it("clearLastSftpPinFor forgets the pin only for the same endpoint and user", async () => {
+    const app = await import("../app-connection.ts");
+    app.loadSftpSavedConnectionIntoForm(PINNED_RECORD);
+
+    app.clearLastSftpPinFor(sftpEndpoint, "someone-else");
+    expect(await presentedPin(app)).toBe("ssh-ed25519 PINNED");
+
+    app.clearLastSftpPinFor(sftpEndpoint, "demo");
+    expect(await presentedPin(app)).toBeUndefined();
+  });
+
+  it("forgets the pin when its saved connection is deleted", async () => {
+    const app = await import("../app-connection.ts");
+    app.loadSftpSavedConnectionIntoForm(PINNED_RECORD);
+    app.refreshSavedConnectionsList();
+    const onDelete = renderBookmarkListMock.mock.calls.at(-1)?.[2] as
+      ((bookmark: Bookmark) => void) | undefined;
+    expect(onDelete).toBeTypeOf("function");
+
+    onDelete?.({
+      name: "Files",
+      endpoint: sftpEndpoint,
+      region: "",
+      access_key: "demo",
+      secret_key: "stored-password",
+      protocol: "sftp",
+      sftp: { auth: "password", host_key: "ssh-ed25519 PINNED" },
+    });
+    await vi.waitFor(() => expect(removeBookmarkMock).toHaveBeenCalledTimes(1));
+    // Let the delete flow finish after the backend call resolves.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(await presentedPin(app)).toBeUndefined();
+  });
+
+  it("clearConnectionFormForLock forgets the pin, the name, the R2 account, and typed secrets", async () => {
+    const app = await import("../app-connection.ts");
+    app.loadSftpSavedConnectionIntoForm(PINNED_RECORD);
+    fillSftpFixture();
+    const field = (id: string): HTMLInputElement =>
+      document.getElementById(id) as HTMLInputElement;
+    field("conn-name").value = "Files";
+    field("conn-r2-account").value = "account-123";
+    field("conn-session-token").value = "typed-token";
+    field("conn-secret-key").value = "typed-secret";
+
+    app.clearConnectionFormForLock();
+
+    for (const id of [
+      "conn-name",
+      "conn-r2-account",
+      "conn-session-token",
+      "conn-secret-key",
+      "conn-sftp-host",
+      "conn-sftp-password",
+      "conn-sftp-passphrase",
+    ]) {
+      expect(field(id).value, id).toBe("");
+    }
+    expect(await presentedPin(app)).toBeUndefined();
+  });
+});
+
+describe("SFTP saved connection save, prompt, and store wording", () => {
+  const stored = (overrides: Partial<Bookmark> = {}): Bookmark => ({
+    name: "Files",
+    endpoint: sftpEndpoint,
+    region: "",
+    access_key: "demo",
+    secret_key: "stored-password",
+    protocol: "sftp",
+    sftp: { auth: "password", host_key: "ssh-ed25519 PINNED" },
+    ...overrides,
+  });
+
+  beforeEach(async () => {
+    vi.resetModules();
+    showToastMock.mockReset();
+    setStatusMock.mockReset();
+    showConfirmMock.mockReset().mockResolvedValue(false);
+    showPromptMock.mockReset().mockResolvedValue(null);
+    connectSftpMock.mockReset();
+    saveSftpConnectionMock.mockReset().mockResolvedValue(undefined);
+    getBookmarksMock.mockReset().mockReturnValue([]);
+    updateBookmarkMock.mockReset().mockResolvedValue(true);
+    addBookmarkMock.mockReset().mockResolvedValue(true);
+    renderBookmarkListMock.mockReset();
+    renderFixture();
+    const { state } = await import("../state.ts");
+    state.connected = false;
+    state.connecting = false;
+    state.connectionId = "";
+    state.protocol = "s3";
+  });
+
+  it("replaces the auth method, key, and secret after confirming, with the S3 confirmation", async () => {
+    getBookmarksMock.mockReturnValue([
+      stored({
+        secret_key: "old-passphrase",
+        sftp: {
+          auth: "key",
+          private_key: "KEY-A",
+          host_key: "ssh-ed25519 PINNED",
+        },
+      }),
+    ]);
+    showConfirmMock.mockResolvedValueOnce(true);
+    fillSftpFixture("password");
+    const app = await import("../app-connection.ts");
+
+    await app.handleBookmarkSave();
+
+    expect(showConfirmMock).toHaveBeenCalledWith(
+      "Update saved connection",
+      expect.stringContaining("sign-in settings"),
+      expect.anything(),
+    );
+    expect(updateBookmarkMock).toHaveBeenCalledWith(
+      expect.objectContaining({ endpoint: sftpEndpoint, access_key: "demo" }),
+      {
+        secret_key: "sftp-password",
+        sftp: {
+          auth: "password",
+          private_key: null,
+          host_key: "ssh-ed25519 PINNED",
+        },
+      },
+    );
+    expect(showToastMock).toHaveBeenCalledWith(
+      expect.stringContaining('Updated "Files"'),
+      expect.anything(),
+    );
+  });
+
+  it("replaces a changed private key with the key the form holds", async () => {
+    getBookmarksMock.mockReturnValue([
+      stored({
+        secret_key: "",
+        sftp: {
+          auth: "key",
+          private_key: "KEY-A",
+          host_key: "ssh-ed25519 PINNED",
+        },
+      }),
+    ]);
+    showConfirmMock.mockResolvedValueOnce(true);
+    const app = await import("../app-connection.ts");
+    app.loadSftpSavedConnectionIntoForm({
+      endpoint: sftpEndpoint,
+      region: "",
+      access_key: "demo",
+      secret_key: "",
+      protocol: "sftp",
+      sftp: { auth: "key", private_key: "KEY-B" },
+    });
+
+    await app.handleBookmarkSave();
+
+    expect(updateBookmarkMock).toHaveBeenCalledWith(
+      expect.objectContaining({ endpoint: sftpEndpoint, access_key: "demo" }),
+      {
+        secret_key: "",
+        sftp: {
+          auth: "key",
+          private_key: "KEY-B",
+          host_key: "ssh-ed25519 PINNED",
+        },
+      },
+    );
+  });
+
+  it("writes nothing when the auth-method change is declined", async () => {
+    getBookmarksMock.mockReturnValue([
+      stored({ secret_key: "", sftp: { auth: "key", private_key: "KEY-A" } }),
+    ]);
+    showConfirmMock.mockResolvedValueOnce(false);
+    fillSftpFixture("password");
+    const app = await import("../app-connection.ts");
+
+    await app.handleBookmarkSave();
+
+    expect(showConfirmMock).toHaveBeenCalledTimes(1);
+    expect(updateBookmarkMock).not.toHaveBeenCalled();
+    expect(showToastMock).not.toHaveBeenCalledWith(
+      expect.stringContaining("already saved"),
+    );
+  });
+
+  it("replaces the stored password after confirming, with password wording", async () => {
+    getBookmarksMock.mockReturnValue([stored()]);
+    showConfirmMock.mockResolvedValueOnce(true);
+    fillSftpFixture("password");
+    const app = await import("../app-connection.ts");
+
+    await app.handleBookmarkSave();
+
+    expect(showConfirmMock).toHaveBeenCalledWith(
+      "Update saved connection",
+      expect.stringContaining("password"),
+      expect.anything(),
+    );
+    expect(showConfirmMock.mock.calls[0]?.[1]).not.toContain("secret key");
+    expect(updateBookmarkMock).toHaveBeenCalledWith(
+      expect.objectContaining({ endpoint: sftpEndpoint, access_key: "demo" }),
+      { secret_key: "sftp-password" },
+    );
+  });
+
+  it("says already saved only when the password and auth method are unchanged", async () => {
+    getBookmarksMock.mockReturnValue([stored({ secret_key: "sftp-password" })]);
+    fillSftpFixture("password");
+    const app = await import("../app-connection.ts");
+
+    await app.handleBookmarkSave();
+
+    expect(showConfirmMock).not.toHaveBeenCalled();
+    expect(updateBookmarkMock).not.toHaveBeenCalled();
+    expect(showToastMock).toHaveBeenCalledWith(
+      expect.stringContaining("already saved"),
+    );
+  });
+
+  it("names the username, not the hidden access key, when a duplicate collides", async () => {
+    const existing = stored();
+    getBookmarksMock.mockReturnValue([existing]);
+    const app = await import("../app-connection.ts");
+    app.refreshSavedConnectionsList();
+    const options = renderBookmarkListMock.mock.calls.at(-1)?.[3] as
+      { onDuplicate: (bookmark: Bookmark) => void } | undefined;
+    options?.onDuplicate(existing);
+
+    await app.handleBookmarkSave();
+
+    const error = document.getElementById("conn-form-error");
+    expect(error?.textContent).toContain("username");
+    expect(error?.textContent).not.toContain("access key");
+    expect(
+      document
+        .getElementById("conn-sftp-username")
+        ?.getAttribute("aria-invalid"),
+    ).toBe("true");
+    expect(document.activeElement?.id).toBe("conn-sftp-username");
+  });
+
+  it("keeps a prompted SFTP password's spaces when it is sent to the server", async () => {
+    getBookmarksMock.mockReturnValue([stored({ secret_key: "" })]);
+    showPromptMock.mockResolvedValueOnce("  pa ss  ");
+    publishSftpSession("ssh-ed25519 PINNED");
+    const app = await import("../app-connection.ts");
+
+    await app.switchToBookmark("Files", sftpEndpoint, "", "demo", "", "");
+
+    expect(connectSftpMock.mock.calls[0]?.[0]).toMatchObject({
+      password: "  pa ss  ",
+    });
+  });
+
+  it("asks to store a prompted password with password wording, and never writes it to the last connection", async () => {
+    getBookmarksMock.mockReturnValue([stored({ secret_key: "" })]);
+    showPromptMock.mockResolvedValueOnce("  pa ss  ");
+    showConfirmMock.mockResolvedValueOnce(false);
+    publishSftpSession("ssh-ed25519 PINNED");
+    const app = await import("../app-connection.ts");
+
+    await app.switchToBookmark("Files", sftpEndpoint, "", "demo", "", "");
+
+    expect(showConfirmMock).toHaveBeenCalledWith(
+      "Store password?",
+      expect.stringContaining("password"),
+      expect.anything(),
+    );
+    // Declined: the one record written at connect time keeps no secret.
+    expect(saveSftpConnectionMock).toHaveBeenCalledTimes(1);
+    expect(saveSftpConnectionMock).toHaveBeenCalledWith(
+      "sftp-session-1",
+      expect.objectContaining({ username: "demo", secret: "" }),
+    );
+    expect(updateBookmarkMock).not.toHaveBeenCalled();
+  });
+
+  it("records an agreed prompted password in the last connection after storing it", async () => {
+    getBookmarksMock.mockReturnValue([stored({ secret_key: "" })]);
+    showPromptMock.mockResolvedValueOnce("  pa ss  ");
+    showConfirmMock.mockResolvedValueOnce(true);
+    publishSftpSession("ssh-ed25519 PINNED");
+    const app = await import("../app-connection.ts");
+
+    await app.switchToBookmark("Files", sftpEndpoint, "", "demo", "", "");
+
+    expect(updateBookmarkMock).toHaveBeenCalledWith(
+      expect.objectContaining({ endpoint: sftpEndpoint, access_key: "demo" }),
+      { secret_key: "  pa ss  " },
+    );
+    // The connect wrote the record without the secret; the agreed store rewrites it.
+    expect(saveSftpConnectionMock).toHaveBeenCalledTimes(2);
+    expect(saveSftpConnectionMock).toHaveBeenLastCalledWith(
+      "sftp-session-1",
+      expect.objectContaining({ username: "demo", secret: "  pa ss  " }),
+    );
+  });
+
+  it("asks to store a prompted passphrase with passphrase wording", async () => {
+    getBookmarksMock.mockReturnValue([
+      stored({
+        secret_key: "",
+        sftp: { auth: "key", private_key: "ENCRYPTED-KEY" },
+      }),
+    ]);
+    connectSftpMock.mockRejectedValueOnce(
+      new Error("The private key is encrypted. Enter its passphrase."),
+    );
+    showPromptMock.mockResolvedValueOnce("pass phrase");
+    showConfirmMock.mockResolvedValueOnce(false);
+    publishSftpSession("ssh-ed25519 PINNED");
+    const app = await import("../app-connection.ts");
+
+    await app.switchToBookmark("Files", sftpEndpoint, "", "demo", "", "");
+
+    expect(showConfirmMock).toHaveBeenCalledWith(
+      "Store passphrase?",
+      expect.stringContaining("passphrase"),
+      expect.anything(),
+    );
+  });
+});
+
+describe("SFTP and R2 field errors", () => {
+  beforeEach(async () => {
+    vi.resetModules();
+    renderFixture();
+  });
+
+  it("clears aria-invalid from every SFTP credential field and the R2 account", async () => {
+    const app = await import("../app-connection.ts");
+    for (const id of [
+      "conn-sftp-host",
+      "conn-sftp-port",
+      "conn-sftp-username",
+      "conn-sftp-auth",
+      "conn-sftp-password",
+      "conn-sftp-passphrase",
+      "conn-r2-account",
+    ]) {
+      app.setConnectionFormError("Check this field.", id, { focus: false });
+      expect(
+        document.getElementById(id)?.getAttribute("aria-invalid"),
+        id,
+      ).toBe("true");
+      app.setConnectionFormError(null);
+      expect(
+        document.getElementById(id)?.hasAttribute("aria-invalid"),
+        id,
+      ).toBe(false);
+    }
+  });
+
+  it("adds and removes only its own token in aria-describedby", async () => {
+    const app = await import("../app-connection.ts");
+    const passphrase = document.getElementById(
+      "conn-sftp-passphrase",
+    ) as HTMLInputElement;
+    passphrase.setAttribute("aria-describedby", "conn-sftp-passphrase-hint");
+
+    app.setConnectionFormError(
+      "Enter the passphrase.",
+      "conn-sftp-passphrase",
+      {
+        focus: false,
+      },
+    );
+    expect(passphrase.getAttribute("aria-describedby")).toBe(
+      "conn-sftp-passphrase-hint conn-form-error",
+    );
+
+    app.setConnectionFormError(null);
+    expect(passphrase.getAttribute("aria-describedby")).toBe(
+      "conn-sftp-passphrase-hint",
+    );
   });
 });

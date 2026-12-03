@@ -65,7 +65,7 @@ fn pending_completions() -> &'static Mutex<HashSet<String>> {
     PENDING.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-fn record_pending_completion<R: tauri::Runtime>(
+async fn record_pending_completion<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     bucket: &str,
     key: &str,
@@ -87,11 +87,15 @@ fn record_pending_completion<R: tauri::Runtime>(
         "recorded_at_ms": now_ms(),
         "detail": detail,
     })) {
-        let _ = crate::save_transfer_checkpoint_json_unchecked(
-            app,
-            &format!("pending-upload-{upload_id}"),
-            &json,
-        );
+        // Storage metadata is guarded by the storage lock and the write is
+        // synchronous disk I/O: keep both off the Tokio workers (M-14).
+        let save_app = app.clone();
+        let checkpoint_id = format!("pending-upload-{upload_id}");
+        let _ = crate::security::run_blocking(move || {
+            let _storage_guard = crate::lock_storage_meta()?;
+            crate::save_transfer_checkpoint_json_unchecked(&save_app, &checkpoint_id, &json)
+        })
+        .await;
     }
     encode_transfer_error(
         "completion_pending",
@@ -142,8 +146,11 @@ fn verify_multipart_completion_checksum(
     actual: Option<&str>,
     actual_type: Option<&ChecksumType>,
     composite_expected: &str,
-    full_object_expected: &str,
+    full_object: &Sha256Checksum,
 ) -> Result<(), String> {
+    // S3 reports SHA-256 as base64, so the full-object proof is always compared
+    // with the base64 form, never the hex form (H-05).
+    let full_object_expected = full_object.base64.as_str();
     match actual_type {
         Some(ChecksumType::Composite) => {
             verify_upload_checksum_value(actual, composite_expected, "Multipart upload")
@@ -898,7 +905,7 @@ pub(super) async fn upload_multipart<R: tauri::Runtime>(
                     key,
                     &upload_id,
                     "Upload cancelled while completion was in flight.",
-                ));
+                ).await);
             }
             result = complete_request => result,
         };
@@ -938,7 +945,8 @@ pub(super) async fn upload_multipart<R: tauri::Runtime>(
                                 "upload_complete",
                                 true,
                             ),
-                        ));
+                        )
+                        .await);
                     }
                     abort_multipart_upload_bounded(client, bucket, key, &upload_id).await;
                     return Err(map_create_only_write_error(
@@ -973,7 +981,7 @@ pub(super) async fn upload_multipart<R: tauri::Runtime>(
                         key,
                         &upload_id,
                         "The multipart upload ID no longer exists, but the destination does not prove this upload committed.",
-                    ));
+                    ).await);
                 }
                 let ambiguous = completion_outcome_is_ambiguous(&e);
                 if ambiguous {
@@ -1003,7 +1011,7 @@ pub(super) async fn upload_multipart<R: tauri::Runtime>(
                             key,
                             &upload_id,
                             "Completion was ambiguous and the upload ID is gone, but the destination could not be proven to be this upload.",
-                        ));
+                        ).await);
                     }
                     // The upload still exists, or the probe failed. Retry
                     // below; if that also fails, report completion-pending and
@@ -1023,7 +1031,8 @@ pub(super) async fn upload_multipart<R: tauri::Runtime>(
                             key,
                             &upload_id,
                             &last_complete_error,
-                        ));
+                        )
+                        .await);
                     }
                     abort_multipart_upload_bounded(client, bucket, key, &upload_id).await;
                     return Err(last_complete_error);
@@ -1039,7 +1048,8 @@ pub(super) async fn upload_multipart<R: tauri::Runtime>(
                             key,
                             &upload_id,
                             &last_complete_error,
-                        ));
+                        )
+                        .await);
                     }
                     abort_multipart_upload_bounded(client, bucket, key, &upload_id).await;
                     return Err(cancelled_error());
@@ -1058,7 +1068,8 @@ pub(super) async fn upload_multipart<R: tauri::Runtime>(
                 key,
                 &upload_id,
                 &last_complete_error,
-            ));
+            )
+            .await);
         }
     };
     if let Some((_, response_checksum)) = composite_checksum.as_ref() {
@@ -1066,7 +1077,7 @@ pub(super) async fn upload_multipart<R: tauri::Runtime>(
             complete_output.checksum_sha256(),
             complete_output.checksum_type(),
             response_checksum,
-            &baseline_checksum.hex,
+            baseline_checksum,
         )?;
     }
 
@@ -1269,55 +1280,41 @@ mod e2e_multipart_recovery {
 
     #[test]
     fn multipart_completion_accepts_composite_full_object_and_untyped_checksums() {
-        const COMPOSITE: &str = "composite";
-        const FULL: &str = "full-object";
+        // Real digests, as the upload computes them: the full-object proof is
+        // the base64 S3 returns, and the composite proof is `<base64>-<parts>`.
+        let object = sha256_checksum_bytes(b"whole object bytes");
+        let other = sha256_checksum_bytes(b"different object bytes");
+        let part = sha256_checksum_bytes(b"part bytes");
+        let (_, composite) = sha256_composite_checksum(&[part]).expect("composite checksum");
+        let composite = composite.as_str();
+        let full = object.base64.as_str();
+        assert!(composite.ends_with("-1"));
+        assert_ne!(composite, full);
+
+        let verify = |actual: Option<&str>, kind: Option<&ChecksumType>| {
+            super::verify_multipart_completion_checksum(actual, kind, composite, &object)
+        };
 
         // AWS shape.
-        assert!(super::verify_multipart_completion_checksum(
-            Some(COMPOSITE),
-            Some(&ChecksumType::Composite),
-            COMPOSITE,
-            FULL,
-        )
-        .is_ok());
+        assert!(verify(Some(composite), Some(&ChecksumType::Composite)).is_ok());
         // Providers that return a full-object digest (M6).
-        assert!(super::verify_multipart_completion_checksum(
-            Some(FULL),
-            Some(&ChecksumType::FullObject),
-            COMPOSITE,
-            FULL,
-        )
-        .is_ok());
+        assert!(verify(Some(full), Some(&ChecksumType::FullObject)).is_ok());
         // Type omitted: either locally computed digest is proof.
-        assert!(super::verify_multipart_completion_checksum(
-            Some(COMPOSITE),
-            None,
-            COMPOSITE,
-            FULL,
-        )
-        .is_ok());
-        assert!(
-            super::verify_multipart_completion_checksum(Some(FULL), None, COMPOSITE, FULL,).is_ok()
-        );
-        // A value matching neither digest, or no value at all, still fails.
-        assert!(
-            super::verify_multipart_completion_checksum(Some("other"), None, COMPOSITE, FULL,)
-                .is_err()
-        );
-        assert!(super::verify_multipart_completion_checksum(
-            Some(FULL),
-            Some(&ChecksumType::Composite),
-            COMPOSITE,
-            FULL,
-        )
-        .is_err());
-        assert!(super::verify_multipart_completion_checksum(
-            None,
-            Some(&ChecksumType::FullObject),
-            COMPOSITE,
-            FULL,
-        )
-        .is_err());
+        assert!(verify(Some(composite), None).is_ok());
+        assert!(verify(Some(full), None).is_ok());
+
+        // A different object's digest fails in every shape.
+        assert!(verify(Some(other.base64.as_str()), Some(&ChecksumType::FullObject)).is_err());
+        assert!(verify(Some(other.base64.as_str()), None).is_err());
+        // The hex form of the same digest is not S3's wire format and must not
+        // be accepted as a full-object proof.
+        assert!(verify(Some(object.hex.as_str()), Some(&ChecksumType::FullObject)).is_err());
+        // Each shape only proves its own form.
+        assert!(verify(Some(full), Some(&ChecksumType::Composite)).is_err());
+        assert!(verify(Some(composite), Some(&ChecksumType::FullObject)).is_err());
+        // No value at all still fails.
+        assert!(verify(None, Some(&ChecksumType::FullObject)).is_err());
+        assert!(verify(None, None).is_err());
     }
 
     #[test]

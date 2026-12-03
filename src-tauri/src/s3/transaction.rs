@@ -286,7 +286,11 @@ async fn copy_prefix_objects_inner(
                 )
                 .await;
                 return Err(rollback_error(
-                    format!("Failed to check destination '{}': {}", new_key, err),
+                    format!(
+                        "Failed to check destination '{}': {}",
+                        new_key,
+                        redact_sensitive(&err.to_string())
+                    ),
                     failures,
                 ));
             }
@@ -476,7 +480,7 @@ async fn require_versioned_prefix_rollback(
     let versioning = tokio::select! {
         _ = cancel.cancelled() => return Err(cancelled_error()),
         result = client.get_bucket_versioning().bucket(dst_bucket).send() => result.map_err(|err| {
-            format!("Could not verify bucket versioning for rollback of '{}': {}", key, err)
+            format!("Could not verify bucket versioning for rollback of '{}': {}", key, redact_sensitive(&err.to_string()))
         })?,
     };
     if versioning.status() == Some(&aws_sdk_s3::types::BucketVersioningStatus::Enabled) {
@@ -598,7 +602,8 @@ pub(crate) async fn e2e_delete_move_receipts_checked(
 ///
 /// An empty expected ETag is acceptable only when an immutable version ID
 /// pins the object (M6). Without a version, an empty ETag would match any
-/// object and is treated as a mismatch.
+/// object and is treated as a mismatch. A literal `null` version is mutable
+/// on a versioning-suspended bucket, so it cannot stand in for the ETag (M-01).
 fn generation_matches(
     expected_etag: &str,
     expected_version_id: Option<&str>,
@@ -606,7 +611,7 @@ fn generation_matches(
     head_version_id: Option<&str>,
 ) -> bool {
     let etag_matches = if expected_etag.is_empty() {
-        expected_version_id.is_some()
+        immutable_version_id(expected_version_id).is_some()
     } else {
         head_etag == Some(expected_etag)
     };
@@ -650,7 +655,11 @@ pub(super) async fn current_identity_matches(
             Ok(Some(generation_matches && fingerprint_matches))
         }
         Err(err) if is_not_found(&err) => Ok(None),
-        Err(err) => Err(format!("Failed to verify '{}': {}", key, err)),
+        Err(err) => Err(format!(
+            "Failed to verify '{}': {}",
+            key,
+            redact_sensitive(&err.to_string())
+        )),
     }
 }
 
@@ -679,7 +688,13 @@ pub(super) async fn current_source_identity_matches(
     let head = match result {
         Ok(head) => head,
         Err(err) if is_not_found(&err) => return Ok(None),
-        Err(err) => return Err(format!("Failed to verify '{}': {}", key, err)),
+        Err(err) => {
+            return Err(format!(
+                "Failed to verify '{}': {}",
+                key,
+                redact_sensitive(&err.to_string())
+            ))
+        }
     };
     let head_matches = generation_matches(
         expected_etag,
@@ -730,7 +745,7 @@ async fn validate_live_unversioned_source_kind(
         result = head_request => match result {
             Ok(head) => head,
             Err(err) if is_not_found(&err) => return Ok(()),
-            Err(err) => return Err(format!("Failed to verify live version kind for source '{}': {}. Source deletion was refused.", key, err)),
+            Err(err) => return Err(format!("Failed to verify live version kind for source '{}': {}. Source deletion was refused.", key, redact_sensitive(&err.to_string()))),
         },
     };
 
@@ -1267,5 +1282,26 @@ mod generation_tests {
         // An empty ETag without a version must never match anything.
         assert!(!generation_matches("", None, None, None));
         assert!(!generation_matches("", None, Some("etag"), None));
+    }
+
+    #[test]
+    fn generation_matching_never_accepts_a_mutable_null_version_without_etag() {
+        // `null` is the versioning-suspended selector: it is mutable, so it
+        // cannot pin bytes on its own (M-01).
+        assert!(!generation_matches("", Some("null"), None, Some("null")));
+        assert!(!generation_matches("", Some("NULL"), None, Some("NULL")));
+        // With the ETag known, the ETag is the pin.
+        assert!(generation_matches(
+            "etag-1",
+            Some("null"),
+            Some("etag-1"),
+            Some("null")
+        ));
+        assert!(!generation_matches(
+            "etag-1",
+            Some("null"),
+            Some("etag-2"),
+            Some("null")
+        ));
     }
 }

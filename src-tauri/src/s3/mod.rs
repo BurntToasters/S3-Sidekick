@@ -756,6 +756,24 @@ mod tests {
     }
 
     #[test]
+    fn detect_storage_provider_refuses_access_point_and_control_vpce_hosts() {
+        // A label in front of the interface endpoint id names a bucket, access
+        // point or control plane. Access point and control hosts are not the
+        // object API, so they never carry AWS move authority.
+        for endpoint in [
+            "https://accesspoint.vpce-0a1b2c3d4e5f-abcdefgh.s3.us-east-1.vpce.amazonaws.com",
+            "https://control.vpce-0a1b2c3d4e5f-abcdefgh.s3.us-east-1.vpce.amazonaws.com",
+            "https://data.control.vpce-0a1b2c3d4e5f-abcdefgh.s3.us-east-1.vpce.amazonaws.com",
+        ] {
+            assert_eq!(
+                detect_storage_provider(endpoint),
+                StorageProviderKind::Generic,
+                "{endpoint} must not carry AWS authority"
+            );
+        }
+    }
+
+    #[test]
     fn provider_detection_and_address_checks_share_one_port_parser() {
         assert_eq!(parse_endpoint_port("http://localhost:9000"), Some(9000));
         assert_eq!(parse_endpoint_port("http://localhost:9000?x=1"), Some(9000));

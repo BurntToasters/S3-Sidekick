@@ -3396,3 +3396,264 @@ describe("transfer coverage lift", () => {
     transfers.clearCompletedTransfers();
   });
 });
+
+// Failure modes covered before implementation (0.13.0 audit H-11, H-12, L-13, M-21):
+// - Resume All clears the pause-cancel flag of a row whose cancel has not landed.
+// - A clean disconnect and reconnect parks rows, toasts, or un-pauses a user pause.
+// - A user pause on a row that a disconnect auto-parked is released on reconnect.
+// - A row waiting on a prompt counts as running activity for auto-lock.
+// - Prioritize moves a row that is not queued (done, cancelled, error, uploading).
+describe("transfer audit 0.13.0 queue fixes", () => {
+  it("keeps a paused row cancelling when Resume All runs before the cancel lands", async () => {
+    const resumeAll = document.createElement("button");
+    resumeAll.id = "transfer-resume-all";
+    document.body.append(resumeAll);
+    const transfers = await loadTransfersModule();
+    const { state } = await import("../state.ts");
+    state.currentSettings.maxConcurrentTransfers = 1;
+
+    let downloadCalls = 0;
+    let rejectFirstAttempt: (err: Error) => void = () => undefined;
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "load_transfer_manifest") return EMPTY_HYDRATION;
+      if (cmd === "transfer_checkpoint_gc") return 0;
+      if (cmd === "path_exists") return false;
+      if (cmd === "head_object") return { content_length: 0 };
+      if (cmd === "download_object") {
+        downloadCalls += 1;
+        if (downloadCalls === 1) {
+          return new Promise<number>((_resolve, reject) => {
+            rejectFirstAttempt = reject;
+          });
+        }
+        return 1234;
+      }
+      return undefined;
+    });
+
+    await transfers.initTransferQueueUI();
+    transfers.enqueueDownloads([
+      {
+        bucket: "bucket-a",
+        key: "held.txt",
+        destination: "C:\\tmp\\held.txt",
+        destinationToken: "test-grant",
+      },
+    ]);
+    await vi.waitFor(() => expect(downloadCalls).toBe(1));
+
+    document
+      .querySelector<HTMLButtonElement>(".transfer-item .transfer-pause")
+      ?.click();
+    await flushMicrotasks(2);
+    // Resume All while the backend still owns the attempt being cancelled.
+    resumeAll.click();
+    await flushMicrotasks(2);
+
+    // The cancelled attempt settles. It must run again, not fail.
+    rejectFirstAttempt(new Error("Transfer cancelled"));
+    await vi.waitFor(() => expect(downloadCalls).toBe(2));
+    await vi.waitFor(() =>
+      expect(
+        document.getElementById("activity-list")?.textContent ?? "",
+      ).toContain("Downloaded"),
+    );
+    expect(
+      document.getElementById("transfer-queue-summary")?.textContent ?? "",
+    ).not.toMatch(/failed/i);
+    resumeAll.remove();
+  });
+
+  it("does not re-park, toast, or un-pause user-paused rows after a clean disconnect and reconnect", async () => {
+    const transfers = await loadTransfersModule();
+    const { state } = await import("../state.ts");
+    const { disconnect } = await import("../connection.ts");
+    state.currentSettings.maxConcurrentTransfers = 0;
+    await transfers.initTransferQueueUI();
+    await transfers.recoverPendingTransfers();
+    transfers.enqueueDownloads([
+      {
+        bucket: "bucket-a",
+        key: "kept.txt",
+        destination: "C:\\tmp\\kept.txt",
+        destinationToken: "test-grant",
+      },
+      {
+        bucket: "bucket-a",
+        key: "free.txt",
+        destination: "C:\\tmp\\free.txt",
+        destinationToken: "test-grant",
+      },
+    ]);
+    await flushMicrotasks(4);
+    const keptRow = Array.from(
+      document.querySelectorAll<HTMLElement>(".transfer-item"),
+    ).find((row) => row.textContent?.includes("kept.txt"));
+    keptRow?.querySelector<HTMLButtonElement>(".transfer-pause")?.click();
+    await flushMicrotasks(2);
+
+    // The real teardown path: disconnect() sets the gate, then closes the session.
+    await disconnect();
+    expect(state.connected).toBe(false);
+
+    // Reconnect to the same account with a fresh session id.
+    state.connectionId = "fresh-connection";
+    state.connectionIdentity = "test-identity";
+    state.connected = true;
+    state.currentSettings.maxConcurrentTransfers = 1;
+    await transfers.resumeRecoveredTransfersAfterConnect();
+
+    await vi.waitFor(() =>
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "download_object",
+        expect.objectContaining({ key: "free.txt" }),
+      ),
+    );
+    await flushMicrotasks(8);
+    expect(mockInvoke).not.toHaveBeenCalledWith(
+      "download_object",
+      expect.objectContaining({ key: "kept.txt" }),
+    );
+    expect(document.body.textContent ?? "").not.toContain(
+      "live session was replaced",
+    );
+    expect(keptRow?.textContent ?? "").toContain("Paused");
+  });
+
+  it("keeps a user-paused in-flight row paused and cancels it on the old session when the session is replaced", async () => {
+    const transfers = await loadTransfersModule();
+    const { state } = await import("../state.ts");
+    state.currentSettings.maxConcurrentTransfers = 1;
+
+    let downloadCalls = 0;
+    let rejectAttempt: (err: Error) => void = () => undefined;
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "load_transfer_manifest") return EMPTY_HYDRATION;
+      if (cmd === "transfer_checkpoint_gc") return 0;
+      if (cmd === "path_exists") return false;
+      if (cmd === "head_object") return { content_length: 0 };
+      if (cmd === "download_object") {
+        downloadCalls += 1;
+        return new Promise<number>((_resolve, reject) => {
+          rejectAttempt = reject;
+        });
+      }
+      return undefined;
+    });
+
+    await transfers.initTransferQueueUI();
+    await transfers.recoverPendingTransfers();
+    transfers.enqueueDownloads([
+      {
+        bucket: "bucket-a",
+        key: "paused.txt",
+        destination: "C:\\tmp\\paused.txt",
+        destinationToken: "test-grant",
+      },
+    ]);
+    await vi.waitFor(() => expect(downloadCalls).toBe(1));
+    document
+      .querySelector<HTMLButtonElement>(".transfer-item .transfer-pause")
+      ?.click();
+    await flushMicrotasks(2);
+
+    // A new live session replaces the old one while the paused attempt is cancelling.
+    state.connectionId = "replacement-connection";
+    await transfers.resumeRecoveredTransfersAfterConnect();
+    await flushMicrotasks(4);
+
+    expect(mockInvoke).toHaveBeenCalledWith(
+      "cancel_transfer",
+      expect.objectContaining({ connectionId: "test-connection" }),
+    );
+    expect(document.body.textContent ?? "").not.toContain(
+      "live session was replaced",
+    );
+
+    rejectAttempt(new Error("Transfer cancelled"));
+    await flushMicrotasks(8);
+    expect(downloadCalls).toBe(1);
+    expect(
+      document.querySelector<HTMLElement>(".transfer-item")?.textContent ?? "",
+    ).toContain("Paused");
+  });
+
+  it("does not count a transfer waiting on a conflict prompt as auto-lock activity", async () => {
+    const transfers = await loadTransfersModule();
+    const { state } = await import("../state.ts");
+    state.currentSettings.maxConcurrentTransfers = 2;
+    mockInvoke.mockImplementation(async (cmd, payload) => {
+      if (cmd === "load_transfer_manifest") return EMPTY_HYDRATION;
+      if (cmd === "transfer_checkpoint_gc") return 0;
+      if (cmd === "head_object") return { content_length: 0 };
+      if (cmd === "object_exists") {
+        const key = String((payload as { key?: string }).key ?? "");
+        return key.endsWith("prompted.txt");
+      }
+      if (cmd === "upload_object") return new Promise<void>(() => undefined);
+      return undefined;
+    });
+    // The conflict prompt stays unanswered.
+    mockShowChoiceDialog.mockImplementation(
+      () => new Promise<unknown>(() => undefined),
+    );
+
+    await transfers.initTransferQueueUI();
+    expect(transfers.autoLockActivityTransferCount()).toBe(0);
+    transfers.enqueuePaths(
+      [
+        uploadSelection("C:\\tmp\\prompted.txt"),
+        uploadSelection("C:\\tmp\\busy.txt"),
+      ],
+      "uploads/",
+    );
+    await vi.waitFor(() =>
+      expect(
+        mockInvoke.mock.calls.filter(([cmd]) => cmd === "upload_object"),
+      ).toHaveLength(1),
+    );
+    await flushMicrotasks(8);
+
+    // busy.txt is running. prompted.txt is blocked on the user and is not activity.
+    expect(transfers.autoLockActivityTransferCount()).toBe(1);
+  });
+
+  it("only moves queued rows to the front", async () => {
+    const transfers = await loadTransfersModule();
+    const { state } = await import("../state.ts");
+    state.currentSettings.maxConcurrentTransfers = 0;
+    await transfers.initTransferQueueUI();
+
+    transfers.enqueuePaths(
+      [
+        uploadSelection("C:\\tmp\\first.txt"),
+        uploadSelection("C:\\tmp\\second.txt"),
+      ],
+      "uploads/",
+    );
+    await flushMicrotasks(2);
+    const rowFor = (name: string) =>
+      Array.from(document.querySelectorAll<HTMLElement>(".transfer-item")).find(
+        (row) => row.textContent?.includes(name),
+      );
+    rowFor("second.txt")
+      ?.querySelector<HTMLButtonElement>(".transfer-cancel")
+      ?.click();
+    await vi.waitFor(() =>
+      expect(rowFor("second.txt")?.textContent).toContain("Cancelled"),
+    );
+
+    // The cancelled row is selected; it is not queued, so it must not move.
+    rowFor("second.txt")?.click();
+    transfers.prioritizeSelectedTransfer();
+    await new Promise<void>((resolve) =>
+      window.requestAnimationFrame(() => resolve()),
+    );
+
+    const order = Array.from(
+      document.querySelectorAll<HTMLElement>(".transfer-item"),
+    ).map((row) => row.textContent ?? "");
+    expect(order[0]).toContain("first.txt");
+    expect(order[1]).toContain("second.txt");
+  });
+});

@@ -29,7 +29,7 @@
 .setup-wizard-card {
   width: min(460px, 92vw);
   max-height: calc(
-    100dvh - max(24px, env(safe-area-inset-top)) -
+    100dvh - var(--titlebar-height, 0px) - max(24px, env(safe-area-inset-top)) -
       max(24px, env(safe-area-inset-bottom))
   );
   overflow-x: hidden;

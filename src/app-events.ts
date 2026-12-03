@@ -2,7 +2,11 @@ import { invoke } from "./ipc.ts";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { state, dom } from "./state.ts";
 import { sftpKeyFromPath } from "./sftp.ts";
-import { protocolLabels, sessionProtocol } from "./protocol-labels.ts";
+import {
+  displayLocation,
+  protocolLabels,
+  sessionProtocol,
+} from "./protocol-labels.ts";
 import {
   openSettingsModal,
   closeSettingsModal,
@@ -98,6 +102,7 @@ import {
   handleLockTimeoutChange,
   handleBiometricToggle,
   setForgotPasswordHandler,
+  SECURITY_LOCKED_EVENT,
 } from "./security.ts";
 import {
   initPalette,
@@ -143,6 +148,8 @@ import {
   cancelInlineSavedConnectionEdit,
   resetSecretRevealState,
   unlockSavedConnectionsNow,
+  clearConnectionFormForLock,
+  closeSwitcherMenu,
 } from "./app-connection.ts";
 import { setConnectionAccessLocked } from "./connection.ts";
 import {
@@ -174,7 +181,15 @@ import {
   handleContextMenu,
   handleBucketContextMenu,
 } from "./app-context-menu.ts";
-import { showContextMenu, type MenuItem } from "./context-menu.ts";
+import {
+  hideContextMenu,
+  showContextMenu,
+  type MenuItem,
+} from "./context-menu.ts";
+import { isSftpNameLossy, SFTP_LOSSY_REASON } from "./sftp-move.ts";
+import { closeCopyMoveDialog } from "./app-copy-move.ts";
+import { closePalette } from "./command-palette.ts";
+
 import {
   MORE_MENU_ACTION_IDS,
   currentActionContext,
@@ -198,11 +213,21 @@ let dragDropUnlisten: (() => void) | null = null;
 export async function teardownLockedSession(): Promise<void> {
   closeAllDialogs();
   await closeSettingsModalForLock();
+  // Overlays that sit above or beside #lock-view close through their own close
+  // paths, so none of them reappears (or stays usable) after unlock (H-09).
+  closeCopyMoveDialog();
+  closeLicensesModal();
+  closePalette();
+  hideContextMenu();
+  closeSwitcherMenu();
   closePreview();
   setInspectorOpen(false);
   cancelInlineSavedConnectionEdit();
   setConnectionInputs("", "", "", "");
+  clearConnectionFormForLock();
   resetSecretRevealState();
+  // The support prompt closes only through its vault-lock listener.
+  window.dispatchEvent(new Event(SECURITY_LOCKED_EVENT));
 }
 
 /**
@@ -1009,6 +1034,34 @@ function reportBucketOpenFailure(bucket: string, err: unknown): void {
 }
 
 /** Object table clicks, keys, selection and breadcrumb. */
+/**
+ * The drop zone's destination: `bucket/prefix` on S3, and the absolute remote
+ * folder on SFTP (`/docs/`), never the host (M-29).
+ */
+function dropDestinationText(): string {
+  if (sessionProtocol(state) !== "sftp") {
+    return `${state.currentBucket}/${state.currentPrefix}`;
+  }
+  const path = displayLocation(
+    "sftp",
+    state.currentBucket,
+    state.currentPrefix,
+  );
+  return path === "/" ? path : `${path}/`;
+}
+
+/**
+ * An SFTP row whose name is not valid UTF-8 is listed but cannot be opened,
+ * entered or previewed; the server name cannot be sent back (H-17).
+ */
+function isSftpLossyRow(row: HTMLElement): boolean {
+  if (state.protocol !== "sftp") return false;
+  return (
+    row.classList.contains("object-row--lossy") ||
+    isSftpNameLossy(row.dataset.prefix ?? row.dataset.key ?? "")
+  );
+}
+
 function wireObjectTable(): void {
   dom.objectTbody.addEventListener("click", (e) => {
     const target = e.target as HTMLElement;
@@ -1075,6 +1128,10 @@ function wireObjectTable(): void {
       // open/preview below then refers to what the user sees highlighted.
       const focusedEntry = entryFromRow(row);
       if (focusedEntry) selectOnlyEntry(focusedEntry);
+      if (isSftpLossyRow(row)) {
+        setStatus(SFTP_LOSSY_REASON, 5000);
+        return;
+      }
       if (row.classList.contains("object-row--folder")) {
         const prefix = row.dataset.prefix;
         if (prefix !== undefined) {
@@ -1113,6 +1170,10 @@ function wireObjectTable(): void {
     if (target.closest(".col-check, .row-check")) return;
     const row = target.closest<HTMLElement>(".object-row");
     if (!row) return;
+    if (isSftpLossyRow(row)) {
+      setStatus(SFTP_LOSSY_REASON, 5000);
+      return;
+    }
     if (row.classList.contains("object-row--folder")) {
       const prefix = row.dataset.prefix;
       if (prefix !== undefined) {
@@ -1242,13 +1303,21 @@ function wireDropUpload(): void {
   // Escape dismisses the target without dropping. The native drop event still
   // arrives afterwards, so remember the escaped drag and ignore its matching
   // drop. A dragleave starts a new drag and clears that memory.
+  // Capture phase: while the drop zone is up, its Escape stops here and no
+  // lower layer (dialogs, palette, inspector, selection) also acts on it.
   let escapedDrop = false;
-  document.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape" || dropOverlay.hidden) return;
-    dropOverlay.hidden = true;
-    objectPanel.classList.remove("object-panel--dragover");
-    escapedDrop = true;
-  });
+  document.addEventListener(
+    "keydown",
+    (event) => {
+      if (event.key !== "Escape" || dropOverlay.hidden) return;
+      event.preventDefault();
+      event.stopPropagation();
+      dropOverlay.hidden = true;
+      objectPanel.classList.remove("object-panel--dragover");
+      escapedDrop = true;
+    },
+    true,
+  );
 
   void getCurrentWebview()
     .onDragDropEvent((event) => {
@@ -1262,7 +1331,7 @@ function wireDropUpload(): void {
           event.payload.paths.length > 0 &&
           !document.body.classList.contains("modal-open");
         if (canUpload) {
-          dropPath.textContent = `${state.currentBucket}/${state.currentPrefix}`;
+          dropPath.textContent = dropDestinationText();
           dropOverlay.hidden = false;
           objectPanel.classList.add("object-panel--dragover");
         }
@@ -1412,6 +1481,10 @@ function wireTransferCompletion(): void {
 function paletteCommandForAction(id: string): PaletteCommand {
   const entry = getObjectAction(id);
   if (!entry) throw new Error(`Unknown object action: ${id}`);
+  // A listed action that is blocked for this selection (for example a
+  // name_lossy row) is neither offered nor run from the palette (H-17).
+  const blocked = (): boolean =>
+    (entry.disabledReason?.(currentActionContext()) ?? null) !== null;
   return {
     id: entry.id,
     get label() {
@@ -1420,9 +1493,14 @@ function paletteCommandForAction(id: string): PaletteCommand {
     icon: entry.icon,
     shortcut: entry.shortcut,
     keywords: entry.keywords,
-    action: () => entry.run(currentActionContext()),
+    action: () => {
+      if (blocked()) return;
+      entry.run(currentActionContext());
+    },
     available: () =>
-      state.connected && entry.isAvailable(currentActionContext()),
+      state.connected &&
+      entry.isAvailable(currentActionContext()) &&
+      !blocked(),
   };
 }
 

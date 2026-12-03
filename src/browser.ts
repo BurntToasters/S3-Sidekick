@@ -1319,6 +1319,17 @@ export function renderObjectTableSkeleton(rowCount = 8): void {
  * Sidebar, filter, toggle and empty-state words for the current session. The
  * S3 words are the static HTML defaults, so an S3 session sets the same text.
  */
+/**
+ * The listing filter names what its rows are: S3 objects, or SFTP files. The
+ * sidebar filter is handled by applySidebarLabels.
+ */
+function applyListingFilterLabels(): void {
+  const filter = document.getElementById("filter-input");
+  const noun = sessionProtocol(state) === "sftp" ? "files" : "objects";
+  filter?.setAttribute("aria-label", `Filter ${noun}`);
+  filter?.setAttribute("placeholder", `Filter ${noun}…`);
+}
+
 function applySidebarLabels(labels: ProtocolLabels): void {
   const panel = document.getElementById("bucket-panel");
   panel?.setAttribute("aria-label", labels.sidebarLabel);
@@ -1998,6 +2009,7 @@ export function renderObjectTable(): void {
   cancelPendingSkeleton();
   cancelTypeAheadAnnouncement();
   objectLoadInFlight = false;
+  applyListingFilterLabels();
   const tbody = dom.objectTbody;
   const filter = state.filterText.trim().toLowerCase();
   // Reuse the exact filtered order used by getVisibleSelectableEntries so a
@@ -2091,9 +2103,14 @@ function updateLoadMore(): void {
   if (button) button.style.display = state.hasMore ? "" : "none";
   const notice = document.getElementById("listing-cap-notice");
   if (notice) {
+    // SFTP narrows by folder path, not by an S3 key prefix.
+    const narrow =
+      sessionProtocol(state) === "sftp"
+        ? "Narrow the folder path to reach the rest."
+        : "Narrow the prefix to reach the rest.";
     notice.hidden = !state.listingCapped;
     notice.textContent = state.listingCapped
-      ? `Showing the first ${MAX_ACCUMULATED_LISTING_ITEMS.toLocaleString()} items. Narrow the prefix to reach the rest.`
+      ? `Showing the first ${MAX_ACCUMULATED_LISTING_ITEMS.toLocaleString()} items. ${narrow}`
       : "";
   }
 }
@@ -2835,6 +2852,7 @@ export function showEmptyState(): void {
   dom.bucketList.innerHTML = "";
   // The sidebar is empty and no session is open, so it shows the S3 words.
   applySidebarLabels(protocolLabels(sessionProtocol(state)));
+  applyListingFilterLabels();
   const countEl = document.getElementById("statusbar-count");
   if (countEl) countEl.textContent = "";
   const pathInput = document.getElementById(

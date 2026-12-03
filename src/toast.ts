@@ -23,6 +23,17 @@ export interface ToastOptions {
    * has a different id, even when the text matches.
    */
   id?: string;
+  /**
+   * Whether the × button is shown (default true). An in-flight operation that
+   * owns its own Cancel passes false, so the only way out stays visible.
+   */
+  dismissible?: boolean;
+  /**
+   * Groups repeats of a recurring warning. While a toast with this key is
+   * showing, a new call replaces its text and bumps its count instead of
+   * adding a toast, so the stack keeps its earlier alerts.
+   */
+  key?: string;
 }
 
 const DEFAULT_DURATION: Record<ToastType, number> = {
@@ -51,9 +62,11 @@ interface ActiveToast {
   el: HTMLElement;
   key: string;
   id?: string;
+  groupKey?: string;
   count: number;
   refreshCount: number;
   countEl: HTMLElement;
+  msgEl: HTMLElement;
   /** 0 = sticky (persistent): exempt from auto-eviction so errors survive. */
   duration: number;
   remaining: number;
@@ -172,12 +185,43 @@ export function clearToasts(options: ClearToastOptions = {}): void {
   }
 }
 
+function setToastMessage(toast: ActiveToast, message: string): void {
+  const text = toast.msgEl.firstChild;
+  if (text) text.textContent = message;
+}
+
 function actionList(options: ToastOptions): ToastAction[] {
   const actions: ToastAction[] = [...(options.actions ?? [])];
   if (options.actionLabel && options.onAction) {
     actions.push({ label: options.actionLabel, onClick: options.onAction });
   }
   return actions;
+}
+
+/** Counts one more repeat on a toast, refreshing its timer a bounded number of times. */
+function noteRepeat(
+  region: HTMLElement,
+  existing: ActiveToast,
+  duration: number,
+): void {
+  existing.count += 1;
+  existing.countEl.textContent = `\u00d7${existing.count}`;
+  existing.countEl.hidden = false;
+  // Re-inserting a node restarts its CSS entrance animation and blurs any
+  // focused button inside it. Only move a repeat that is not already the
+  // newest toast and does not hold focus.
+  if (
+    region.lastElementChild !== existing.el &&
+    !existing.el.contains(document.activeElement)
+  ) {
+    region.appendChild(existing.el);
+  }
+  if (existing.refreshCount < MAX_DEDUP_REFRESHES) {
+    existing.refreshCount += 1;
+    existing.duration = duration;
+    existing.remaining = duration;
+    armTimer(existing);
+  }
 }
 
 export function showToast(message: string, options: ToastOptions = {}): void {
@@ -209,27 +253,23 @@ export function showToast(message: string, options: ToastOptions = {}): void {
     options.id ?? null,
   ]);
 
+  // A keyed toast absorbs every later call with its key: the text becomes the
+  // latest message and the count shows how many arrived.
+  const keyed =
+    options.key === undefined
+      ? undefined
+      : active.find((t) => t.groupKey === options.key);
+  if (keyed) {
+    keyed.key = key;
+    setToastMessage(keyed, message);
+    noteRepeat(region, keyed, duration);
+    return;
+  }
+
   // Collapse repeats of the same message instead of stacking duplicates.
   const existing = active.find((t) => t.key === key);
   if (existing) {
-    existing.count += 1;
-    existing.countEl.textContent = `\u00d7${existing.count}`;
-    existing.countEl.hidden = false;
-    // Re-inserting a node restarts its CSS entrance animation and blurs any
-    // focused button inside it. Only move a repeat that is not already the
-    // newest toast and does not hold focus.
-    if (
-      region.lastElementChild !== existing.el &&
-      !existing.el.contains(document.activeElement)
-    ) {
-      region.appendChild(existing.el);
-    }
-    if (existing.refreshCount < MAX_DEDUP_REFRESHES) {
-      existing.refreshCount += 1;
-      existing.duration = duration;
-      existing.remaining = duration;
-      armTimer(existing);
-    }
+    noteRepeat(region, existing, duration);
     return;
   }
 
@@ -249,14 +289,19 @@ export function showToast(message: string, options: ToastOptions = {}): void {
     )
     .join("");
 
+  const closeButton =
+    options.dismissible === false
+      ? ""
+      : `<button type="button" class="toast__close" aria-label="Dismiss notification">${getIconHtml("x", { className: "lucide-icon toast__close-svg", decorative: true })}</button>`;
   el.innerHTML =
     `<span class="toast__icon" aria-hidden="true">${getIconHtml(TYPE_ICON[type], { className: "lucide-icon toast__icon-svg", decorative: true })}</span>` +
     `<span class="toast__msg">${escapeHtml(message)}<span class="toast__count" hidden></span></span>` +
     `<span class="toast__actions">${actionButtons}</span>` +
-    `<button type="button" class="toast__close" aria-label="Dismiss notification">${getIconHtml("x", { className: "lucide-icon toast__close-svg", decorative: true })}</button>`;
+    closeButton;
 
   const countEl = el.querySelector<HTMLElement>(".toast__count")!;
-  el.querySelector<HTMLButtonElement>(".toast__close")!.addEventListener(
+  const msgEl = el.querySelector<HTMLElement>(".toast__msg")!;
+  el.querySelector<HTMLButtonElement>(".toast__close")?.addEventListener(
     "click",
     () => dismissToast(el),
   );
@@ -277,9 +322,11 @@ export function showToast(message: string, options: ToastOptions = {}): void {
     el,
     key,
     id: options.id,
+    groupKey: options.key,
     count: 1,
     refreshCount: 0,
     countEl,
+    msgEl,
     duration,
     remaining: duration,
     pausedReasons: new Set(),

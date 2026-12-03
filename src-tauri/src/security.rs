@@ -1066,7 +1066,7 @@ fn json_object_has_field(raw: &str, field: &str) -> bool {
 /// confirmation), but a schema-1 configuration with zero predates the
 /// 15-minute default. Preserve the visible setting and warn instead of
 /// re-signing the old no-timeout behaviour as if the user had chosen it.
-fn normalize_legacy_lock_timeout(config: &mut SecurityConfig) {
+pub(crate) fn normalize_legacy_lock_timeout(config: &mut SecurityConfig) {
     if config.encryption_enabled
         && config.policy_schema < POLICY_SCHEMA_CURRENT
         && config.lock_timeout_minutes == 0
@@ -3379,10 +3379,13 @@ fn lock_security_inner<R: tauri::Runtime, M: tauri::Manager<R>>(
 ///
 /// Any increase weakens auto-lock, and any value above the current default
 /// weakens it even when it shortens a previously longer custom value. Turning
-/// auto-lock off is the strongest weakening.
+/// auto-lock off is the strongest weakening. Turning it on from "Never" (0) is
+/// a strengthening, because "Never" is the weakest setting of all.
 fn lock_timeout_change_weakens(current: u16, requested: u16) -> bool {
-    requested != current
-        && (requested == 0 || requested > current || requested > DEFAULT_LOCK_TIMEOUT_MINUTES)
+    if requested == current || current == 0 {
+        return false;
+    }
+    requested == 0 || requested > current || requested > DEFAULT_LOCK_TIMEOUT_MINUTES
 }
 
 #[tauri::command]
@@ -3427,14 +3430,21 @@ pub(crate) async fn set_lock_timeout(
                 return Err(SECURITY_CONFIRMATION_CANCELLED.to_string());
             }
         }
-        set_lock_timeout_inner(&app, minutes)
+        set_lock_timeout_inner(&app, minutes, current)
     })
     .await
 }
 
+/// Apply a new auto-lock value that was confirmed against `observed_current`.
+///
+/// The confirmation decision was made from a value read before the native
+/// dialog, so the stored value is re-checked under the storage lock. If it moved
+/// in the meantime the confirmation no longer describes this change: refuse and
+/// let the user decide again instead of applying a weakening nobody confirmed.
 fn set_lock_timeout_inner<R: tauri::Runtime, M: tauri::Manager<R>>(
     app: &M,
     minutes: u16,
+    observed_current: u16,
 ) -> Result<SecurityStatus, String> {
     let _storage_guard = lock_storage_meta()?;
     let mut config = load_security_config(app)?;
@@ -3445,6 +3455,9 @@ fn set_lock_timeout_inner<R: tauri::Runtime, M: tauri::Manager<R>>(
         return Err(
             "Unlock encrypted storage with your password before changing auto-lock.".to_string(),
         );
+    }
+    if config.lock_timeout_minutes != observed_current {
+        return Err("Auto-lock changed while confirming. Try the change again.".to_string());
     }
     if config.encryption_enabled {
         let key = require_unlocked_key().map_err(|_| {
@@ -4171,7 +4184,11 @@ mod tests {
     fn lock_timeout_increases_and_values_above_default_require_confirmation() {
         assert!(!lock_timeout_change_weakens(15, 15));
         assert!(!lock_timeout_change_weakens(15, 5));
-        assert!(lock_timeout_change_weakens(0, 15));
+        // "Never" (0) is the weakest setting, so turning auto-lock on from it
+        // strengthens the policy and needs no weakening confirmation.
+        assert!(!lock_timeout_change_weakens(0, 0));
+        assert!(!lock_timeout_change_weakens(0, 15));
+        assert!(!lock_timeout_change_weakens(0, 30));
         assert!(lock_timeout_change_weakens(15, 0));
         assert!(lock_timeout_change_weakens(5, 15));
         assert!(lock_timeout_change_weakens(5, 30));
@@ -5279,6 +5296,122 @@ mod tests {
         );
     }
 
+    /// A recovery that runs while a biometric unlock is in progress can change
+    /// the committed configuration. The unlock must continue from what is on
+    /// disk, not from the snapshot it read before recovery, or it writes the
+    /// stale `biometric_enrolled = true` back.
+    #[test]
+    fn biometric_unlock_does_not_resurrect_a_config_recovery_unenrolled() {
+        let _env = TestEnvGuard::new("biometric-unlock-reload");
+        let app = make_test_app();
+        let _guard = TestAppDataGuard::new(&app);
+        let handle = app.handle().clone();
+        let key = Zeroizing::new([7u8; KEY_LEN]);
+        set_unlocked_key(Some(*key), 900).unwrap();
+
+        // The snapshot the unlock read before recovery: enrolled, legacy policy.
+        let stale = enrolled_config();
+        save_security_config(&handle, &stale).unwrap();
+        crate::biometric::journal_unconditional_cleanup(&handle).unwrap();
+        crate::biometric::recover_pending_biometric_cleanup(&handle).unwrap();
+        assert!(!load_security_config(&handle).unwrap().biometric_enrolled);
+
+        crate::biometric::finish_biometric_unlock(&handle, &key, stale).unwrap();
+
+        assert!(
+            !load_security_config(&handle).unwrap().biometric_enrolled,
+            "the pre-recovery snapshot resurrected biometric enrollment"
+        );
+        set_unlocked_key(None, 0).unwrap();
+    }
+
+    /// If recovery leaves encryption disabled, a biometric unlock must not
+    /// keep the vault key unlocked as if the vault were still encrypted.
+    #[test]
+    fn biometric_unlock_stops_when_recovery_disables_encryption() {
+        let _env = TestEnvGuard::new("biometric-unlock-disabled");
+        let app = make_test_app();
+        let _guard = TestAppDataGuard::new(&app);
+        let handle = app.handle().clone();
+        let key = Zeroizing::new([7u8; KEY_LEN]);
+        set_unlocked_key(Some(*key), 900).unwrap();
+
+        let mut disabled = enrolled_config();
+        disabled.encryption_enabled = false;
+        save_security_config(&handle, &disabled).unwrap();
+
+        assert!(
+            crate::biometric::finish_biometric_unlock(&handle, &key, enrolled_config()).is_err(),
+            "an unencrypted vault must not complete a biometric unlock"
+        );
+        assert!(
+            require_unlocked_key().is_err(),
+            "the key must be dropped when the unlock is refused"
+        );
+    }
+
+    /// Disabling biometric unlock while the vault is open must not re-sign a
+    /// policy whose tag no longer matches its fields.
+    #[test]
+    fn unconditional_cleanup_refuses_to_resign_a_tampered_policy() {
+        let _env = TestEnvGuard::new("biometric-cleanup-tampered");
+        let app = make_test_app();
+        let _guard = TestAppDataGuard::new(&app);
+        let handle = app.handle().clone();
+        let key = Zeroizing::new([7u8; KEY_LEN]);
+        set_unlocked_key(Some(*key), 900).unwrap();
+
+        let mut signed = enrolled_config();
+        sign_policy(&mut signed, &key);
+        save_security_config(&handle, &signed).unwrap();
+
+        // Edit a signed field without the vault key.
+        let mut tampered = load_security_config(&handle).unwrap();
+        tampered.lock_timeout_minutes = 0;
+        save_security_config(&handle, &tampered).unwrap();
+
+        crate::biometric::journal_unconditional_cleanup(&handle).unwrap();
+        crate::biometric::recover_pending_biometric_cleanup(&handle)
+            .expect_err("a tampered policy must stop the cleanup");
+
+        let on_disk = load_security_config(&handle).unwrap();
+        assert_eq!(
+            on_disk.policy_mac, signed.policy_mac,
+            "a tampered policy must not be re-signed"
+        );
+        assert!(
+            on_disk.biometric_enrolled,
+            "the refused cleanup must not rewrite the enrollment flag"
+        );
+        assert!(
+            biometric_cleanup_journal(&handle).exists(),
+            "the refused cleanup must keep its journal for a later retry"
+        );
+        set_unlocked_key(None, 0).unwrap();
+    }
+
+    /// The same cleanup on an untampered, open vault still completes.
+    #[test]
+    fn unconditional_cleanup_completes_for_a_verified_policy_while_unlocked() {
+        let _env = TestEnvGuard::new("biometric-cleanup-verified");
+        let app = make_test_app();
+        let _guard = TestAppDataGuard::new(&app);
+        let handle = app.handle().clone();
+        let key = Zeroizing::new([7u8; KEY_LEN]);
+        set_unlocked_key(Some(*key), 900).unwrap();
+
+        let mut signed = enrolled_config();
+        sign_policy(&mut signed, &key);
+        save_security_config(&handle, &signed).unwrap();
+
+        crate::biometric::journal_unconditional_cleanup(&handle).unwrap();
+        crate::biometric::recover_pending_biometric_cleanup(&handle).unwrap();
+
+        assert!(!load_security_config(&handle).unwrap().biometric_enrolled);
+        assert!(!biometric_cleanup_journal(&handle).exists());
+        set_unlocked_key(None, 0).unwrap();
+    }
+
     /// The reset commits its configuration before deleting anything and clears
     /// both the credential and its journal on the way out.
     #[test]
@@ -5904,7 +6037,8 @@ mod tests {
         );
 
         set_unlocked_key(None, 0).unwrap();
-        let err = set_lock_timeout_inner(&handle, 30).expect_err("locked vault must not change");
+        let err = set_lock_timeout_inner(&handle, 30, DEFAULT_LOCK_TIMEOUT_MINUTES)
+            .expect_err("locked vault must not change");
         assert!(err.contains("Unlock"), "unexpected error: {err}");
         assert_eq!(
             load_security_config(&handle).unwrap().lock_timeout_minutes,
@@ -5912,10 +6046,44 @@ mod tests {
         );
 
         unlock_security_inner(&handle, "first password".to_string()).unwrap();
-        set_lock_timeout_inner(&handle, 30).unwrap();
+        set_lock_timeout_inner(&handle, 30, DEFAULT_LOCK_TIMEOUT_MINUTES).unwrap();
         assert_eq!(
             load_security_config(&handle).unwrap().lock_timeout_minutes,
             30
+        );
+        set_unlocked_key(None, 0).unwrap();
+    }
+
+    #[test]
+    fn set_lock_timeout_refuses_a_value_changed_while_confirming() {
+        let _env = TestEnvGuard::new("lock-timeout-toctou");
+        let app = make_test_app();
+        let _guard = TestAppDataGuard::new(&app);
+        let handle = app.handle().clone();
+        set_unlocked_key(None, 0).unwrap();
+        initialize_security_inner(&handle, true, Some("first password".to_string())).unwrap();
+        unlock_security_inner(&handle, "first password".to_string()).unwrap();
+
+        // The confirmation was shown for a change from 15 minutes. Another
+        // caller then moves the stored value to 5 before the change applies.
+        set_lock_timeout_inner(&handle, 5, DEFAULT_LOCK_TIMEOUT_MINUTES).unwrap();
+        let err = set_lock_timeout_inner(&handle, 0, DEFAULT_LOCK_TIMEOUT_MINUTES)
+            .expect_err("a stale confirmation must not apply");
+        assert!(
+            err.contains("changed while confirming"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            load_security_config(&handle).unwrap().lock_timeout_minutes,
+            5,
+            "a refused change must leave the stored value alone"
+        );
+
+        // Re-confirming against the value that is actually stored succeeds.
+        set_lock_timeout_inner(&handle, 0, 5).unwrap();
+        assert_eq!(
+            load_security_config(&handle).unwrap().lock_timeout_minutes,
+            0
         );
         set_unlocked_key(None, 0).unwrap();
     }

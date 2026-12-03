@@ -136,6 +136,9 @@ export function wireKeyboardShortcuts(handlers: KeyboardHandlers): () => void {
     if (e.defaultPrevented) return;
 
     if (e.key === "Escape") {
+      // The Setup Wizard owns Escape while it is up; lower layers must not act.
+      if (isSetupWizardVisible()) return;
+
       if (hideContextMenu()) {
         e.preventDefault();
         return;

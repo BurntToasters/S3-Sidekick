@@ -1708,7 +1708,7 @@ const RESERVED_APP_FILE_NAMES: &[&str] = &[
     "settings.json",
     "settings.json.bak",
     "bookmarks.json",
-    "bookmarks-backup.json",
+    "bookmarks.json.bak",
     "connection.json",
     "security.json",
     "security.json.lock",
@@ -2017,8 +2017,8 @@ async fn pick_text_export(
             // Validate the extension and final path while the picker context
             // is still fresh; never mint a grant the export command will
             // reject after the user has already dismissed the dialog.
-            let app_data = resolved_app_data_dir(&app).ok();
-            validate_export_target(&path, app_data.as_deref())?;
+            let app_data = resolved_app_data_dir(&app)?;
+            validate_export_target(&path, Some(app_data.as_path()))?;
             Ok(Some(pick_view(
                 path_authority::GrantPurpose::ExportText,
                 &path,
@@ -2049,12 +2049,11 @@ pub(crate) fn validate_user_write_target<R: tauri::Runtime, M: tauri::Manager<R>
     app: &M,
     path: &Path,
 ) -> Result<(), String> {
-    if let Ok(app_data) = resolved_app_data_dir(app) {
-        if path_is_within_app_data(path, &app_data) {
-            return Err(
-                "Refusing to write into the application's private data directory.".to_string(),
-            );
-        }
+    // Fail closed: without the app data location the private-directory guard
+    // cannot run, so the write is refused rather than allowed.
+    let app_data = resolved_app_data_dir(app)?;
+    if path_is_within_app_data(path, &app_data) {
+        return Err("Refusing to write into the application's private data directory.".to_string());
     }
     Ok(())
 }
@@ -2100,36 +2099,20 @@ fn validate_export_target(path: &Path, app_data: Option<&Path>) -> Result<(), St
                 parent.display()
             ));
         }
-        let parent_metadata = parent.symlink_metadata().map_err(|err| {
-            format!(
-                "Cannot inspect export folder '{}': {}",
-                parent.display(),
-                err
-            )
-        })?;
-        if parent_metadata.file_type().is_symlink() {
+        // Reparse-aware and fail closed: an unreadable parent is refused.
+        if path_is_link_or_reparse(parent)? {
             return Err(format!(
-                "Refusing to write inside a symbolic link: {}",
+                "Refusing to write inside a symbolic link or reparse point: {}",
                 parent.display()
             ));
         }
     }
-    match parsed.symlink_metadata() {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            return Err(format!(
-                "Refusing to write through a symbolic link: {}",
-                parsed.display()
-            ));
-        }
-        Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(format!(
-                "Cannot inspect export destination '{}': {}",
-                parsed.display(),
-                err
-            ));
-        }
+    // A missing destination is fine; any other inspection failure refuses.
+    if path_is_link_or_reparse(&parsed)? {
+        return Err(format!(
+            "Refusing to write through a symbolic link or reparse point: {}",
+            parsed.display()
+        ));
     }
     if parsed.exists() && !parsed.is_file() {
         return Err(format!(
@@ -2189,8 +2172,8 @@ fn export_text_file(app: tauri::AppHandle, token: String, text: String) -> Resul
     if granted.is_dir {
         return Err("Export destination must be a file, not a folder.".to_string());
     }
-    let app_data = resolved_app_data_dir(&app).ok();
-    write_export_text(&granted.path, &text, app_data.as_deref())
+    let app_data = resolved_app_data_dir(&app)?;
+    write_export_text(&granted.path, &text, Some(app_data.as_path()))
 }
 
 #[cfg(test)]
@@ -3521,6 +3504,17 @@ fn atomic_write_with_overwrite(
     data: &str,
     overwrite: bool,
 ) -> Result<(), String> {
+    atomic_write_with_hardening(path, data, overwrite, harden_private_file)
+}
+
+/// `atomic_write_with_overwrite` with the private-file policy injected, so a
+/// failed policy can be tested on every host.
+fn atomic_write_with_hardening(
+    path: &std::path::Path,
+    data: &str,
+    overwrite: bool,
+    harden: fn(&std::path::Path) -> Result<(), String>,
+) -> Result<(), String> {
     let tmp_path = make_temp_path(path, "atomic");
     let mut options = std::fs::OpenOptions::new();
     options.create_new(true).write(true);
@@ -3531,8 +3525,13 @@ fn atomic_write_with_overwrite(
     let mut tmp_file = options.open(&tmp_path).map_err(|e| e.to_string())?;
     // Vault, checkpoint, settings, and bookmark payloads must never inherit a
     // shared-volume DACL (M10). Fail closed: a private policy is part of the
-    // write, not an optional hardening step.
-    harden_private_file(&tmp_path)?;
+    // write, not an optional hardening step. A temp file that cannot be made
+    // private is removed rather than left behind.
+    if let Err(err) = harden(&tmp_path) {
+        drop(tmp_file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
     let write_result = tmp_file
         .write_all(data.as_bytes())
         .and_then(|()| tmp_file.sync_all());
@@ -4517,6 +4516,65 @@ mod tests {
         )
         .expect_err("normalization-equivalent names must collide");
         assert!(err.contains("collision"), "unexpected error: {}", err);
+    }
+
+    #[test]
+    fn reserved_app_file_names_list_the_real_bookmarks_backup() {
+        // The backup is written as `bookmarks.json.bak`; the old
+        // `bookmarks-backup.json` entry named a file that never exists.
+        assert!(RESERVED_APP_FILE_NAMES.contains(&"bookmarks.json.bak"));
+        assert!(!RESERVED_APP_FILE_NAMES.contains(&"bookmarks-backup.json"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_export_text_refuses_a_symlink_destination() {
+        use std::os::unix::fs::symlink;
+
+        let dir = scratch_dir("write-export-symlink-destination");
+        let target = dir.join("target.txt");
+        std::fs::write(&target, b"keep").unwrap();
+        let link = dir.join("export.txt");
+        symlink(&target, &link).unwrap();
+
+        let err = write_export_text(&link, "new", None)
+            .expect_err("an export through a symlink must be refused");
+        assert!(err.contains("symbolic link"), "{err}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_export_text_refuses_a_symlinked_parent_folder() {
+        use std::os::unix::fs::symlink;
+
+        let dir = scratch_dir("write-export-symlink-parent");
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = dir.join("linked");
+        symlink(&real, &link).unwrap();
+
+        let err = write_export_text(&link.join("export.txt"), "new", None)
+            .expect_err("an export into a symlinked folder must be refused");
+        assert!(err.contains("symbolic link"), "{err}");
+        assert!(!real.join("export.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_removes_its_temp_file_when_hardening_fails() {
+        let dir = scratch_dir("atomic-harden-fail");
+        let target = dir.join("state.json");
+        let err = atomic_write_with_hardening(&target, "{}", true, |_| {
+            Err("private policy refused".to_string())
+        })
+        .expect_err("a write whose private policy failed must not succeed");
+        assert_eq!(err, "private policy refused");
+        assert!(!target.exists());
+        let leftovers: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+        assert!(leftovers.is_empty(), "temp file left behind: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

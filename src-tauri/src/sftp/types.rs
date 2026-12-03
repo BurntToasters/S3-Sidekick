@@ -3,6 +3,8 @@
 //! Field names stay snake_case, like the S3 response types, so the hand-written
 //! webview interfaces read them the same way.
 
+use zeroize::Zeroize;
+
 /// One step of the SFTP connect flow. The webview drives the flow by calling
 /// `sftp_connect` and `sftp_connect_continue` until a `connected` step arrives.
 #[derive(serde::Serialize)]
@@ -122,4 +124,12 @@ pub(crate) struct SshPrivateKeyInfo {
     pub(crate) algorithm: String,
     pub(crate) encrypted: bool,
     pub(crate) file_name: String,
+}
+
+impl Drop for SshPrivateKeyInfo {
+    /// The key text is wiped when the value drops. The zeroize serde feature is
+    /// off, so this is written by hand.
+    fn drop(&mut self) {
+        self.key_text.zeroize();
+    }
 }

@@ -368,10 +368,13 @@ pub(super) async fn remove_backup_object(
             })?;
         request = request.if_match(etag);
     }
-    request
-        .send()
-        .await
-        .map_err(|err| format!("failed to remove backup '{}': {}", backup.backup_key, err))?;
+    request.send().await.map_err(|err| {
+        format!(
+            "failed to remove backup '{}': {}",
+            backup.backup_key,
+            redact_sensitive(&err.to_string())
+        )
+    })?;
     Ok(())
 }
 
@@ -380,6 +383,24 @@ pub(super) async fn remove_backup_object(
 /// delete; it takes the conditional unversioned path instead.
 pub(super) fn rollback_version_id(version_id: Option<&str>) -> Option<&str> {
     immutable_version_id(version_id)
+}
+
+/// A rollback removal of one object generation. An immutable version ID deletes
+/// that exact version and sends no `If-Match`: some providers reject a
+/// conditional header alongside `version_id` (L-02). Otherwise the delete is
+/// conditioned on the observed ETag.
+pub(super) fn rollback_delete_request(
+    client: &Client,
+    bucket: &str,
+    key: &str,
+    version_id: Option<&str>,
+    etag: &str,
+) -> aws_sdk_s3::operation::delete_object::builders::DeleteObjectFluentBuilder {
+    let request = client.delete_object().bucket(bucket).key(key);
+    match rollback_version_id(version_id) {
+        Some(version_id) => request.version_id(version_id),
+        None => request.if_match(etag),
+    }
 }
 
 /// MinIO E2E entry points for the private copy and rollback internals.
@@ -491,14 +512,15 @@ pub(super) async fn rollback_prefix_copy_unbounded(
 
         if let Some(version_id) = rollback_version_id(replacement.destination_version_id.as_deref())
         {
-            let result = client
-                .delete_object()
-                .bucket(bucket)
-                .key(&backup.destination_key)
-                .version_id(version_id)
-                .if_match(&replacement.destination_etag)
-                .send()
-                .await;
+            let result = rollback_delete_request(
+                client,
+                bucket,
+                &backup.destination_key,
+                Some(version_id),
+                &replacement.destination_etag,
+            )
+            .send()
+            .await;
             if let Err(err) = result {
                 failures.push(format!(
                     "could not remove transaction version '{}' of '{}': {}; retained backup '{}'",
@@ -699,14 +721,13 @@ pub(super) async fn rollback_prefix_copy_unbounded(
                 continue;
             }
         }
-        let mut request = client
-            .delete_object()
-            .bucket(bucket)
-            .key(&receipt.destination_key)
-            .if_match(&receipt.destination_etag);
-        if let Some(version_id) = version_id {
-            request = request.version_id(version_id);
-        }
+        let request = rollback_delete_request(
+            client,
+            bucket,
+            &receipt.destination_key,
+            version_id,
+            &receipt.destination_etag,
+        );
         if let Err(err) = request.send().await {
             failures.push(format!(
                 "could not conditionally remove newly created destination '{}': {}",
@@ -734,4 +755,48 @@ pub(super) async fn rollback_prefix_copy(
     provider: StorageProviderKind,
 ) -> Vec<String> {
     rollback_prefix_copy_unbounded(client, bucket, created_destinations, backups, provider).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aws_sdk_s3::config::Region;
+
+    fn offline_client() -> Client {
+        Client::from_conf(
+            aws_sdk_s3::Config::builder()
+                .behavior_version_latest()
+                .region(Region::new("us-east-1"))
+                .build(),
+        )
+    }
+
+    /// The (version_id, if_match) pair the delete request would send.
+    fn sent_conditions(
+        request: &aws_sdk_s3::operation::delete_object::builders::DeleteObjectFluentBuilder,
+    ) -> (Option<String>, Option<String>) {
+        let input = request.as_input();
+        (input.get_version_id().clone(), input.get_if_match().clone())
+    }
+
+    #[test]
+    fn immutable_version_delete_sends_no_if_match() {
+        // Some providers reject If-Match alongside version_id (L-02).
+        let client = offline_client();
+        let request = rollback_delete_request(&client, "b", "k", Some("v1"), "etag-1");
+        assert_eq!(sent_conditions(&request), (Some("v1".to_string()), None));
+    }
+
+    #[test]
+    fn unversioned_and_null_deletes_are_conditioned_on_the_etag() {
+        let client = offline_client();
+        for version in [None, Some("null"), Some("NULL"), Some("  ")] {
+            let request = rollback_delete_request(&client, "b", "k", version, "etag-1");
+            assert_eq!(
+                sent_conditions(&request),
+                (None, Some("etag-1".to_string())),
+                "version {version:?} must delete conditionally on the ETag"
+            );
+        }
+    }
 }

@@ -724,3 +724,66 @@ function target(protocol: "s3" | "sftp") {
     protocol,
   };
 }
+
+describe("SFTP late conflict and activity wording (audit H-13, M-29)", () => {
+  it("asks before replacing without copying permissions when a late conflict is the overwrite", async () => {
+    // The existence probe sees nothing, so the create-only upload finds the file.
+    mockInvoke.mockImplementation(async (cmd, payload) => {
+      if (cmd === "load_transfer_manifest") return EMPTY_HYDRATION;
+      if (cmd === "transfer_checkpoint_gc") return 0;
+      if (cmd === "sftp_exists") return false;
+      if (cmd === "sftp_create_dir") return null;
+      if (cmd === "sftp_upload") {
+        const args = payload as Record<string, unknown>;
+        if (args.overwrite !== true) {
+          throw new Error("Remote path already exists: /docs/f.txt");
+        }
+        if (args.allowModeChange !== true) throw new Error(MODE_REFUSAL);
+        return { bytes_written: 2048, warning: null };
+      }
+      if (cmd === "save_transfer_manifest") return null;
+      return undefined;
+    });
+    answerPrompts({ "Transfer conflict": true, [MODE_PROMPT_TITLE]: true });
+    const { transfers } = await loadModules();
+    await transfers.initTransferQueueUI();
+    transfers.enqueuePaths(
+      [{ path: "/local/f.txt", token: "upload-token-f", size: 2048 }],
+      "docs/",
+      target("sftp"),
+    );
+    await vi.waitFor(() => expect(argsFor("sftp_upload")).toHaveLength(3));
+
+    expect(mockShowConfirm).toHaveBeenCalledWith(
+      MODE_PROMPT_TITLE,
+      expect.stringContaining("docs/f.txt"),
+      expect.any(Object),
+    );
+    const [probe, refused, accepted] = argsFor("sftp_upload");
+    expect(probe).toMatchObject({ overwrite: false });
+    expect(refused).toMatchObject({ overwrite: true });
+    expect(refused).not.toHaveProperty("allowModeChange");
+    expect(accepted).toMatchObject({ overwrite: true, allowModeChange: true });
+    await vi.waitFor(() => expect(activityText()).toContain("Uploaded"));
+  });
+
+  it("names an SFTP download by its remote path, without the host", async () => {
+    const { transfers } = await loadModules();
+    await transfers.initTransferQueueUI();
+    transfers.enqueueDownloads(
+      [
+        {
+          bucket: "files.example.test",
+          key: "bundle/a.txt",
+          destination: "/Users/demo/Downloads/a.txt",
+          destinationToken: "sftp-download-grant",
+        },
+      ],
+      target("sftp"),
+    );
+    await vi.waitFor(() => expect(activityText()).toContain("Downloaded"));
+
+    expect(activityText()).toContain("/bundle/a.txt");
+    expect(activityText()).not.toContain("files.example.test/");
+  });
+});

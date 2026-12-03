@@ -39,7 +39,13 @@ import {
   runWindowsBuild,
   windowsBuildCommand,
 } from "./tauri-windows-build.js";
-import { stripLicensePaths } from "./generate-cargo-licenses.js";
+import { spawnSync } from "node:child_process";
+import { commandLine } from "./with-source-date-epoch.mjs";
+import {
+  OWN_PACKAGE_LICENSE,
+  applyOwnPackageLicense,
+  stripLicensePaths,
+} from "./generate-cargo-licenses.js";
 
 const packageJson = JSON.parse(
   fs.readFileSync(path.join(process.cwd(), "package.json"), "utf8"),
@@ -561,7 +567,7 @@ test("updater signing binds signatures to the package version", () => {
   assert.throws(() => signerArgs("/tmp/app.tar.gz", ""), /app version/);
 
   const directory = fs.mkdtempSync(
-    path.join(process.cwd(), ".tmp-updater-version-"),
+    path.join(os.tmpdir(), "s3sk-updater-version-"),
   );
   try {
     const packageJsonFile = path.join(directory, "package.json");
@@ -656,6 +662,163 @@ test("license feeds omit build-host path and licenseFile", () => {
       },
     },
   );
+});
+
+test("npm license feed keeps the app's own entry with the app license", () => {
+  const licenses = {
+    "s3-sidekick@0.13.0": { licenses: "UNLICENSED", private: true },
+    "left-pad@1.0.0": { licenses: "MIT" },
+  };
+  const rewritten = applyOwnPackageLicense(licenses, {
+    ownPackagePrefix: "s3-sidekick@",
+  });
+  assert.deepEqual(rewritten, {
+    "s3-sidekick@0.13.0": { licenses: OWN_PACKAGE_LICENSE, private: true },
+    "left-pad@1.0.0": { licenses: "MIT" },
+  });
+  const cargoToml = fs.readFileSync(
+    path.join(process.cwd(), "src-tauri", "Cargo.toml"),
+    "utf8",
+  );
+  assert.equal(
+    cargoToml.match(/^license\s*=\s*"([^"]+)"/m)?.[1],
+    OWN_PACKAGE_LICENSE,
+  );
+});
+
+test("desktop and AppStream metadata advertise SFTP", () => {
+  const root = process.cwd();
+  const desktop = fs.readFileSync(
+    path.join(root, "run.rosie.s3-sidekick.desktop"),
+    "utf8",
+  );
+  const keywords = desktop.match(/^Keywords=(.*)$/m)?.[1] ?? "";
+  assert.ok(
+    keywords.split(";").includes("SFTP"),
+    "desktop Keywords lists SFTP",
+  );
+  assert.match(desktop, /^Comment=.*SFTP/m);
+  const metainfo = fs.readFileSync(
+    path.join(root, "run.rosie.s3-sidekick.metainfo.xml"),
+    "utf8",
+  );
+  assert.match(metainfo, /<component type="desktop-application">/);
+  assert.match(metainfo, /<summary>[^<]*SFTP[^<]*<\/summary>/);
+  assert.match(metainfo, /<description>\s*<p>[^<]*SFTP[^<]*<\/p>/);
+});
+
+test("source-date-epoch wrapper reports spawn failures and quotes Windows command lines", () => {
+  const wrapper = path.join(
+    process.cwd(),
+    "scripts",
+    "with-source-date-epoch.mjs",
+  );
+  const missing = spawnSync(
+    process.execPath,
+    [wrapper, "s3-sidekick-no-such-command"],
+    {
+      cwd: process.cwd(),
+      encoding: "utf8",
+      env: { ...process.env, SOURCE_DATE_EPOCH: "1700000000" },
+    },
+  );
+  assert.notEqual(missing.status, 0);
+  assert.match(missing.stderr, /s3-sidekick-no-such-command/);
+
+  assert.equal(
+    commandLine("dotenv", [
+      "-e",
+      ".env",
+      "--",
+      "node",
+      "scripts/flatpak-bundle.js",
+    ]),
+    "dotenv -e .env -- node scripts/flatpak-bundle.js",
+  );
+  assert.equal(
+    commandLine("C:\\Program Files\\nodejs\\npx.cmd", ["--no-install", "a b"]),
+    '"C:\\Program Files\\nodejs\\npx.cmd" --no-install "a b"',
+  );
+  assert.throws(() => commandLine("dotenv", ["a&calc"]), /metacharacter/);
+});
+
+test("vi setup refuses to reset a checkout with local changes", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "s3-sidekick-vi-"));
+  try {
+    fs.mkdirSync(path.join(directory, "scripts"));
+    fs.writeFileSync(
+      path.join(directory, "package.json"),
+      '{"type":"module"}\n',
+    );
+    for (const file of ["vi.js", "require-clean-tree.mjs"]) {
+      fs.copyFileSync(
+        path.join(process.cwd(), "scripts", file),
+        path.join(directory, "scripts", file),
+      );
+    }
+    assert.equal(
+      spawnSync("git", ["init", "--quiet"], { cwd: directory }).status,
+      0,
+    );
+    fs.writeFileSync(path.join(directory, "work.txt"), "uncommitted\n");
+
+    const run = spawnSync(process.execPath, ["scripts/vi.js"], {
+      cwd: directory,
+      encoding: "utf8",
+      env: { ...process.env, ALLOW_DISCARD_LOCAL_CHANGES: "" },
+    });
+    assert.notEqual(run.status, 0);
+    assert.match(run.stderr, /require-clean-tree/);
+    assert.equal(
+      fs.readFileSync(path.join(directory, "work.txt"), "utf8"),
+      "uncommitted\n",
+    );
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("release warning describes cleanup as stash-and-fast-forward, not destructive", () => {
+  const warning = spawnSync(
+    process.execPath,
+    [path.join(process.cwd(), "scripts", "release-warning.js")],
+    { encoding: "utf8" },
+  );
+  assert.equal(warning.status, 0);
+  assert.doesNotMatch(warning.stderr, /DESTRUCTIVE|will be lost/);
+  assert.match(warning.stderr, /stash/);
+  assert.match(warning.stderr, /ALLOW_RELEASE_CLEANUP_STASH=1/);
+});
+
+test("CI workflow coverage job, cache, branches, and SDK comment stay accurate", () => {
+  const root = process.cwd();
+  const ci = fs.readFileSync(
+    path.join(root, ".github", "workflows", "ci.yml"),
+    "utf8",
+  );
+  const jobBody = (name) =>
+    ci.match(
+      new RegExp(`^  ${name}:\\n([\\s\\S]*?)(?=^  \\S|(?![\\s\\S]))`, "m"),
+    )?.[0] ?? "";
+
+  const coverage = jobBody("rust-coverage");
+  assert.ok(coverage, "rust-coverage job exists");
+  assert.doesNotMatch(coverage, /name: Rust coverage \(report only\)/);
+  assert.match(coverage, /--fail-under-lines 40/);
+  assert.match(coverage, /Swatinem\/rust-cache@/);
+
+  assert.match(ci, /^  pull_request:[\s\S]*?branches: \[[^\]]*"next-\*"/m);
+
+  const manifest = fs.readFileSync(
+    path.join(root, "run.rosie.s3-sidekick.yml"),
+    "utf8",
+  );
+  const sdk = manifest.match(/^runtime-version: "(\d+)"/m)?.[1];
+  assert.ok(sdk, "Flatpak manifest pins runtime-version");
+  const cited = jobBody("flatpak-smoke").match(
+    /\b(\d+)\s+(?:#\s*)?SDK no longer ships/,
+  )?.[1];
+  assert.equal(cited, sdk, "flatpak-smoke comment cites the pinned SDK");
 });
 
 test("development config cannot use the production updater feed", () => {

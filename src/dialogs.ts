@@ -219,8 +219,6 @@ function present(
     // to reach it, and the focus trap below already includes it.
     el.reveal.tabIndex = 0;
     if (isPassword) {
-      // The accessible name stays constant; the pressed state carries the
-      // revealed/hidden status so screen readers do not hear two labels.
       el.reveal.textContent = "Show";
       el.reveal.setAttribute("aria-label", "Show password");
       el.reveal.setAttribute("aria-pressed", "false");
@@ -338,6 +336,13 @@ function present(
     function onReveal() {
       const showing = el.input.type === "text";
       el.input.type = showing ? "password" : "text";
+      // The accessible name carries the same verb as the visible text, so a
+      // voice user hears the words they see.
+      el.reveal.textContent = showing ? "Show" : "Hide";
+      el.reveal.setAttribute(
+        "aria-label",
+        showing ? "Show password" : "Hide password",
+      );
       el.reveal.setAttribute("aria-pressed", String(!showing));
       el.input.focus();
     }

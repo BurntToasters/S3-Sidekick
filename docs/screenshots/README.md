@@ -1,7 +1,7 @@
 # AppStream screenshots
 
-Capture version: 0.13.0-beta.2
-Captured: 2026-11-16
+Capture version: 0.13.0
+Captured: 2026-12-03
 
 | File                 | Viewport | Source state                     |
 | -------------------- | -------- | -------------------------------- |

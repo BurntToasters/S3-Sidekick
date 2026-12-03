@@ -4,13 +4,24 @@
 //! text is read here, checked by `inspect_private_key`, and handed to the
 //! connect command, so the connect step never reads a second file.
 
+use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use zeroize::Zeroizing;
 
 use super::types::SshPrivateKeyInfo;
+use crate::path_authority::metadata_is_link_or_reparse;
 use crate::security;
+
+/// The UTF-8 byte order mark some editors write at the start of a key file.
+const BYTE_ORDER_MARK: char = '\u{feff}';
+
+/// `text` without a leading byte order mark. Other text is returned unchanged.
+pub(crate) fn strip_byte_order_mark(text: &str) -> &str {
+    text.strip_prefix(BYTE_ORDER_MARK).unwrap_or(text)
+}
 
 /// Largest private key file accepted. Real keys are a few kilobytes.
 pub(crate) const MAX_PRIVATE_KEY_BYTES: usize = 16 * 1024;
@@ -79,6 +90,28 @@ pub(crate) fn inspect_private_key(text: &str) -> Result<(String, bool), String> 
     Err(UNSUPPORTED_KEY_FORMAT_MESSAGE.to_string())
 }
 
+/// Open a granted key file for reading.
+///
+/// Opened without following a final symlink and without blocking on a FIFO,
+/// so a path swapped after the checks cannot hang the reader. The caller still
+/// checks what was opened. On Windows the open does not follow a reparse point.
+fn open_key_file(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(crate::path_authority::no_follow_open_flag() | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    options.open(path)
+}
+
 /// Read one granted private key file and return its metadata.
 ///
 /// Refuses symlinks, non-regular files, files over [`MAX_PRIVATE_KEY_BYTES`],
@@ -100,11 +133,14 @@ pub(crate) fn read_private_key_file(path: &Path) -> Result<SshPrivateKeyInfo, St
     if before.len() > MAX_PRIVATE_KEY_BYTES as u64 {
         return Err(KEY_TOO_LARGE_MESSAGE.to_string());
     }
-    let file = std::fs::File::open(path)
-        .map_err(|_| "The selected key file could not be read.".to_string())?;
+    let file =
+        open_key_file(path).map_err(|_| "The selected key file could not be read.".to_string())?;
     let opened = file
         .metadata()
         .map_err(|_| "The selected key file could not be read.".to_string())?;
+    if metadata_is_link_or_reparse(&opened) {
+        return Err("The selected key is a symbolic link. Select the key file itself.".to_string());
+    }
     if !opened.is_file() {
         return Err("The selected key is not a regular file.".to_string());
     }
@@ -119,18 +155,20 @@ pub(crate) fn read_private_key_file(path: &Path) -> Result<SshPrivateKeyInfo, St
             );
         }
     }
-    let mut bytes = Vec::new();
+    // Wiped on drop, on every path out of this function.
+    let mut bytes = Zeroizing::new(Vec::new());
     file.take(MAX_PRIVATE_KEY_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| "The selected key file could not be read.".to_string())?;
     if bytes.len() > MAX_PRIVATE_KEY_BYTES {
         return Err(KEY_TOO_LARGE_MESSAGE.to_string());
     }
-    let text = String::from_utf8(bytes)
+    let decoded = std::str::from_utf8(&bytes)
         .map_err(|_| "The selected key is not a UTF-8 text file.".to_string())?;
-    let (algorithm, encrypted) = inspect_private_key(&text)?;
+    let mut key_text = Zeroizing::new(strip_byte_order_mark(decoded).to_owned());
+    let (algorithm, encrypted) = inspect_private_key(&key_text)?;
     Ok(SshPrivateKeyInfo {
-        key_text: text,
+        key_text: std::mem::take(&mut *key_text),
         algorithm,
         encrypted,
         file_name,
@@ -170,7 +208,10 @@ pub(crate) async fn pick_ssh_private_key(
     let path = file
         .into_path()
         .map_err(|_| "The selected key is not a local file.".to_string())?;
-    read_private_key_file(&path).map(Some)
+    // The read can block on a FIFO or a slow mount, so it stays off the async runtime.
+    security::run_blocking(move || read_private_key_file(&path))
+        .await
+        .map(Some)
 }
 
 fn is_supported_algorithm(algorithm: &str) -> bool {
@@ -681,6 +722,63 @@ LteiRWwXABXTzJM8n+MBzAv/TNXUAokXAA==
             read_private_key_file(&path).err(),
             Some(PPK_MESSAGE.to_string())
         );
+        std::fs::remove_dir_all(&dir).expect("remove scratch dir");
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_not_part_of_the_returned_key_text() {
+        let dir = scratch_dir("bom");
+        let path = dir.join("bom-key");
+        std::fs::write(&path, format!("\u{feff}{ED25519_PLAIN}")).expect("write key");
+        let info = read_private_key_file(&path).expect("a key with a byte order mark is accepted");
+        assert!(info
+            .key_text
+            .starts_with("-----BEGIN OPENSSH PRIVATE KEY-----"));
+        assert_eq!(info.algorithm, "ssh-ed25519");
+        std::fs::remove_dir_all(&dir).expect("remove scratch dir");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opening_a_fifo_for_a_key_does_not_wait_for_a_writer() {
+        let dir = scratch_dir("fifo-open");
+        let fifo = dir.join("pipe-key");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(made.success(), "mkfifo must create the fixture");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let opened_path = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(open_key_file(&opened_path).is_ok());
+        });
+        let opened = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("opening a FIFO must not block");
+        assert!(opened, "the FIFO opens, and is then refused as not a file");
+        std::fs::remove_dir_all(&dir).expect("remove scratch dir");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_granted_as_a_key_is_refused_without_blocking() {
+        let dir = scratch_dir("fifo-read");
+        let fifo = dir.join("pipe-key");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(made.success(), "mkfifo must create the fixture");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_private_key_file(&path).is_err());
+        });
+        let refused = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("reading a FIFO must not block");
+        assert!(refused);
         std::fs::remove_dir_all(&dir).expect("remove scratch dir");
     }
 }

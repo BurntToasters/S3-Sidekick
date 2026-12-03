@@ -337,7 +337,11 @@ const OBJECT_ACTIONS: readonly ObjectAction[] = [
     label: "Rename",
     icon: "pencil",
     group: "transfer",
-    shortcut: shortcutLabelFor("Rename selected item"),
+    // A getter, so the chord is read when a menu or palette entry is built,
+    // after the platform is known. A value read at import would freeze it.
+    get shortcut() {
+      return shortcutLabelFor("Rename selected item");
+    },
     keywords: ["move", "name"],
     isAvailable: (context) => context.total === 1 && !context.listingLoading,
     disabledReason: lossyReason,
@@ -405,7 +409,9 @@ const OBJECT_ACTIONS: readonly ObjectAction[] = [
     icon: "trash-2",
     group: "danger",
     danger: true,
-    shortcut: shortcutLabelFor("Delete selected items"),
+    get shortcut() {
+      return shortcutLabelFor("Delete selected items");
+    },
     keywords: ["trash", "remove"],
     isAvailable: (context) => context.total > 0 && !context.listingLoading,
     disabledReason: lossyReason,
@@ -436,9 +442,11 @@ const BAR_BUTTON_BY_ACTION: Readonly<Record<string, string>> = {
   "copy-move": "batch-copy-move",
   rename: "batch-rename",
   "copy-url": "batch-copy-urls",
-  delete: "batch-delete",
   "deselect-all": "batch-deselect",
 };
+
+/** Delete has its own bar sync: its enabled state and title come from the registry too. */
+const BAR_DELETE_BUTTON_ID = "batch-delete";
 
 /**
  * Syncs the selection bar's labels and visibility from the registry. Called
@@ -447,17 +455,24 @@ const BAR_BUTTON_BY_ACTION: Readonly<Record<string, string>> = {
  */
 export function syncSelectionBar(): void {
   const actions = document.getElementById("batch-toolbar-actions");
-  if (!actions || actions.hidden) return;
   const context = currentActionContext();
-  if (context.total === 0) return;
+  // Delete follows the selection even while the bar is hidden: a run that
+  // ends with an empty selection must not leave Delete disabled behind it.
+  syncDeleteButton(context);
+  if (!actions || actions.hidden || context.total === 0) return;
 
   for (const [id, buttonId] of Object.entries(BAR_BUTTON_BY_ACTION)) {
     const entry = getObjectAction(id);
-    const button = document.getElementById(buttonId);
+    const button = document.getElementById(
+      buttonId,
+    ) as HTMLButtonElement | null;
     if (!entry || !button) continue;
     const text = resolveActionLabel(entry, context);
     const label = button.querySelector<HTMLElement>(".batch-toolbar__label");
     if (label) label.textContent = text;
+    // Only Copy/move has no other writer of its tooltip. browser.ts owns the
+    // titles of the other bar buttons (Download's folder hint, for example).
+    if (id === "copy-move") setBarLabel(button, text);
   }
 
   const renameButton = document.getElementById(
@@ -473,6 +488,66 @@ export function syncSelectionBar(): void {
 
 const BAR_TITLE_KEY = "registryTitle";
 const BAR_DISABLED_KEY = "registryDisabled";
+
+/**
+ * Keeps a bar button's accessible name and tooltip equal to its visible label.
+ * While a registry reason holds the tooltip, the label becomes the restored one.
+ */
+function setBarLabel(button: HTMLButtonElement, text: string): void {
+  button.setAttribute("aria-label", text);
+  if (button.dataset[BAR_DISABLED_KEY] === "true") {
+    button.dataset[BAR_TITLE_KEY] = text;
+  } else {
+    button.title = text;
+  }
+}
+
+/** Set on Delete while the registry, not browser.ts, holds its enabled state. */
+const DELETE_OWNED_KEY = "registryOwned";
+
+/**
+ * Delete's bar state. The registry holds Delete disabled with its reason for a
+ * name_lossy selection. Otherwise browser.ts renders Delete's enabled state and
+ * tooltip, and this only steps in to hand back a state it took over, such as
+ * after a run it blocked. While a run is in flight, setDeleteOperationBusy
+ * owns the button.
+ */
+function syncDeleteButton(context: ObjectActionContext): void {
+  const entry = getObjectAction("delete");
+  const button = document.getElementById(
+    BAR_DELETE_BUTTON_ID,
+  ) as HTMLButtonElement | null;
+  if (!entry || !button || context.deleteInFlight) return;
+  const text = resolveActionLabel(entry, context);
+  const label = button.querySelector<HTMLElement>(".batch-toolbar__label");
+  if (label) label.textContent = text;
+  const reason = entry.disabledReason?.(context) ?? null;
+  if (reason === null && button.dataset[DELETE_OWNED_KEY] !== "true") return;
+  if (reason === null) {
+    delete button.dataset[DELETE_OWNED_KEY];
+  } else {
+    button.dataset[DELETE_OWNED_KEY] = "true";
+  }
+  button.disabled = reason !== null || context.total === 0;
+  button.title =
+    reason ??
+    (context.total > 0
+      ? `Delete ${plural(context.total, "selected item")}`
+      : "Select items to delete");
+  button.setAttribute("aria-label", text);
+}
+
+/**
+ * Hands Delete back to the registry when a run ends. The run disabled the
+ * button itself, so the registry now owns the idle state until browser.ts
+ * renders again.
+ */
+export function restoreBarDeleteAfterRun(): void {
+  const button = document.getElementById(BAR_DELETE_BUTTON_ID);
+  if (!button) return;
+  button.dataset[DELETE_OWNED_KEY] = "true";
+  syncSelectionBar();
+}
 
 /**
  * Disables a bar button for a registry reason and restores it when the reason
@@ -588,7 +663,7 @@ export function openShareLinkDialog(): void {
   const title = document.createElement("div");
   title.id = "share-link-title";
   title.className = "dialog-box__title";
-  title.textContent = "Share link\u2026";
+  title.textContent = "Share link";
   box.appendChild(title);
 
   const message = document.createElement("p");

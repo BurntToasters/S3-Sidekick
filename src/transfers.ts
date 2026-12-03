@@ -8,6 +8,7 @@ import {
   sftpPathFromKey,
 } from "./sftp.ts";
 import { reportSftpCleanupWarning } from "./sftp-commands.ts";
+import { displayLocation } from "./protocol-labels.ts";
 import { reportSftpConnectionLost } from "./sftp-move.ts";
 import {
   pickDownloadDirectory,
@@ -198,6 +199,11 @@ export interface TransferItem {
    * not turn that expected error into a failure.
    */
   pauseCancelInFlight?: boolean;
+  /**
+   * The row is waiting on a prompt the user has not answered. Transient: the
+   * manifest does not persist it.
+   */
+  awaitingPrompt?: boolean;
 }
 
 export interface DownloadQueueEntry {
@@ -1053,23 +1059,20 @@ function parkRowsForReplacedSession(newConnectionId: string): void {
   for (const item of queue) {
     if (item.status !== "queued" && item.status !== "uploading") continue;
     if (!item.connectionId || item.connectionId === newConnectionId) continue;
+    if (item.paused) {
+      // A user pause stays a user pause, and a row a disconnect already parked
+      // is released by the reconnect. Neither is re-parked or re-messaged. A
+      // paused attempt still running on the old session must stop there.
+      if (item.status === "uploading") cancelOnOldSession(item);
+      continue;
+    }
     if (item.status === "uploading") {
       // pause() only flips the local flag and sets pauseCancelInFlight. The
       // old backend command keeps running until it is told to stop, and a
       // late markDone/markFailed would then land on a row that belongs to a
       // new session. Cancel first, against the OLD connection id.
       pause(item);
-      const oldConnectionId = item.connectionId;
-      const transferId = item.id;
-      void invoke("cancel_transfer", {
-        connectionId: oldConnectionId,
-        transferId,
-      }).catch((err) => {
-        logActivity(
-          `Cancelling replaced-session transfer ${transferId}: ${normalizeError(err)}`,
-          "warning",
-        );
-      });
+      cancelOnOldSession(item);
     }
     park(item, "session-replaced");
     item.paused = true;
@@ -1083,6 +1086,21 @@ function parkRowsForReplacedSession(newConnectionId: string): void {
     logActivity(message, "warning");
     showToast(message, { type: "warning", duration: 0 });
   }
+}
+
+/** Stop a running attempt on the session it was started against. */
+function cancelOnOldSession(item: TransferItem): void {
+  if (!item.connectionId) return;
+  const transferId = item.id;
+  void invoke("cancel_transfer", {
+    connectionId: item.connectionId,
+    transferId,
+  }).catch((err) => {
+    logActivity(
+      `Cancelling replaced-session transfer ${transferId}: ${normalizeError(err)}`,
+      "warning",
+    );
+  });
 }
 
 /// A refused scratch discard for a path that was never registered means there
@@ -2305,6 +2323,10 @@ let resumeAfterConnectInFlight: Promise<void> | null = null;
 let legacyBindingPromptedConnectionId: string | null = null;
 
 export function resumeRecoveredTransfersAfterConnect(): Promise<void> {
+  // disconnect() raises the gate before it closes the session and leaves it up
+  // until this reconnect. A session that ended that way was not replaced by a
+  // live one, so the next connection is not a replacement.
+  if (state.transfersHeldForDisconnect) lastActiveConnectionId = null;
   // A new session replaced the one active transfers were using. Park those
   // rows before releasing the disconnect gate so they cannot fail against a
   // session that no longer exists.
@@ -2497,6 +2519,11 @@ function handleQueueOnline(): void {
   );
 }
 
+/** Mirrors the overflow menu's open state for assistive technology (L-25). */
+function setTransferMoreExpanded(button: HTMLElement, expanded: boolean): void {
+  button.setAttribute("aria-expanded", String(expanded));
+}
+
 function handleTransferMoreClick(event: Event): void {
   const btn = event.currentTarget as HTMLElement;
   const rect = btn.getBoundingClientRect();
@@ -2521,7 +2548,12 @@ function handleTransferMoreClick(event: Event): void {
       else if (action === "clear-completed") clearCompletedTransfers();
       else if (action === "clear-failed") void clearFailedTransfers();
     },
+    // Every close path (action, Escape, outside click, scroll, lock) reports
+    // here, so the state cannot stay "expanded" after the menu is gone.
+    () => setTransferMoreExpanded(btn, false),
   );
+  // Set after showContextMenu, which dismisses any previous menu first.
+  setTransferMoreExpanded(btn, true);
 }
 
 export function initTransferQueueUI(): Promise<void> {
@@ -2678,9 +2710,11 @@ function pauseAllTransfers(): void {
 function resumeAllTransfers(): void {
   queuePaused = false;
   for (const item of queue) {
-    if (item.paused) {
+    // A row whose pause cancel has not landed stays cancelling: resume() keeps
+    // pauseCancelInFlight, and the settling cancel requeues it (same order as
+    // togglePauseTransferItem).
+    if (item.paused && resume(item)) {
       reassignTransferId(item);
-      resume(item);
     }
   }
   queueRender();
@@ -2742,15 +2776,24 @@ function operationLabel(item: TransferItem): string {
 
 /** The row's source and destination, for activity entries. */
 function describeTransfer(item: TransferItem): string {
+  // An SFTP location is a remote path; the host is the session, not part of it.
+  const location = (bucket: string, key: string): string =>
+    displayLocation(transferProtocolOf(item), bucket, key);
   if (item.operation === "download") {
-    return `${item.bucket}/${item.key} to ${item.destination ?? item.fileName}`;
+    return `${location(item.bucket, item.key)} to ${item.destination ?? item.fileName}`;
   }
   if (item.operation === "copy" || item.operation === "move") {
-    const from = `${item.sourceBucket ?? item.bucket}/${item.sourceKey ?? item.sourcePrefix ?? item.key}`;
-    const to = `${item.destinationBucket ?? item.bucket}/${item.destinationKey ?? item.destinationPrefix ?? ""}`;
+    const from = location(
+      item.sourceBucket ?? item.bucket,
+      item.sourceKey ?? item.sourcePrefix ?? item.key,
+    );
+    const to = location(
+      item.destinationBucket ?? item.bucket,
+      item.destinationKey ?? item.destinationPrefix ?? "",
+    );
     return `${from} to ${to}`;
   }
-  return `${item.fileName} to ${item.bucket}/${item.key}`;
+  return `${item.fileName} to ${location(item.bucket, item.key)}`;
 }
 
 /** Why a queued or paused row is not moving, shown in its status text. */
@@ -3113,6 +3156,12 @@ function prioritizeAvailability(): {
   if (index < 0) {
     return { disabled: true, disabledReason: "The selected transfer is gone." };
   }
+  if (queue[index].status !== "queued") {
+    return {
+      disabled: true,
+      disabledReason: "Only queued transfers can move to the front.",
+    };
+  }
   if (index === 0) {
     return {
       disabled: true,
@@ -3126,10 +3175,23 @@ export function prioritizeSelectedTransfer(): void {
   if (selectedTransferId == null) return;
   const index = queue.findIndex((item) => item.id === selectedTransferId);
   if (index <= 0) return;
+  // Only waiting rows can jump the line; a running, finished or failed row stays put.
+  if (queue[index].status !== "queued") return;
   const [row] = queue.splice(index, 1);
   queue.unshift(row);
   queueRender();
   writeQueueManifest();
+}
+
+/**
+ * Running transfers that count as user activity for auto-lock. A row waiting
+ * on a prompt the user has not answered is excluded: it cannot finish until
+ * the user answers, so counting it would keep auto-lock from ever firing.
+ */
+export function autoLockActivityTransferCount(): number {
+  return queue.filter(
+    (item) => item.status === "uploading" && item.awaitingPrompt !== true,
+  ).length;
 }
 
 export function setTransferCompleteHandler(
@@ -3716,7 +3778,13 @@ async function processQueue(): Promise<void> {
         ) {
           // Interrupted by disconnect or a live session replacement: park it
           // for the next connection instead of failing every queued item.
-          park(item, queueParkReason(item) ?? "session-replaced");
+          // A user pause keeps its own message; only an unpaused row takes a hold message.
+          park(
+            item,
+            item.paused
+              ? undefined
+              : (queueParkReason(item) ?? "session-replaced"),
+          );
           if (SESSION_REPLACEMENT_PATTERN.test(errorText)) {
             item.paused = true;
             item.pauseCancelInFlight = false;
@@ -3883,7 +3951,12 @@ async function runItemWithRetry(item: TransferItem): Promise<boolean> {
           ? (unguardedAuthorizationKey(item, connectionId) ?? undefined)
           : undefined;
         try {
-          await executeTransfer(item, attempt, outcome.overwrite, connectionId);
+          await executeWithModeCopyConfirmation(
+            item,
+            attempt,
+            outcome.overwrite,
+            connectionId,
+          );
         } catch (err) {
           if (isSftpCreateOnlyRefusal(item, outcome.overwrite, err)) {
             // The target appeared after the existence check. Ask as a conflict.
@@ -3892,28 +3965,15 @@ async function runItemWithRetry(item: TransferItem): Promise<boolean> {
               connectionId,
               attempt,
             );
-          } else if (
-            outcome.overwrite &&
-            isSftpTransfer(item) &&
-            item.operation === "upload" &&
-            isSftpModeCopyRefused(normalizeError(err))
-          ) {
-            // The server cannot copy the old permissions. Keep the file unless the user agrees.
-            // An upload that started before the user agreed carried no flag;
-            // the earlier consent covers it, and the helper returns at once.
-            const agreed = await withConflictPromptLock(() =>
-              confirmModeChangeReplace(item, connectionId),
-            );
-            ensureTransferActive(item);
-            if (!agreed) throw err;
-            await executeTransfer(item, attempt, true, connectionId);
           } else {
             // The backend refused a create-only write it cannot guard (e.g. a
             // large object inside a prefix copy). Ask, then write unguarded.
+            // (A refused permission copy is an overwrite and was already
+            // handled by executeWithModeCopyConfirmation, so it rethrows here.)
             if (outcome.overwrite || !isCreateOnlyUnsupportedError(err)) {
               throw err;
             }
-            const authorized = await withConflictPromptLock(() =>
+            const authorized = await promptForRow(item, () =>
               confirmUnguardedTransferWrite(item, connectionId),
             );
             ensureTransferActive(item);
@@ -4414,8 +4474,43 @@ async function resolveLateSftpConflict(
   item.overwrite = true;
   item.overwriteScope =
     unguardedAuthorizationKey(item, connectionId) ?? undefined;
-  await executeTransfer(item, attempt, true, connectionId);
+  await executeWithModeCopyConfirmation(item, attempt, true, connectionId);
   return { overwrite: true };
+}
+
+/**
+ * Runs a write for a conflict decision. An overwrite the server cannot do
+ * without copying the old file's permissions asks first, and a yes retries
+ * with the flag. Both the up-front and the late conflict paths run through
+ * here so the prompt is never skipped.
+ */
+async function executeWithModeCopyConfirmation(
+  item: TransferItem,
+  attempt: number,
+  overwrite: boolean,
+  connectionId: string,
+): Promise<void> {
+  try {
+    await executeTransfer(item, attempt, overwrite, connectionId);
+  } catch (err) {
+    if (
+      !overwrite ||
+      !isSftpTransfer(item) ||
+      item.operation !== "upload" ||
+      !isSftpModeCopyRefused(normalizeError(err))
+    ) {
+      throw err;
+    }
+    // The server cannot copy the old permissions. Keep the file unless the user agrees.
+    // An upload that started before the user agreed carried no flag;
+    // the earlier consent covers it, and the helper returns at once.
+    const agreed = await promptForRow(item, () =>
+      confirmModeChangeReplace(item, connectionId),
+    );
+    ensureTransferActive(item);
+    if (!agreed) throw err;
+    await executeTransfer(item, attempt, true, connectionId);
+  }
 }
 
 /** The permission flag is sent only for an overwrite the user agreed to on this connection. */
@@ -4580,6 +4675,23 @@ async function verifyUploadedObject(
   }
 }
 
+/**
+ * Runs a prompt for one row under the shared prompt lock. The row counts as
+ * waiting on the user while it queues for the lock and while the dialog is
+ * open, so auto-lock does not treat it as activity.
+ */
+async function promptForRow<T>(
+  item: TransferItem,
+  work: () => Promise<T>,
+): Promise<T> {
+  item.awaitingPrompt = true;
+  try {
+    return await withConflictPromptLock(work);
+  } finally {
+    item.awaitingPrompt = false;
+  }
+}
+
 function withConflictPromptLock<T>(work: () => Promise<T>): Promise<T> {
   const run = conflictPromptQueue.then(work, work);
   conflictPromptQueue = run.then(
@@ -4626,7 +4738,7 @@ async function resolveConflict(
       return { overwrite: true };
     }
     if (lacksAtomicCreateForTransferItem(item)) {
-      const authorized = await withConflictPromptLock(() =>
+      const authorized = await promptForRow(item, () =>
         confirmUnguardedTransferWrite(item, connectionId),
       );
       return authorized ? { overwrite: true } : "cancel";
@@ -4643,7 +4755,7 @@ async function resolveConflict(
     return conflictApplyAll === "replace" ? { overwrite: true } : "skip";
   }
 
-  return withConflictPromptLock(async () => {
+  return promptForRow(item, async () => {
     if (conflictApplyAll) {
       return conflictApplyAll === "replace" ? { overwrite: true } : "skip";
     }

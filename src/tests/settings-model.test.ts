@@ -272,6 +272,14 @@ describe("settings model", () => {
     expect(result.extras.anotherUnknown).toBeUndefined();
   });
 
+  it("keeps the saved window-maximized state across loads", () => {
+    const result = parseSettingsRaw(
+      JSON.stringify({ windowMaximized: true, _setupComplete: true }),
+    );
+    expect(result.malformed).toBe(false);
+    expect(result.extras.windowMaximized).toBe(true);
+  });
+
   it("stamps schema version even when payload carries a stale version", () => {
     const result = parseSettingsRaw(
       JSON.stringify({

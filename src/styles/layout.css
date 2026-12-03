@@ -380,13 +380,16 @@
   z-index: 5;
 }
 
+/* The switcher is a click target in every titlebar mode. The custom titlebar
+   sets a drag region on its main row, so the wrap and its menu opt out. */
 .conn-switcher-wrap {
   position: relative;
   display: flex;
   min-width: 0;
+  -webkit-app-region: no-drag;
 }
 
-body:not(.titlebar-custom) .conn-switcher-wrap {
+.conn-switcher__menu {
   -webkit-app-region: no-drag;
 }
 

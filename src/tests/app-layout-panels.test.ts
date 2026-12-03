@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 function rect(width: number): DOMRect {
   return {
@@ -255,5 +255,106 @@ describe("desktop panel width preferences", () => {
     expect(
       document.documentElement.style.getPropertyValue("--inspector-width"),
     ).toBe("296px");
+  });
+});
+
+// jsdom has no `inert` support, so the fixture gives each page element a
+// writable property. The module under test then sets and reads it as it would
+// in the webview.
+function withInertProperty(root: Element): void {
+  for (const element of [root, ...Array.from(root.querySelectorAll("*"))]) {
+    Object.defineProperty(element, "inert", {
+      configurable: true,
+      writable: true,
+      value: false,
+    });
+  }
+}
+
+describe("lock view in the modal layer (H-10)", () => {
+  beforeEach(() => {
+    vi.resetModules();
+    document.body.innerHTML = `
+      <div id="app">
+        <header>
+          <button id="header-action">Settings</button>
+          <div id="titlebar-win-controls">
+            <button id="titlebar-close">Close</button>
+          </div>
+        </header>
+        <div id="main-layout">
+          <button id="page-control">Open</button>
+        </div>
+      </div>
+      <div id="lock-view" role="dialog" aria-modal="true" hidden>
+        <button id="lock-unlock">Unlock</button>
+      </div>
+    `;
+    withInertProperty(document.body);
+  });
+
+  afterEach(async () => {
+    const layout = await import("../app-layout.ts");
+    layout.disposeModalLayerObserver();
+  });
+
+  async function flushObservers(): Promise<void> {
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  }
+
+  it("makes the lock view the active modal and inerts the page behind it", async () => {
+    const layout = await import("../app-layout.ts");
+    layout.initModalLayerObserver();
+    const app = document.getElementById("app")!;
+    const lockView = document.getElementById("lock-view")!;
+    const opener = document.getElementById("page-control")!;
+    opener.focus();
+
+    expect(layout.getActiveModalOverlay()).toBeNull();
+    lockView.hidden = false;
+    await flushObservers();
+
+    expect(layout.getActiveModalOverlay()).toBe(lockView);
+    expect(document.body.classList.contains("modal-open")).toBe(true);
+    expect((app as HTMLElement & { inert: boolean }).inert).toBe(false);
+    expect(
+      (
+        document.getElementById("main-layout") as HTMLElement & {
+          inert: boolean;
+        }
+      ).inert,
+    ).toBe(true);
+    expect(
+      (
+        document.getElementById("header-action") as HTMLElement & {
+          inert: boolean;
+        }
+      ).inert,
+    ).toBe(true);
+    // The window caption buttons stay operable above the lock view.
+    expect(
+      (
+        document.getElementById("titlebar-close") as HTMLElement & {
+          inert: boolean;
+        }
+      ).inert,
+    ).toBe(false);
+    // Focus moves into the lock view (jsdom has no layout, so the overlay
+    // itself takes it rather than the button).
+    expect(lockView.contains(document.activeElement)).toBe(true);
+
+    lockView.hidden = true;
+    await flushObservers();
+
+    expect(layout.getActiveModalOverlay()).toBeNull();
+    expect(document.body.classList.contains("modal-open")).toBe(false);
+    expect(
+      (
+        document.getElementById("main-layout") as HTMLElement & {
+          inert: boolean;
+        }
+      ).inert,
+    ).toBe(false);
+    expect(document.activeElement).toBe(opener);
   });
 });

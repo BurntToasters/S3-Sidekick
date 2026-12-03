@@ -278,4 +278,98 @@ describe("toast notifications", () => {
 
     expect(toasts()).toHaveLength(0);
   });
+
+  /*
+   * Failure modes, written before the change:
+   * - A non-dismissible in-flight toast still shows a × that removes the only
+   *   Cancel control while the operation keeps running (M-28).
+   * - Repeated sticky warnings with the same key stack, and each new one
+   *   pushes earlier sticky alerts out of the four-toast bound (L-18).
+   */
+  it("omits the dismiss button when the caller marks the toast non-dismissible", () => {
+    showToast("Deleting 2 folders…", {
+      type: "info",
+      duration: 0,
+      dismissible: false,
+      actionLabel: "Cancel",
+      onAction: () => undefined,
+    });
+
+    const [el] = toasts();
+    expect(el.querySelector(".toast__close")).toBeNull();
+    expect(
+      Array.from(el.querySelectorAll<HTMLButtonElement>(".toast__action")).map(
+        (button) => button.textContent,
+      ),
+    ).toEqual(["Cancel"]);
+  });
+
+  it("keeps the dismiss button on a toast that does not opt out", () => {
+    showToast("Deleting 2 folders…", { type: "info", duration: 0 });
+    expect(toasts()[0].querySelector(".toast__close")).not.toBeNull();
+  });
+
+  it("folds repeated toasts with one key into a single toast that shows the latest text", () => {
+    showToast("First leftover file", {
+      type: "warning",
+      duration: 0,
+      key: "sftp-leftovers",
+    });
+    showToast("Second leftover file", {
+      type: "warning",
+      duration: 0,
+      key: "sftp-leftovers",
+    });
+    showToast("Third leftover file", {
+      type: "warning",
+      duration: 0,
+      key: "sftp-leftovers",
+    });
+
+    const els = toasts();
+    expect(els).toHaveLength(1);
+    expect(els[0].querySelector(".toast__msg")?.textContent).toContain(
+      "Third leftover file",
+    );
+    expect(els[0].querySelector(".toast__count")?.textContent).toBe("×3");
+  });
+
+  it("does not let a keyed warning run evict earlier sticky alerts", () => {
+    showToast("Unrelated sticky error", { type: "error", duration: 0 });
+    for (let i = 0; i < 6; i += 1) {
+      showToast(`Leftover ${i}`, {
+        type: "warning",
+        duration: 0,
+        key: "sftp-leftovers",
+      });
+    }
+
+    const texts = toasts().map(
+      (el) => el.querySelector(".toast__msg")?.textContent ?? "",
+    );
+    expect(texts).toHaveLength(2);
+    expect(texts[0]).toContain("Unrelated sticky error");
+    expect(texts[1]).toContain("Leftover 5");
+  });
+
+  it("starts a new toast once the keyed toast has been dismissed", () => {
+    showToast("Old leftover", {
+      type: "warning",
+      duration: 0,
+      key: "sftp-leftovers",
+    });
+    toasts()[0].querySelector<HTMLButtonElement>(".toast__close")?.click();
+    vi.advanceTimersByTime(240);
+    showToast("New leftover", {
+      type: "warning",
+      duration: 0,
+      key: "sftp-leftovers",
+    });
+
+    const els = toasts();
+    expect(els).toHaveLength(1);
+    expect(els[0].querySelector(".toast__count")?.hasAttribute("hidden")).toBe(
+      true,
+    );
+  });
 });

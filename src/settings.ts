@@ -36,6 +36,7 @@ import {
   type SftpSettings,
 } from "./sftp.ts";
 import { refreshSecuritySettingsUI, isCancellationError } from "./security.ts";
+import { clearLastSftpPinFor } from "./app-connection.ts";
 import {
   showConfirm,
   showConfirmWithCheckbox,
@@ -1209,10 +1210,21 @@ export function closeSettingsModalForLock(): Promise<void> {
   if (settingsModalSaveOperation) {
     return settingsModalSaveOperation
       .catch(() => undefined)
-      .then(closeSettingsWithoutPrompt);
+      .then(clearSettingsForLock);
   }
-  closeSettingsWithoutPrompt();
+  clearSettingsForLock();
   return Promise.resolve();
+}
+
+/**
+ * What Settings must not keep once the vault locks: the draft (as on any
+ * close), the bookmark edit form with its typed secrets, and the rendered
+ * saved-connections list. Settings is rebuilt from the vault on next open.
+ */
+function clearSettingsForLock(): void {
+  closeSettingsWithoutPrompt();
+  hideBookmarkEdit();
+  document.getElementById("bookmark-list")?.replaceChildren();
 }
 
 export function closeSettingsModal(save: boolean): Promise<void> {
@@ -1504,6 +1516,7 @@ async function refreshBookmarkListUI(): Promise<void> {
       try {
         await removeBookmark(bookmark);
         forgetConnectionLocation(bookmark.name, bookmark.endpoint);
+        clearLastSftpPinFor(bookmark.endpoint, bookmark.access_key);
       } catch (err) {
         void showAlert("Delete failed", friendlyError(err));
         return;
@@ -1595,12 +1608,12 @@ async function exportBookmarksToFile(): Promise<void> {
   }
   const choice = await showConfirmWithCheckbox(
     "Export saved connections (secrets and session tokens optional)",
-    "Save your saved connections to a JSON file. Secret keys and session tokens are left out unless you tick the box below. Names, endpoints, regions, and access keys are always included.",
+    "Save your saved connections to a JSON file. Secret keys and session tokens are left out unless you tick the box below. SFTP passwords, key passphrases and SSH private keys are secrets too, and the same box writes them as plain text. Names, endpoints, regions, access keys and SFTP host keys are always included.",
     {
       okLabel: "Export",
       cancelLabel: "Cancel",
       checkboxLabel:
-        "Include secret keys and session tokens (written as plain text)",
+        "Include secret keys, session tokens, SFTP passwords, key passphrases and SSH private keys (written as plain text)",
     },
   );
   if (!choice.confirmed) return;
@@ -1608,7 +1621,7 @@ async function exportBookmarksToFile(): Promise<void> {
   const grant = await pickTextExport(
     "s3-sidekick-bookmarks.json",
     includeSecrets
-      ? "Save saved connections (includes secret keys and session tokens)"
+      ? "Save saved connections (includes secrets, SFTP passwords and private keys)"
       : "Save saved connections",
   );
   if (!grant) return;
@@ -1784,6 +1797,8 @@ async function resetEditedSftpHostKey(): Promise<void> {
       setBookmarkEditError("That saved connection is no longer saved.");
       return;
     }
+    // The pin must not come back on the next connect (M-15).
+    clearLastSftpPinFor(target.endpoint, target.access_key);
     const sftp: SftpSettings = { ...current };
     delete sftp.host_key;
     editingBookmark = { ...target, sftp };
