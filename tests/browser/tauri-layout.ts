@@ -67,6 +67,12 @@ export interface LayoutMockOptions {
   /** Hold disconnect until `releaseMockDisconnect` is called. */
   holdDisconnect?: boolean;
   /**
+   * Hold each `list_objects` call until the hold is switched off with
+   * `setMockListingHold(page, false)`. The flag can also be flipped mid-test,
+   * so a spec holds only the listing it is about to start.
+   */
+  holdListings?: boolean;
+  /**
    * Emulate the native transfer registry for `copy_object_to`: running
    * commands can be cancelled, and a cancel that arrives while nothing is
    * registered stays pending for 30s and cancels the next command with
@@ -308,6 +314,7 @@ interface LayoutMockInit {
   copyReceiptOwnershipAmbiguous: boolean | "missing";
   disconnectFailures: number;
   holdDisconnect: boolean;
+  holdListings: boolean;
   copyFailures: number;
   holdCopies: boolean;
   autoLockAfterMs: number;
@@ -368,6 +375,7 @@ export async function installLayoutTauriMock(
       options.copyReceiptOwnershipAmbiguous ?? false,
     disconnectFailures: Math.max(0, options.disconnectFailures ?? 0),
     holdDisconnect: options.holdDisconnect ?? false,
+    holdListings: options.holdListings ?? false,
     copyFailures: options.transferBackend?.copyFailures ?? 0,
     holdCopies: options.transferBackend?.holdCopies ?? false,
     autoLockAfterMs: options.autoLockAfterMs ?? 0,
@@ -399,6 +407,7 @@ export async function installLayoutTauriMock(
       copyReceiptOwnershipAmbiguous,
       disconnectFailures,
       holdDisconnect,
+      holdListings,
       copyFailures,
       holdCopies,
       autoLockAfterMs,
@@ -458,6 +467,8 @@ export async function installLayoutTauriMock(
         releaseDisconnect: undefined as (() => void) | undefined,
         releaseBiometric: undefined as (() => void) | undefined,
         biometricReleased: false,
+        holdListings,
+        heldListings: [] as (() => void)[],
         releaseCopies: [] as (() => void)[],
         setCommandError: undefined as
           ((command: string, error: string | null) => void) | undefined,
@@ -742,6 +753,11 @@ export async function installLayoutTauriMock(
             if (scenario === "loading") {
               await new Promise<void>((resolve) => {
                 testState.releaseListing = resolve;
+              });
+            }
+            if (testState.holdListings) {
+              await new Promise<void>((resolve) => {
+                testState.heldListings.push(resolve);
               });
             }
             if (String(args.delimiter ?? "") === "") {
@@ -1773,6 +1789,28 @@ export async function releaseMockCopies(page: Page): Promise<void> {
     ).__S3_LAYOUT_TEST__;
     for (const release of state?.releaseCopies.splice(0) ?? []) release();
   });
+}
+
+/** Turn the object-listing hold on or off. Turning it off also releases every held listing. */
+export async function setMockListingHold(
+  page: Page,
+  hold: boolean,
+): Promise<void> {
+  await page.evaluate((value) => {
+    const state = (
+      window as typeof window & {
+        __S3_LAYOUT_TEST__?: {
+          holdListings: boolean;
+          heldListings: (() => void)[];
+        };
+      }
+    ).__S3_LAYOUT_TEST__;
+    if (!state) return;
+    state.holdListings = value;
+    if (!value) {
+      for (const release of state.heldListings.splice(0)) release();
+    }
+  }, hold);
 }
 
 export async function releaseMockBiometric(page: Page): Promise<void> {

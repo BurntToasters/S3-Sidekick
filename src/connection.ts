@@ -84,6 +84,15 @@ function invalidateListingOwnership(): void {
   trailing?.settle(false);
 }
 
+/**
+ * Cancel the object listing that is in flight or queued, so it resolves false
+ * and writes no location or objects. Used when the view leaves the object
+ * listing, such as a switch to the bucket list.
+ */
+export function cancelObjectListing(): void {
+  invalidateListingOwnership();
+}
+
 function parseCreateOnlyCapabilities(value: unknown): CreateOnlyCapabilities {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     return { ...NO_CREATE_ONLY_CAPABILITIES };

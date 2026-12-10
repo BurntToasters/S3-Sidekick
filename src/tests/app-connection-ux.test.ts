@@ -669,6 +669,69 @@ describe("connect shows the layout before restoring the last bucket", () => {
     );
     expect(showEmptyStateMock).not.toHaveBeenCalled();
   });
+
+  it("the connecting tab is unsettled while its restored listing is still pending", async () => {
+    const app = await import("../app-connection.ts");
+    const tabs = await import("../tabs.ts");
+    const { state } = await import("../state.ts");
+    state.buckets = [{ name: "bucket-a", creation_date: "2024-01-01" }];
+
+    void app.handleConnect();
+
+    await vi.waitFor(() => {
+      expect(selectBucketMock).toHaveBeenCalledWith("bucket-a");
+    });
+    expect(tabs.getActiveTab().settled).toBe(false);
+  });
+
+  it("a tab switch during the post-connect bucket selection stops the folder restore", async () => {
+    const app = await import("../app-connection.ts");
+    const tabs = await import("../tabs.ts");
+    const browser = await import("../browser.ts");
+    const { state } = await import("../state.ts");
+    state.buckets = [{ name: "bucket-a", creation_date: "2024-01-01" }];
+    // The tab already holds the identity the form connects with, so its view
+    // survives the bind and names the folder the restore should open.
+    tabs.bindActiveTab({
+      protocol: "s3",
+      endpoint: "https://alpha.example.com",
+      accessKey: "AKIA",
+    });
+    const connecting = tabs.getActiveTab();
+    tabs.setTabView(connecting.id, {
+      bucket: "bucket-a",
+      prefix: "docs/",
+      history: [],
+      historyIndex: -1,
+      sortColumn: "name",
+      sortAsc: true,
+      filterText: "",
+      bucketFilterText: "",
+    });
+    let finishSelect: (() => void) | undefined;
+    selectBucketMock.mockImplementationOnce(
+      () =>
+        new Promise<undefined>((resolve) => {
+          finishSelect = () => {
+            state.currentBucket = "bucket-a";
+            resolve(undefined);
+          };
+        }),
+    );
+
+    const restoring = app.handleConnect();
+    await vi.waitFor(() => {
+      expect(selectBucketMock).toHaveBeenCalledWith("bucket-a");
+    });
+    // The user clicks another tab while the bucket listing is pending.
+    const other = tabs.createTab();
+    expect(other).not.toBeNull();
+    finishSelect?.();
+    await restoring;
+
+    expect(tabs.getActiveTab().id).toBe(other?.id);
+    expect(vi.mocked(browser.navigateToFolder)).not.toHaveBeenCalled();
+  });
 });
 
 const MEMORY_STORAGE_KEY = "s3-sidekick.connection-memory";
@@ -1297,6 +1360,24 @@ describe("workspace tabs over the live session", () => {
     app.refreshConnectionSurface();
     app.captureActiveTabView();
     expect(tabs.getTab(liveTab.id)?.view).not.toBeNull();
+  });
+
+  it("a successful connect settles the connecting tab that a superseded restore left unsettled", async () => {
+    const app = await import("../app-connection.ts");
+    const tabs = await import("../tabs.ts");
+    const { state } = await import("../state.ts");
+    const connecting = tabs.getActiveTab();
+    // A restore that a later tab click superseded leaves its tab unsettled.
+    tabs.setTabSettled(connecting.id, false);
+    fillS3Form(ENDPOINT, SECRET);
+
+    await app.handleConnect();
+
+    expect(tabs.getTab(connecting.id)?.settled).toBe(true);
+    state.currentBucket = "bucket-a";
+    state.currentPrefix = "docs/";
+    app.captureActiveTabView();
+    expect(tabs.getTab(connecting.id)?.view?.prefix).toBe("docs/");
   });
 
   it("a captured tab view never contains the secret key", async () => {

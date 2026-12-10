@@ -22,6 +22,14 @@
  * 18. Keyboard: Cmd/Ctrl+T, Cmd/Ctrl+W, Ctrl+Tab fire inside modals or behind the lock view; roving focus and
  *     `aria-selected` are wrong.
  * 19. SFTP: a tab's remembered folder is gone on reconnect (existing home-fallback must still apply per tab).
+ * 20. A new tab joins the live connection with a typed secret that does not match the one the session was opened with.
+ * 21. A listing started in one tab commits after the user switched to a tab at the bucket list; state then names a
+ *     bucket the screen does not show.
+ * 22. A tab left unsettled by a superseded restore is reconnected and never captured again; its location is lost on
+ *     the next switch.
+ * 23. The restore that follows a connect keeps navigating after the user switched to another tab.
+ * 24. A tab showing the connect form loses what the user typed when they switch away and back.
+ * 25. The form a tab brings back holds a secret key, password, passphrase, session token or private key.
  *
  * Coverage (one line per item above; test titles are in this file):
  * 1. "+ and the switcher New item open a New tab without disconnecting the live session"
@@ -48,8 +56,15 @@
  * 17. "the tab strip does not overlap +, the brand, or the switcher at 820px and 700px";
  *     "the strip caps at 12 tabs"
  * 18. "Ctrl+T, Ctrl+W, Ctrl+Tab and Ctrl+Shift+Tab work"; "Ctrl+T is ignored inside a modal dialog";
- *     "Meta+T and Meta+W work on the macOS mock"
+ *     "on macOS the app menu's New Tab and Close Tab drive the strip, and Meta+T in the page does not double-fire"
  * 19. "a new tab connecting a saved SFTP bookmark whose remembered folder is gone opens home with a notice"
+ * 20. "a new tab with a different typed secret does not join the live session"
+ * 21. "a listing that commits after a switch to a top-level tab does not leak into it"
+ * 22. "a tab left unsettled by a superseded restore keeps its folder after it reconnects"
+ * 23. "a tab switch during the post-connect restore stops the folder step" (src/tests/app-connection-ux.test.ts)
+ * 24, 25. "a new tab keeps its typed S3 form across a switch, without the secret" and
+ *     "a new tab keeps its typed SFTP form across a switch, without the password"; the store keeps only the
+ *     non-secret fields (src/tests/tabs.test.ts, "setTabDraft").
  *
  * Extra checks not in the inventory: tab labels and aria-selected stay correct after switching; the strip's
  * DOM contract (no `#conn-switcher-add`).
@@ -68,6 +83,7 @@ import {
   openMockListing,
   readMockCallLog,
   setMockCommandError,
+  setMockListingHold,
   type LayoutMockOptions,
 } from "./tauri-layout";
 
@@ -139,6 +155,27 @@ function archiveCrumb(page: Page): Locator {
   return page.locator(".breadcrumb__segment", { hasText: "archive" });
 }
 
+/** Emit a native menu tab command through the mocked Tauri event bus. */
+async function emitMenuTabCommand(
+  page: Page,
+  payload: "newTab" | "closeTab",
+): Promise<void> {
+  await page.evaluate(
+    (menuPayload) =>
+      (
+        window as unknown as {
+          __TAURI_INTERNALS__: {
+            invoke: (command: string, args: object) => Promise<unknown>;
+          };
+        }
+      ).__TAURI_INTERNALS__.invoke("plugin:event|emit", {
+        event: "menu-tab-command",
+        payload: menuPayload,
+      }),
+    payload,
+  );
+}
+
 async function callCount(page: Page, command: string): Promise<number> {
   return countOf(await readMockCallLog(page), command);
 }
@@ -148,6 +185,18 @@ async function openNewTab(page: Page): Promise<void> {
   await tabNew(page).click();
   await expect(page.locator("#connection-screen")).toBeVisible();
   await expect(page.locator("#main-layout")).toBeHidden();
+}
+
+/**
+ * Join the live session from a New tab. The typed secret stays empty, so the
+ * open connection is reused and no connect runs.
+ */
+async function joinLiveSession(page: Page): Promise<void> {
+  await page.locator("#conn-endpoint").fill(ENDPOINT);
+  await page.locator("#conn-access-key").fill(ACCESS_KEY);
+  await page.locator("#conn-secret-key").fill("");
+  await page.locator("#connect-btn").click();
+  await expect(page.locator("#main-layout")).toBeVisible();
 }
 
 async function enterArchive(page: Page): Promise<void> {
@@ -255,6 +304,65 @@ test.describe("workspace tabs", () => {
       testInfo,
       ARTIFACT_SUITE,
       "same-connection-binds",
+      await readMockCallLog(page),
+    );
+  });
+
+  test("a new tab with a different typed secret does not join the live session", async ({
+    page,
+  }, testInfo) => {
+    await openMockListing(page, { bookmarks: [PRODUCTION] });
+    const connects = await callCount(page, "connect");
+    const disconnects = await callCount(page, "disconnect");
+
+    await openNewTab(page);
+    await page.locator("#conn-endpoint").fill(ENDPOINT);
+    await page.locator("#conn-access-key").fill(ACCESS_KEY);
+    await page.locator("#conn-secret-key").fill("wrong-secret");
+    await page.locator("#connect-btn").click();
+
+    await expect(page.locator("#conn-form-error")).toHaveText(
+      "This connection is already open in another tab with a different secret. Clear the secret to use the open connection.",
+    );
+    await expect(page.locator("#connection-screen")).toBeVisible();
+    await expect(page.locator("#main-layout")).toBeHidden();
+    await expect(tabSelect(page, 1)).toHaveText("New tab");
+    await expect(tabs(page).nth(1)).toHaveAttribute("data-live", "false");
+    expect(await callCount(page, "connect")).toBe(connects);
+    expect(await callCount(page, "disconnect")).toBe(disconnects);
+
+    await page.locator("#conn-secret-key").fill("");
+    await page.locator("#connect-btn").click();
+    await expect(page.locator("#main-layout")).toBeVisible();
+    await expect(tabSelect(page, 1)).toHaveText(/^Production/);
+    await expect(tabs(page).nth(1)).toHaveAttribute("data-live", "true");
+    expect(await callCount(page, "connect")).toBe(connects);
+    expect(await callCount(page, "disconnect")).toBe(disconnects);
+
+    const storage = await page.evaluate(() =>
+      JSON.stringify({
+        local: Object.fromEntries(
+          Object.keys(localStorage).map((key) => [
+            key,
+            localStorage.getItem(key),
+          ]),
+        ),
+        session: Object.fromEntries(
+          Object.keys(sessionStorage).map((key) => [
+            key,
+            sessionStorage.getItem(key),
+          ]),
+        ),
+      }),
+    );
+    expect(storage).not.toContain("wrong-secret");
+    expect(storage).not.toContain(SECRET);
+
+    await saveArtifact(
+      page,
+      testInfo,
+      ARTIFACT_SUITE,
+      "different-secret-does-not-join",
       await readMockCallLog(page),
     );
   });
@@ -971,15 +1079,20 @@ test.describe("workspace tabs", () => {
     );
   });
 
-  test("Meta+T and Meta+W work on the macOS mock", async ({
+  test("on macOS the app menu's New Tab and Close Tab drive the strip, and Meta+T in the page does not double-fire", async ({
     page,
   }, testInfo) => {
     await openMockListing(page, { bookmarks: [PRODUCTION], platform: "macos" });
+    // The native menu owns Cmd+T, and the browser mock has no menu, so the
+    // page keydown must leave the strip alone.
     await page.keyboard.press("Meta+t");
+    await expect(tabs(page)).toHaveCount(1);
+
+    await emitMenuTabCommand(page, "newTab");
     await expect(tabs(page)).toHaveCount(2);
     await expect(tabSelect(page, 1)).toHaveAttribute("aria-selected", "true");
 
-    await page.keyboard.press("Meta+w");
+    await emitMenuTabCommand(page, "closeTab");
     await expect(tabs(page)).toHaveCount(1);
     await expect(tabSelect(page, 0)).toHaveAttribute("aria-selected", "true");
     expect(await callCount(page, "disconnect")).toBe(0);
@@ -988,6 +1101,197 @@ test.describe("workspace tabs", () => {
       testInfo,
       ARTIFACT_SUITE,
       "macos-meta-shortcuts",
+      await readMockCallLog(page),
+    );
+  });
+
+  test("a new tab keeps its typed S3 form across a switch, without the secret", async ({
+    page,
+  }, testInfo) => {
+    await openMockListing(page, { bookmarks: [PRODUCTION] });
+    const connects = await callCount(page, "connect");
+    await openNewTab(page);
+    await page.locator("#conn-endpoint").fill("https://draft.example.test");
+    await page.locator("#conn-region").fill("eu-west-1");
+    await page.locator("#conn-access-key").fill("draft-access-key");
+    await page.locator("#conn-secret-key").fill("draft-secret");
+
+    await tabSelect(page, 0).click();
+    await expect(page.locator("#main-layout")).toBeVisible();
+    await tabSelect(page, 1).click();
+    await expect(tabSelect(page, 1)).toHaveAttribute("aria-selected", "true");
+    await expect(page.locator("#connection-screen")).toBeVisible();
+
+    await expect(page.locator("#conn-endpoint")).toHaveValue(
+      "https://draft.example.test",
+    );
+    await expect(page.locator("#conn-region")).toHaveValue("eu-west-1");
+    await expect(page.locator("#conn-access-key")).toHaveValue(
+      "draft-access-key",
+    );
+    await expect(page.locator("#conn-secret-key")).toHaveValue("");
+    expect(await callCount(page, "connect")).toBe(connects);
+    await saveArtifact(
+      page,
+      testInfo,
+      ARTIFACT_SUITE,
+      "s3-form-draft-kept",
+      await readMockCallLog(page),
+    );
+  });
+
+  test("a new tab keeps its typed SFTP form across a switch, without the password", async ({
+    page,
+  }, testInfo) => {
+    await openMockListing(page, { bookmarks: [PRODUCTION] });
+    await openNewTab(page);
+    await page.getByRole("radio", { name: "SFTP", exact: true }).check();
+    await page.locator("#conn-sftp-host").fill("files.draft.example.test");
+    await page.locator("#conn-sftp-port").fill("2222");
+    await page.locator("#conn-sftp-username").fill("deploy");
+    await page.locator("#conn-sftp-password").fill("draft-password");
+
+    await tabSelect(page, 0).click();
+    await expect(page.locator("#main-layout")).toBeVisible();
+    await tabSelect(page, 1).click();
+    await expect(tabSelect(page, 1)).toHaveAttribute("aria-selected", "true");
+    await expect(page.locator("#connection-screen")).toBeVisible();
+
+    await expect(
+      page.getByRole("radio", { name: "SFTP", exact: true }),
+    ).toBeChecked();
+    await expect(page.locator("#conn-sftp-host")).toHaveValue(
+      "files.draft.example.test",
+    );
+    await expect(page.locator("#conn-sftp-port")).toHaveValue("2222");
+    await expect(page.locator("#conn-sftp-username")).toHaveValue("deploy");
+    await expect(page.locator("#conn-sftp-password")).toHaveValue("");
+    await saveArtifact(
+      page,
+      testInfo,
+      ARTIFACT_SUITE,
+      "sftp-form-draft-kept",
+      await readMockCallLog(page),
+    );
+  });
+
+  test("a listing that commits after a switch to a top-level tab does not leak into it", async ({
+    page,
+  }, testInfo) => {
+    await openMockListing(page, {
+      bookmarks: [PRODUCTION],
+      objectCount: 3,
+      prefixes: ["archive/"],
+    });
+    const connects = await callCount(page, "connect");
+    await openNewTab(page);
+    await joinLiveSession(page);
+    await expect(breadcrumbs(page)).toHaveCount(0);
+
+    await tabSelect(page, 0).click();
+    await expect(tabSelect(page, 0)).toHaveAttribute("aria-selected", "true");
+    await expect(breadcrumbs(page)).toHaveCount(1);
+
+    // Hold the folder listing in A, then switch to B before it resolves.
+    await setMockListingHold(page, true);
+    const listings = await callCount(page, "list_objects");
+    await page.locator(ARCHIVE_FOLDER).focus();
+    await page.keyboard.press("Enter");
+    await expect.poll(() => callCount(page, "list_objects")).toBe(listings + 1);
+
+    await tabSelect(page, 1).click();
+    await expect(tabSelect(page, 1)).toHaveAttribute("aria-selected", "true");
+    await setMockListingHold(page, false);
+
+    await expect(page.locator("#object-panel")).toBeHidden();
+    await expect(breadcrumbs(page)).toHaveCount(0);
+    await expect(
+      page.locator("#bucket-list .list__item-btn").first(),
+    ).toBeVisible();
+
+    // A keeps its committed bucket root; B's label must not pick up A's folder.
+    await tabSelect(page, 0).click();
+    await expect(tabSelect(page, 0)).toHaveAttribute("aria-selected", "true");
+    await expect(breadcrumbs(page)).toHaveCount(1);
+    await expect(archiveCrumb(page)).toHaveCount(0);
+
+    await tabSelect(page, 1).click();
+    await expect(tabSelect(page, 1)).toHaveAttribute("aria-selected", "true");
+    await expect(tabSelect(page, 1)).toHaveText("Production");
+    await expect(breadcrumbs(page)).toHaveCount(0);
+
+    expect(await callCount(page, "connect")).toBe(connects);
+    expect(await callCount(page, "disconnect")).toBe(0);
+    await saveArtifact(
+      page,
+      testInfo,
+      ARTIFACT_SUITE,
+      "stale-listing-top-level-tab",
+      await readMockCallLog(page),
+    );
+  });
+
+  test("a tab left unsettled by a superseded restore keeps its folder after it reconnects", async ({
+    page,
+  }, testInfo) => {
+    await openMockListing(page, {
+      bookmarks: [PRODUCTION, STAGING],
+      objectCount: 3,
+      prefixes: ["archive/"],
+    });
+    // B joins the live session and opens the bucket.
+    await openNewTab(page);
+    await joinLiveSession(page);
+    await page.locator("#bucket-list .list__item-btn").first().click();
+    await expect(breadcrumbs(page)).toHaveCount(1);
+
+    // C takes the live session on the second server; A and B go offline.
+    await openNewTab(page);
+    await connectMockListing(page, OTHER_ENDPOINT);
+    await expect(tabs(page).nth(0)).toHaveAttribute("data-live", "false");
+    await expect(tabs(page).nth(1)).toHaveAttribute("data-live", "false");
+
+    // A reconnects Production, so B is live again on the same session.
+    await tabSelect(page, 0).click();
+    await expect(tabs(page).nth(0)).toHaveAttribute("data-live", "true");
+    await expect(tabSelect(page, 0)).toHaveAttribute("aria-selected", "true");
+    await expect(tabs(page).nth(1)).toHaveAttribute("data-live", "true");
+
+    // Click B, then A, while B's listing is held: B's restore is superseded.
+    await setMockListingHold(page, true);
+    const listings = await callCount(page, "list_objects");
+    await tabSelect(page, 1).click();
+    await expect
+      .poll(() => callCount(page, "list_objects"))
+      .toBeGreaterThan(listings);
+    await tabSelect(page, 0).click();
+    await expect
+      .poll(() => callCount(page, "list_objects"))
+      .toBeGreaterThan(listings + 1);
+    await setMockListingHold(page, false);
+    await expect(tabSelect(page, 0)).toHaveAttribute("aria-selected", "true");
+    await expect(breadcrumbs(page)).toHaveCount(1);
+
+    // The second-server tab takes the session, then B reconnects Production.
+    await tabSelect(page, 2).click();
+    await expect(tabs(page).nth(2)).toHaveAttribute("data-live", "true");
+    await tabSelect(page, 1).click();
+    await expect(tabs(page).nth(1)).toHaveAttribute("data-live", "true");
+    await expect(tabSelect(page, 1)).toHaveAttribute("aria-selected", "true");
+    await expect(breadcrumbs(page)).toHaveCount(1);
+
+    // Open a folder in B, switch away and back: B must show the new folder.
+    await enterArchive(page);
+    await tabSelect(page, 0).click();
+    await expect(tabSelect(page, 0)).toHaveAttribute("aria-selected", "true");
+    await tabSelect(page, 1).click();
+    await expect(tabSelect(page, 1)).toHaveAttribute("aria-selected", "true");
+    await expect(archiveCrumb(page)).toBeVisible();
+    await saveArtifact(
+      page,
+      testInfo,
+      ARTIFACT_SUITE,
+      "unsettled-tab-keeps-folder",
       await readMockCallLog(page),
     );
   });

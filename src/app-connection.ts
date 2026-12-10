@@ -11,6 +11,7 @@ import {
   finishConnecting,
   isConnectionAccessLocked,
   cancelSftpConnectInFlight,
+  cancelObjectListing,
   CONNECTION_MEMORY_STORAGE_KEY,
   connectionMemoryKey,
   forgetConnectionLocation,
@@ -62,6 +63,7 @@ import {
   setTabSettled,
   setTabView,
   tabIsLive,
+  type TabFormDraft,
   type TabIdentity,
   type TabView,
 } from "./tabs.ts";
@@ -138,6 +140,11 @@ function setDescribedByToken(
 let pendingConnectAttempt: ConnectAttempt | null = null;
 /** Access key of the live session; identifies the active saved connection. */
 let connectedAccessKey = "";
+/**
+ * Proof of the secret the live session was opened with; set and cleared with
+ * connectedAccessKey. Null when the session has no secret or no proof exists.
+ */
+let liveSecretProof: Promise<LiveSecretProof | null> | null = null;
 /** Startup or explicit lock: saved connections are unavailable until unlocked. */
 let savedConnectionsLocked = false;
 let unlockHandler: (() => Promise<boolean>) | null = null;
@@ -1949,14 +1956,129 @@ async function rememberAgreedSecretSftp(
  * prompt runs. Returns false when the rule does not apply.
  */
 function reuseLiveSessionFor(identity: TabIdentity): boolean {
-  const live = liveConnectionIdentity();
-  if (live === null || !sameIdentity(live, identity)) return false;
-  if (tabIsLive(getActiveTab(), live)) return false;
+  const live = reusableLiveIdentity(identity);
+  if (live === null) return false;
   bindActiveTab(live);
   setConnectionUI(true);
   // Synchronous on purpose: no extra microtask before the form's own checks.
   void restoreActiveTabLocation();
   return true;
+}
+
+/** The live identity this tab could reuse for `identity`, or null when the rule does not apply. */
+function reusableLiveIdentity(identity: TabIdentity): TabIdentity | null {
+  const live = liveConnectionIdentity();
+  if (live === null || !sameIdentity(live, identity)) return null;
+  if (tabIsLive(getActiveTab(), live)) return null;
+  return live;
+}
+
+/** Proof of a session's secret: an HMAC under a per-session, non-extractable key. */
+interface LiveSecretProof {
+  key: CryptoKey;
+  mac: Uint8Array;
+}
+
+const SECRET_MISMATCH_MESSAGE =
+  "This connection is already open in another tab with a different secret. Clear the secret to use the open connection.";
+
+async function hmacOfSecret(
+  subtle: SubtleCrypto,
+  key: CryptoKey,
+  secret: string,
+): Promise<Uint8Array> {
+  const data = new TextEncoder().encode(secret);
+  return new Uint8Array(await subtle.sign("HMAC", key, data));
+}
+
+/**
+ * Proof for the secret a session was opened with. An empty secret, or no
+ * subtle crypto, yields no proof; a failure also yields none. Never rejects.
+ */
+async function proveLiveSecret(
+  secret: string,
+): Promise<LiveSecretProof | null> {
+  const subtle = globalThis.crypto?.subtle;
+  if (secret === "" || !subtle) return null;
+  try {
+    const key = await subtle.generateKey(
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"],
+    );
+    return { key, mac: await hmacOfSecret(subtle, key, secret) };
+  } catch {
+    return null;
+  }
+}
+
+/** Equal length and bytes; every byte is compared, so timing does not reveal the first mismatch. */
+function bytesEqualConstantTime(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= (a[i] ?? 0) ^ (b[i] ?? 0);
+  }
+  return diff === 0;
+}
+
+/**
+ * Whether the typed secret is the one the live session was opened with. Fails
+ * closed: no proof, no subtle crypto, or an error is a mismatch.
+ */
+async function typedSecretProvesLive(
+  proof: Promise<LiveSecretProof | null> | null,
+  secret: string,
+): Promise<boolean> {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle || proof === null) return false;
+  try {
+    const stored = await proof;
+    if (stored === null) return false;
+    const typedMac = await hmacOfSecret(subtle, stored.key, secret);
+    return bytesEqualConstantTime(typedMac, stored.mac);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Form connect for the identity the live session holds. An empty secret reuses
+ * as before. A typed secret must prove the live session: a mismatch shows the
+ * error on `fieldId` and neither reuses nor connects. Returns true when the
+ * form's connect was handled here; false leaves it to the normal connect path.
+ */
+async function reuseLiveSessionFromForm(
+  identity: TabIdentity,
+  secret: string,
+  fieldId: string,
+): Promise<boolean> {
+  if (secret === "") return reuseLiveSessionFor(identity);
+  if (reusableLiveIdentity(identity) === null) return false;
+  const proof = liveSecretProof;
+  const proven = await typedSecretProvesLive(proof, secret);
+  if (liveSecretProof !== proof) {
+    // The live session changed during the check: nothing was decided for it.
+    setStatus("The open connection changed. Press Connect again.", 5000);
+    return true;
+  }
+  if (!proven) {
+    setConnectionFormError(SECRET_MISMATCH_MESSAGE, fieldId);
+    setStatus(SECRET_MISMATCH_MESSAGE);
+    return true;
+  }
+  return reuseLiveSessionFor(identity);
+}
+
+/** The secret an SFTP form authenticates with: the password, or the passphrase of a key. */
+function sftpFormSecret(form: SftpFormValues, passphrase: string): string {
+  if (form.auth === "password") return form.password;
+  if (form.auth === "key") return passphrase;
+  return "";
+}
+
+function sftpFormSecretField(form: SftpFormValues): string {
+  return form.auth === "key" ? "conn-sftp-passphrase" : "conn-sftp-password";
 }
 
 /** Identity the SFTP form names, or null while its host, port or username is invalid. */
@@ -2020,6 +2142,39 @@ export async function openSavedConnectionForIdentity(
  * Fill the connect form for a tab's identity. Protocol, endpoint and access key
  * or username only: every secret, password, passphrase and token stays empty.
  */
+/** The connect form's non-secret fields, kept by a tab the user leaves. */
+export function readConnectionFormDraft(): TabFormDraft {
+  if (currentFormProtocol() === "sftp") {
+    const form = readSftpForm();
+    return {
+      protocol: "sftp",
+      host: form.host,
+      port: form.port,
+      username: form.username,
+      auth: form.auth,
+    };
+  }
+  const { endpoint, region, accessKey } = getConnectionInputs();
+  return { protocol: "s3", endpoint, region, accessKey };
+}
+
+/** Put a tab's draft back into the connect form. Every secret field stays empty. */
+export function applyConnectionFormDraft(draft: TabFormDraft): void {
+  if (draft.protocol === "sftp") {
+    setSftpConnectionInputs({
+      host: draft.host,
+      port: draft.port,
+      username: draft.username,
+      auth: draft.auth,
+      password: "",
+      passphrase: "",
+      key: null,
+    });
+    return;
+  }
+  setConnectionInputs(draft.endpoint, draft.region, draft.accessKey, "");
+}
+
 export function prefillConnectionForm(identity: TabIdentity): void {
   setInlineEditBookmark(null);
   setConnectionFormError(null);
@@ -2427,6 +2582,7 @@ async function restoreSftpLocation(
   const bucket = sftpVirtualBucket(state.endpoint);
   // A tab's own view wins over connection memory; its empty bucket means home.
   const view = getActiveTab().view;
+  const tabId = getActiveTab().id;
   const active = activeSavedConnection();
   const memory = view
     ? { bucket: view.bucket, prefix: view.prefix }
@@ -2434,12 +2590,16 @@ async function restoreSftpLocation(
       ? readConnectionLocation(active.name, active.endpoint)
       : null;
   const remembered = memory?.bucket === bucket ? memory : null;
+  // A tab switch while this restore awaits stops it: no navigation, no memory
+  // write, and no banner for a tab the user has left.
+  const tabChanged = (): boolean => getActiveTab().id !== tabId;
   const openFolder = async (prefix: string): Promise<void> => {
     // selectBucket would list the root first. SFTP has one virtual bucket, and
     // listing ignores it, so name the bucket and list the target folder directly:
     // the server is never asked for "/" on the way.
     state.currentBucket = bucket;
     await navigateToFolder(prefix);
+    if (tabChanged()) return;
     renderBucketList();
     rememberActiveConnectionLocation();
   };
@@ -2461,6 +2621,7 @@ async function restoreSftpLocation(
   } catch (restoreError) {
     if (!isGenerationCurrent(generation, connectionId)) return;
     if (await handleSftpConnectionLost(restoreError)) return;
+    if (tabChanged()) return;
     if (!remembered || home === null || remembered.prefix === home) {
       reportRestoreFailure(restoreError);
       return;
@@ -2470,10 +2631,12 @@ async function restoreSftpLocation(
     } catch (homeError) {
       if (!isGenerationCurrent(generation, connectionId)) return;
       if (await handleSftpConnectionLost(homeError)) return;
+      if (tabChanged()) return;
       reportRestoreFailure(homeError);
       return;
     }
     if (!isGenerationCurrent(generation, connectionId)) return;
+    if (tabChanged()) return;
     const notice = sftpHomeFallbackMessage(remembered.prefix);
     setStatus(notice, 8000);
     logActivity(notice, "warning");
@@ -2493,6 +2656,7 @@ async function restoreLastBucket(
   // per-connection memory wins, and the global last bucket is the fallback for
   // connections that were never saved.
   const view = getActiveTab().view;
+  const tabId = getActiveTab().id;
   const active = activeSavedConnection();
   const memory = active
     ? readConnectionLocation(active.name, active.endpoint)
@@ -2516,10 +2680,15 @@ async function restoreLastBucket(
     renderBucketList();
     return;
   }
+  // A tab switch while this restore awaits stops it: no navigation, no memory
+  // write, and no banner for a tab the user has left.
+  const tabChanged = (): boolean => getActiveTab().id !== tabId;
   const restoreLocation = async (): Promise<void> => {
     await selectBucket(restoreTarget);
+    if (tabChanged()) return;
     if (restorePrefix && state.currentBucket === restoreTarget) {
       await navigateToFolder(restorePrefix);
+      if (tabChanged()) return;
     }
     rememberActiveConnectionLocation();
   };
@@ -2527,6 +2696,7 @@ async function restoreLastBucket(
     await restoreLocation();
   } catch (restoreError) {
     if (!isGenerationCurrent(generation, connectionId)) return;
+    if (tabChanged()) return;
     // A listing failure is not a connection failure: keep the session and
     // the bucket list so the user can retry or choose another bucket.
     const message = `Connected, but failed to list "${restoreTarget}": ${friendlyError(restoreError)}`;
@@ -2535,6 +2705,7 @@ async function restoreLastBucket(
     const retry = (): void => {
       restoreLocation().catch((err: unknown) => {
         if (!isGenerationCurrent(generation, connectionId)) return;
+        if (tabChanged()) return;
         reportNavFailure(
           `Failed to open bucket "${restoreTarget}": ${friendlyError(err)}`,
           retry,
@@ -2574,6 +2745,8 @@ let tabRestoreGeneration = 0;
 
 /** The top level of an S3 session: the bucket list with no bucket open. */
 function showTopLevel(): void {
+  // A listing still in flight must not commit its location or objects here.
+  cancelObjectListing();
   state.currentBucket = "";
   state.currentPrefix = "";
   state.objects = [];
@@ -2830,7 +3003,19 @@ export async function handleConnect(
   let formIdentity: TabIdentity | null = null;
   if (sftpForm) {
     formIdentity = sftpFormIdentity(sftpForm);
-    if (formIdentity !== null && reuseLiveSessionFor(formIdentity)) return;
+    // Only a reusable live identity waits for the secret check; other connects
+    // keep their synchronous path.
+    if (
+      formIdentity !== null &&
+      reusableLiveIdentity(formIdentity) !== null &&
+      (await reuseLiveSessionFromForm(
+        formIdentity,
+        sftpFormSecret(sftpForm, sftpForm.passphrase),
+        sftpFormSecretField(sftpForm),
+      ))
+    ) {
+      return;
+    }
     const invalid = validateSftpDraft(sftpDraftFromForm(sftpForm));
     if (invalid) {
       setConnectionFormError(invalid.message, invalid.fieldId);
@@ -2848,7 +3033,16 @@ export async function handleConnect(
     sessionToken = inputs.sessionToken;
     formIdentity = { protocol: "s3", endpoint, accessKey };
     // The live session already holds this identity: no secret is needed.
-    if (reuseLiveSessionFor(formIdentity)) return;
+    if (
+      reusableLiveIdentity(formIdentity) !== null &&
+      (await reuseLiveSessionFromForm(
+        formIdentity,
+        secretKey,
+        "conn-secret-key",
+      ))
+    ) {
+      return;
+    }
     if (!endpoint || !accessKey || !secretKey) {
       const message = "Endpoint, access key, and secret key are required.";
       const invalidField = !endpoint
@@ -3007,9 +3201,19 @@ export async function handleConnect(
     if (bucketFilterInput) bucketFilterInput.value = "";
     renderBucketList();
     connectedAccessKey = accessKey;
+    // The proof covers the secret this connect used, so a later form connect can be checked.
+    liveSecretProof = proveLiveSecret(
+      sftpForm
+        ? sftpFormSecret(
+            sftpForm,
+            options.passphraseSink?.value ?? sftpForm.passphrase,
+          )
+        : secretKey,
+    );
     // The connecting tab becomes the live one and holds this identity.
     const live = liveConnectionIdentity();
     if (live !== null) bindActiveTab(live);
+    const connectingTabId = getActiveTab().id;
     // Mark the saved connection (if any) as just used for the reconnect card
     // and the last-used markers; the bucket/prefix memory updates on restore
     // and on disconnect.
@@ -3021,9 +3225,15 @@ export async function handleConnect(
     logActivity(`Connected to ${endpoint}.`, "success");
     finishConnectAttempt(attempt, generation);
 
+    // The connecting tab is unsettled while its location restores, so its view
+    // is not captured mid-restore. The restore settles it when it returns.
+    setTabSettled(connectingTabId, false);
     await restoreLastBucket(generation, establishedConnectionId);
     if (!isGenerationCurrent(generation, establishedConnectionId)) {
       return;
+    }
+    if (getActiveTab().id === connectingTabId) {
+      setTabSettled(connectingTabId, true);
     }
     try {
       await recoverPendingTransfers();
@@ -3154,6 +3364,7 @@ export async function handleDisconnect(
   }
 
   connectedAccessKey = "";
+  liveSecretProof = null;
   clearFilterInputDebounce();
   state.filterText = "";
   const filterInput = document.getElementById(

@@ -152,6 +152,9 @@ function tabCommandForChord(
     return e.shiftKey ? "previousTab" : "nextTab";
   }
   if (!hasAccelModifier(e) || e.altKey || e.shiftKey) return null;
+  // On macOS the native app menu owns Cmd+T and Cmd+W and emits
+  // menu-tab-command. Handling them here too would run each command twice.
+  if (state.platformName === "macos") return null;
   if (key === "t") return "newTab";
   if (key === "w") return "closeTab";
   return null;
@@ -160,6 +163,25 @@ function tabCommandForChord(
 function isLockViewVisible(): boolean {
   const view = document.getElementById("lock-view");
   return !!view && !view.hasAttribute("hidden");
+}
+
+/** A modal layer, the support prompt, the setup wizard or the lock view owns the keyboard. */
+function modalLayerOpen(): boolean {
+  return (
+    isModalLayerActive() ||
+    isSupportOverlayVisible() ||
+    isSetupWizardVisible() ||
+    isLockViewVisible()
+  );
+}
+
+/**
+ * True when the key handler would return before reaching the tab chords: a
+ * context menu, the command palette, a modal layer, the setup wizard or the
+ * lock view. The native menu's tab commands (macOS) use the same gate.
+ */
+export function tabCommandsBlocked(): boolean {
+  return isContextMenuOpen() || isPaletteOpen() || modalLayerOpen();
 }
 
 export function wireKeyboardShortcuts(handlers: KeyboardHandlers): () => void {
@@ -268,11 +290,7 @@ export function wireKeyboardShortcuts(handlers: KeyboardHandlers): () => void {
     if (isContextMenuOpen()) return;
 
     const inInput = isEditableElement(document.activeElement);
-    const modalOpen =
-      isModalLayerActive() ||
-      isSupportOverlayVisible() ||
-      isSetupWizardVisible() ||
-      isLockViewVisible();
+    const modalOpen = modalLayerOpen();
     const accel = hasAccelModifier(e);
     const key = e.key.toLowerCase();
 

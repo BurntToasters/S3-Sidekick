@@ -27,10 +27,26 @@ export type TabView = {
   bucketFilterText: string;
 };
 
+/**
+ * What a tab's connect form held when the user left it, so switching back does
+ * not lose typing. Only non-secret fields: never a secret key, session token,
+ * password, passphrase or private key.
+ */
+export type TabFormDraft =
+  | { protocol: "s3"; endpoint: string; region: string; accessKey: string }
+  | {
+      protocol: "sftp";
+      host: string;
+      port: string;
+      username: string;
+      auth: "password" | "key" | "keyboard-interactive";
+    };
+
 export type WorkspaceTab = {
   id: string;
   identity: TabIdentity | null;
   view: TabView | null;
+  draft: TabFormDraft | null;
   settled: boolean;
 };
 
@@ -49,6 +65,7 @@ function newUnboundTab(): WorkspaceTab {
     id: `tab-${nextTabNumber}`,
     identity: null,
     view: null,
+    draft: null,
     settled: true,
   };
   nextTabNumber += 1;
@@ -83,6 +100,25 @@ function copyView(view: TabView): TabView {
     sortAsc: view.sortAsc,
     filterText: view.filterText,
     bucketFilterText: view.bucketFilterText,
+  };
+}
+
+/** Copy only the known non-secret fields, so an extra field passed in is never kept. */
+function copyDraft(draft: TabFormDraft): TabFormDraft {
+  if (draft.protocol === "sftp") {
+    return {
+      protocol: "sftp",
+      host: draft.host,
+      port: draft.port,
+      username: draft.username,
+      auth: draft.auth,
+    };
+  }
+  return {
+    protocol: "s3",
+    endpoint: draft.endpoint,
+    region: draft.region,
+    accessKey: draft.accessKey,
   };
 }
 
@@ -175,7 +211,8 @@ export function bindActiveTab(identity: TabIdentity): void {
   const current = getActiveTab();
   const next = copyIdentity(identity);
   const view = sameIdentity(current.identity, next) ? current.view : null;
-  replaceTab(current.id, { ...current, identity: next, view });
+  // A connected tab shows its identity, so an earlier form draft is stale.
+  replaceTab(current.id, { ...current, identity: next, view, draft: null });
   notifyTabsChanged();
 }
 
@@ -185,6 +222,15 @@ export function setTabView(id: string, view: TabView | null): void {
     return;
   }
   replaceTab(id, { ...tab, view: view === null ? null : copyView(view) });
+  notifyTabsChanged();
+}
+
+export function setTabDraft(id: string, draft: TabFormDraft | null): void {
+  const tab = findTab(id);
+  if (tab === undefined) {
+    return;
+  }
+  replaceTab(id, { ...tab, draft: draft === null ? null : copyDraft(draft) });
   notifyTabsChanged();
 }
 

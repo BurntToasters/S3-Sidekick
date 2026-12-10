@@ -548,6 +548,54 @@ describe("connection module", () => {
     expect(state.objects.map((object) => object.key)).toEqual(["new.txt"]);
   });
 
+  it("cancelObjectListing resolves an in-flight listing false and writes no location or objects", async () => {
+    let resolveListing: ((value: unknown) => void) | undefined;
+    mockInvoke.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveListing = resolve;
+        }),
+    );
+    const connection = await import("../connection.ts");
+    const { state } = await import("../state.ts");
+    resetState(state);
+    state.connectionId = "conn-1";
+    state.connectionIdentity = "ident-1";
+    // Top level: no bucket is open when the listing starts.
+    const pending = connection.refreshObjects("bucket-a", "docs/");
+
+    // Named through the module record so a missing export fails this test
+    // alone instead of breaking the whole file's typecheck.
+    const cancelObjectListing: unknown = Reflect.get(
+      connection,
+      "cancelObjectListing",
+    );
+    expect(
+      cancelObjectListing,
+      "connection.cancelObjectListing must be exported",
+    ).toBeTypeOf("function");
+    if (typeof cancelObjectListing !== "function") return;
+    cancelObjectListing();
+
+    resolveListing?.({
+      objects: [
+        {
+          key: "docs/readme.txt",
+          size: 1,
+          last_modified: "2024-01-01T00:00:00Z",
+          is_folder: false,
+        },
+      ],
+      prefixes: [],
+      truncated: false,
+      next_continuation_token: "",
+    });
+    await expect(pending).resolves.toBe(false);
+    expect(state.currentBucket).toBe("");
+    expect(state.currentPrefix).toBe("");
+    expect(state.objects).toEqual([]);
+  });
+
   it("does not let a superseded connect overwrite disconnect state", async () => {
     let resolveConnect: ((value: typeof CONNECT_RESULT) => void) | undefined;
     mockInvoke.mockImplementation(async (command) => {

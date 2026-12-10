@@ -378,20 +378,65 @@ describe("tab commands and the connect-screen browse gate", () => {
     expect(tabs.previousTab).toHaveBeenCalledTimes(1);
   });
 
-  it("uses Meta for Accel+T and Accel+W on macOS, and leaves Ctrl+T alone there", async () => {
+  it("leaves Cmd+T and Cmd+W to the native app menu on macOS: no handler call and no preventDefault", async () => {
     const { state } = await import("../state.ts");
     state.platformName = "macos";
     const keyboard = await wire(browseHandlers());
     const tabs = tabHandlers();
     keyboard.setTabCommandHandlers(tabs);
 
-    expect(press({ key: "t", metaKey: true })).toBe(true);
-    expect(press({ key: "w", metaKey: true })).toBe(true);
-    expect(tabs.newTab).toHaveBeenCalledTimes(1);
-    expect(tabs.closeTab).toHaveBeenCalledTimes(1);
+    expect(press({ key: "t", metaKey: true })).toBe(false);
+    expect(press({ key: "w", metaKey: true })).toBe(false);
+    expect(tabs.newTab).not.toHaveBeenCalled();
+    expect(tabs.closeTab).not.toHaveBeenCalled();
 
     expect(press({ key: "t", ctrlKey: true })).toBe(false);
+    expect(tabs.newTab).not.toHaveBeenCalled();
+  });
+
+  it("keeps Ctrl+T and Ctrl+W in the webview on linux", async () => {
+    const { state } = await import("../state.ts");
+    state.platformName = "linux";
+    const keyboard = await wire(browseHandlers());
+    const tabs = tabHandlers();
+    keyboard.setTabCommandHandlers(tabs);
+
+    expect(press({ key: "t", ctrlKey: true })).toBe(true);
+    expect(press({ key: "w", ctrlKey: true })).toBe(true);
     expect(tabs.newTab).toHaveBeenCalledTimes(1);
+    expect(tabs.closeTab).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps Ctrl+Tab and Ctrl+Shift+Tab in the webview on macOS", async () => {
+    const { state } = await import("../state.ts");
+    state.platformName = "macos";
+    const keyboard = await wire(browseHandlers());
+    const tabs = tabHandlers();
+    keyboard.setTabCommandHandlers(tabs);
+
+    expect(press({ key: "Tab", ctrlKey: true })).toBe(true);
+    expect(press({ key: "Tab", ctrlKey: true, shiftKey: true })).toBe(true);
+    expect(tabs.nextTab).toHaveBeenCalledTimes(1);
+    expect(tabs.previousTab).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports tabCommandsBlocked only while a modal layer, the lock view, or the palette is up", async () => {
+    const keyboard = await import("../keyboard.ts");
+    expect(keyboard.tabCommandsBlocked()).toBe(false);
+
+    const lock = document.getElementById("lock-view");
+    lock?.removeAttribute("hidden");
+    expect(keyboard.tabCommandsBlocked()).toBe(true);
+    lock?.setAttribute("hidden", "");
+    expect(keyboard.tabCommandsBlocked()).toBe(false);
+
+    const palette = document.getElementById(
+      "palette-overlay",
+    ) as HTMLDivElement | null;
+    if (palette) palette.hidden = false;
+    expect(keyboard.tabCommandsBlocked()).toBe(true);
+    if (palette) palette.hidden = true;
+    expect(keyboard.tabCommandsBlocked()).toBe(false);
   });
 
   it("opens a tab from the connect screen with no session, and with a live session hidden behind it", async () => {

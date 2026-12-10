@@ -11,6 +11,7 @@ import {
   resetTabsForTests,
   sameIdentity,
   setActiveTab,
+  setTabDraft,
   setTabSettled,
   setTabView,
   subscribe,
@@ -36,6 +37,8 @@ import {
  * - tabLabel prints a raw URL for a valid endpoint, ignores a saved name, or
  *   shows an empty leaf when the prefix ends with a slash.
  * - tabIsLive or tabsOnIdentity treats an unbound tab as live or matches null.
+ * - A tab's connect-form draft keeps a secret, password, passphrase, session
+ *   token, private key or any extra field passed in, or outlives a connect.
  */
 
 const S3_ALPHA: TabIdentity = {
@@ -114,6 +117,7 @@ describe("initial state", () => {
       id: expect.any(String),
       identity: null,
       view: null,
+      draft: null,
       settled: true,
     });
     expect(getActiveTab()).toEqual(tabs[0]);
@@ -131,6 +135,7 @@ describe("createTab", () => {
       id: expect.any(String),
       identity: null,
       view: null,
+      draft: null,
       settled: true,
     });
   });
@@ -342,6 +347,104 @@ describe("setTabView", () => {
     const before = getTabs();
     expect(() => setTabView("tab-does-not-exist", makeView())).not.toThrow();
     expect(getTabs()).toEqual(before);
+  });
+});
+
+describe("setTabDraft", () => {
+  it("keeps only the S3 endpoint, region and access key", () => {
+    const id = getActiveTab().id;
+    const typed = {
+      protocol: "s3" as const,
+      endpoint: "https://s3.alpha.example.test",
+      region: "eu-west-1",
+      accessKey: "AKIAALPHA",
+      secretKey: "typed-secret",
+      sessionToken: "typed-token",
+    };
+    setTabDraft(id, typed);
+    expect(getTab(id)?.draft).toEqual({
+      protocol: "s3",
+      endpoint: "https://s3.alpha.example.test",
+      region: "eu-west-1",
+      accessKey: "AKIAALPHA",
+    });
+  });
+
+  it("keeps only the SFTP host, port, username and auth method", () => {
+    const id = getActiveTab().id;
+    const typed = {
+      protocol: "sftp" as const,
+      host: "files.example.test",
+      port: "2222",
+      username: "deploy",
+      auth: "key" as const,
+      password: "typed-password",
+      passphrase: "typed-passphrase",
+      key: { keyText: "-----BEGIN OPENSSH PRIVATE KEY-----" },
+    };
+    setTabDraft(id, typed);
+    expect(getTab(id)?.draft).toEqual({
+      protocol: "sftp",
+      host: "files.example.test",
+      port: "2222",
+      username: "deploy",
+      auth: "key",
+    });
+  });
+
+  it("stores a copy, so later mutation of the input does not change it", () => {
+    const id = getActiveTab().id;
+    const typed = {
+      protocol: "s3" as const,
+      endpoint: "https://s3.alpha.example.test",
+      region: "",
+      accessKey: "AKIAALPHA",
+    };
+    setTabDraft(id, typed);
+    typed.endpoint = "https://changed.example.test";
+    const draft = getTab(id)?.draft;
+    expect(draft?.protocol === "s3" ? draft.endpoint : null).toBe(
+      "https://s3.alpha.example.test",
+    );
+  });
+
+  it("clears the draft when given null, and notifies once", () => {
+    const id = getActiveTab().id;
+    setTabDraft(id, {
+      protocol: "s3",
+      endpoint: "https://s3.alpha.example.test",
+      region: "",
+      accessKey: "AKIAALPHA",
+    });
+    const listener = vi.fn();
+    subscribe(listener);
+    setTabDraft(id, null);
+    expect(getTab(id)?.draft).toBeNull();
+    expect(listener).toHaveBeenCalledTimes(1);
+  });
+
+  it("is a no-op for an unknown id", () => {
+    const listener = vi.fn();
+    subscribe(listener);
+    setTabDraft("tab-missing", {
+      protocol: "s3",
+      endpoint: "https://s3.alpha.example.test",
+      region: "",
+      accessKey: "AKIAALPHA",
+    });
+    expect(listener).not.toHaveBeenCalled();
+  });
+
+  it("is dropped when the tab binds a connection", () => {
+    const id = getActiveTab().id;
+    setTabDraft(id, {
+      protocol: "s3",
+      endpoint: "https://s3.alpha.example.test",
+      region: "",
+      accessKey: "AKIAALPHA",
+    });
+    bindActiveTab(S3_ALPHA);
+    expect(getTab(id)?.draft).toBeNull();
   });
 });
 
@@ -574,9 +677,10 @@ describe("subscribe and notifyTabsChanged", () => {
 });
 
 describe("tab and identity shape", () => {
-  it("keeps a tab to exactly id, identity, view and settled", () => {
+  it("keeps a tab to exactly id, identity, view, draft and settled", () => {
     const tab = boundTab(S3_ALPHA, makeView());
     expect(Object.keys(tab).sort()).toEqual([
+      "draft",
       "id",
       "identity",
       "settled",

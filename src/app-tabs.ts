@@ -6,6 +6,7 @@
  */
 import { state } from "./state.ts";
 import {
+  applyConnectionFormDraft,
   captureActiveTabView,
   confirmSessionTeardown,
   findSavedConnectionForIdentity,
@@ -15,15 +16,21 @@ import {
   liveConnectionIdentity,
   openSavedConnectionForIdentity,
   prefillConnectionForm,
+  readConnectionFormDraft,
   refreshConnectionSurface,
   restoreActiveTabLocation,
   savedConnectionNameForIdentity,
   setNewTabHandler,
   TABS_SURFACE_EVENT,
 } from "./app-connection.ts";
+import { listen } from "@tauri-apps/api/event";
 import { isConnectionAccessLocked } from "./connection.ts";
 import { requestCloseInspector } from "./inspector.ts";
-import { setTabCommandHandlers } from "./keyboard.ts";
+import {
+  runTabCommand,
+  setTabCommandHandlers,
+  tabCommandsBlocked,
+} from "./keyboard.ts";
 import { setStatus } from "./app-status.ts";
 import { reportAsyncActionFailure } from "./async-action-report.ts";
 import { getIconHtml } from "./icons.ts";
@@ -35,6 +42,7 @@ import {
   getTabs,
   removeTab,
   setActiveTab,
+  setTabDraft,
   subscribe,
   tabIsLive,
   tabLabel,
@@ -99,9 +107,23 @@ async function showActiveTabSurface(): Promise<void> {
   refreshConnectionSurface();
   if (tab.identity === null) {
     await handleNewConnection();
-    return;
+  } else {
+    prefillConnectionForm(tab.identity);
   }
-  prefillConnectionForm(tab.identity);
+  // What the user typed before leaving this tab wins over the blank or
+  // prefilled form. The draft never holds a secret, so those fields stay empty.
+  const draft = getActiveTab().draft;
+  if (draft !== null) applyConnectionFormDraft(draft);
+}
+
+/**
+ * Keep the non-secret fields of the connect form before leaving a tab that
+ * shows it. A live tab shows the browser, so it has no form to keep.
+ */
+function captureActiveTabDraft(): void {
+  const tab = getActiveTab();
+  if (tabIsLive(tab, liveConnectionIdentity())) return;
+  setTabDraft(tab.id, readConnectionFormDraft());
 }
 
 /** Open a New tab without disconnecting the live session. */
@@ -113,6 +135,7 @@ export async function openNewTab(): Promise<void> {
   if (generation !== tabActionGeneration || tabWorkInFlight()) return;
 
   captureActiveTabView();
+  captureActiveTabDraft();
   const tab = createTab();
   if (tab === null) {
     setStatus(`Tab limit reached (${MAX_TABS}).`, 5000);
@@ -134,6 +157,7 @@ export async function switchToTab(id: string): Promise<void> {
   if (generation !== tabActionGeneration || getTab(id) === undefined) return;
 
   captureActiveTabView();
+  captureActiveTabDraft();
   const previousId = getActiveTab().id;
   if (!setActiveTab(id)) return;
   const target = getTab(id);
@@ -346,6 +370,31 @@ function onTabListKeydown(event: KeyboardEvent): void {
   });
 }
 
+/** Emitted by the macOS app menu's New Tab (Cmd+T) and Close Tab (Cmd+W) items. */
+const MENU_TAB_COMMAND_EVENT = "menu-tab-command";
+
+type MenuTabCommand = "newTab" | "closeTab";
+
+/** Accept only the exact payloads the native menu emits. Anything else is ignored. */
+function menuTabCommand(payload: unknown): MenuTabCommand | null {
+  if (payload === "newTab" || payload === "closeTab") return payload;
+  return null;
+}
+
+/**
+ * Run the tab command the native menu asked for, behind the same gate the
+ * keyboard chords use. A failed listen is reported, never thrown at startup.
+ */
+function listenForMenuTabCommands(): void {
+  void listen<unknown>(MENU_TAB_COMMAND_EVENT, (event) => {
+    const command = menuTabCommand(event.payload);
+    if (command === null || tabCommandsBlocked()) return;
+    runTabCommand(command);
+  }).catch((err: unknown) =>
+    reportAsyncActionFailure("Listening for tab menu commands", err),
+  );
+}
+
 /** Wire the strip and the command entry points. Call once at startup, after the switcher is wired. */
 export function initTabs(): void {
   document
@@ -366,5 +415,6 @@ export function initTabs(): void {
     nextTab: () => runTabAction("Next tab", nextTab),
     previousTab: () => runTabAction("Previous tab", previousTab),
   });
+  listenForMenuTabCommands();
   renderTabStrip();
 }

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { closeTab, openNewTab, switchToTab } from "../app-tabs.ts";
+import { closeTab, initTabs, openNewTab, switchToTab } from "../app-tabs.ts";
 import {
   createTab,
   getActiveTab,
@@ -13,6 +13,9 @@ import {
  * 1. A tab action runs while saved connections or connection access are locked
  *    and creates or removes a tab behind the lock.
  * 2. An unlocked New tab disconnects the live session instead of opening a tab.
+ * 3. A native menu tab command with a payload other than "newTab" or "closeTab" runs a tab action.
+ * 4. A native menu tab command runs behind a modal layer or the lock view.
+ * 5. A failed listen for menu-tab-command throws out of initTabs and breaks startup.
  */
 
 const mocks = vi.hoisted(() => ({
@@ -23,9 +26,18 @@ const mocks = vi.hoisted(() => ({
   refreshConnectionSurface: vi.fn(),
   captureActiveTabView: vi.fn(),
   requestCloseInspector: vi.fn(async () => true),
+  listen: vi.fn(),
+  runTabCommand: vi.fn(),
+  tabBlocked: { value: false },
+  reportAsyncActionFailure: vi.fn(),
+}));
+
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: mocks.listen,
 }));
 
 vi.mock("../app-connection.ts", () => ({
+  applyConnectionFormDraft: vi.fn(),
   captureActiveTabView: mocks.captureActiveTabView,
   confirmSessionTeardown: vi.fn(async () => true),
   findSavedConnectionForIdentity: vi.fn(() => null),
@@ -35,6 +47,12 @@ vi.mock("../app-connection.ts", () => ({
   liveConnectionIdentity: () => null,
   openSavedConnectionForIdentity: vi.fn(async () => false),
   prefillConnectionForm: vi.fn(),
+  readConnectionFormDraft: vi.fn(() => ({
+    protocol: "s3",
+    endpoint: "",
+    region: "",
+    accessKey: "",
+  })),
   refreshConnectionSurface: mocks.refreshConnectionSurface,
   restoreActiveTabLocation: vi.fn(async () => undefined),
   savedConnectionNameForIdentity: vi.fn(() => null),
@@ -52,6 +70,8 @@ vi.mock("../inspector.ts", () => ({
 
 vi.mock("../keyboard.ts", () => ({
   setTabCommandHandlers: vi.fn(),
+  runTabCommand: mocks.runTabCommand,
+  tabCommandsBlocked: () => mocks.tabBlocked.value,
 }));
 
 vi.mock("../app-status.ts", () => ({
@@ -59,7 +79,7 @@ vi.mock("../app-status.ts", () => ({
 }));
 
 vi.mock("../async-action-report.ts", () => ({
-  reportAsyncActionFailure: vi.fn(),
+  reportAsyncActionFailure: mocks.reportAsyncActionFailure,
 }));
 
 vi.mock("../icons.ts", () => ({
@@ -71,6 +91,7 @@ describe("workspace tab actions", () => {
     resetTabsForTests();
     mocks.savedLocked.value = false;
     mocks.accessLocked.value = false;
+    mocks.tabBlocked.value = false;
     vi.clearAllMocks();
   });
 
@@ -126,5 +147,87 @@ describe("workspace tab actions", () => {
     expect(mocks.captureActiveTabView).toHaveBeenCalledTimes(1);
     expect(mocks.handleNewConnection).toHaveBeenCalledTimes(1);
     expect(mocks.handleDisconnect).not.toHaveBeenCalled();
+  });
+});
+
+type MenuListener = (event: { payload: unknown }) => void;
+
+describe("native tab menu commands", () => {
+  let menuListener: MenuListener | null = null;
+
+  beforeEach(() => {
+    resetTabsForTests();
+    menuListener = null;
+    mocks.listen.mockImplementation(
+      async (_name: string, handler: MenuListener) => {
+        menuListener = handler;
+        return () => undefined;
+      },
+    );
+  });
+
+  async function startTabs(): Promise<MenuListener> {
+    initTabs();
+    await vi.waitFor(() => expect(menuListener).not.toBeNull());
+    if (menuListener === null) throw new Error("menu listener not registered");
+    return menuListener;
+  }
+
+  it("subscribes to menu-tab-command at startup", async () => {
+    await startTabs();
+    expect(mocks.listen).toHaveBeenCalledWith(
+      "menu-tab-command",
+      expect.any(Function),
+    );
+  });
+
+  it("runs newTab and closeTab for the exact menu payloads", async () => {
+    const listener = await startTabs();
+
+    listener({ payload: "newTab" });
+    expect(mocks.runTabCommand).toHaveBeenLastCalledWith("newTab");
+
+    listener({ payload: "closeTab" });
+    expect(mocks.runTabCommand).toHaveBeenLastCalledWith("closeTab");
+    expect(mocks.runTabCommand).toHaveBeenCalledTimes(2);
+  });
+
+  it("ignores any other payload", async () => {
+    const listener = await startTabs();
+
+    for (const payload of [
+      "nextTab",
+      "previousTab",
+      "NewTab",
+      "",
+      null,
+      undefined,
+      { command: "newTab" },
+    ]) {
+      listener({ payload });
+    }
+    expect(mocks.runTabCommand).not.toHaveBeenCalled();
+  });
+
+  it("ignores menu tab commands while a modal layer or the lock view is open", async () => {
+    const listener = await startTabs();
+    mocks.tabBlocked.value = true;
+
+    listener({ payload: "newTab" });
+    listener({ payload: "closeTab" });
+    expect(mocks.runTabCommand).not.toHaveBeenCalled();
+  });
+
+  it("reports a failed listen without breaking startup", async () => {
+    const failure = new Error("event bridge unavailable");
+    mocks.listen.mockRejectedValue(failure);
+
+    expect(() => initTabs()).not.toThrow();
+    await vi.waitFor(() =>
+      expect(mocks.reportAsyncActionFailure).toHaveBeenCalledWith(
+        "Listening for tab menu commands",
+        failure,
+      ),
+    );
   });
 });

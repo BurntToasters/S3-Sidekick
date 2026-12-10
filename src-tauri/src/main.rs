@@ -3,6 +3,7 @@
 // `[lints.clippy]`).
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+mod app_menu;
 mod biometric;
 #[cfg(test)]
 mod e2e_minio;
@@ -3659,6 +3660,12 @@ fn main() {
     }
 
     let builder = tauri::Builder::default();
+
+    // Cmd+W must reach the webview's tabs, not Tauri's default Close Window.
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .menu(app_menu::build)
+        .on_menu_event(app_menu::handle_event);
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| {
