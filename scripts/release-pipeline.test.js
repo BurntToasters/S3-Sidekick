@@ -343,18 +343,20 @@ test("Flatpak npm 12 install overrides sandbox offline mode", () => {
   assert.match(yaml, /CARGO_NET_OFFLINE:\s*"true"/);
 });
 
-// --skip-check failure modes: a stable release accepts it; a beta demands an
-// extra confirmation variable instead of the flag alone (Zinnia's contract).
-test("--skip-check needs only the flag on beta and is refused on stable", () => {
+// --skip-check only bypasses the draft target commit check (FORCE_UPLOAD=1);
+// release:prepare still runs. It is allowed on beta and stable so a
+// platform-only fix can be uploaded to an existing draft.
+test("--skip-check is allowed with a warning on beta and stable", () => {
   assert.equal(assertSkipCheckAllowed(false), false);
-  assert.throws(
-    () => assertSkipCheckAllowed(true, { version: "0.12.0" }),
-    /stable release/,
-  );
+  const warnings = [];
+  const log = { warn: (message) => warnings.push(message) };
+  assert.equal(assertSkipCheckAllowed(true, { version: "0.12.0", log }), true);
+  assert.match(warnings[0], /stable 0\.12\.0.*FORCE_UPLOAD=1/);
   assert.equal(
-    assertSkipCheckAllowed(true, { environment: {}, version: "0.12.0-beta.1" }),
+    assertSkipCheckAllowed(true, { version: "0.12.0-beta.1", log }),
     true,
   );
+  assert.match(warnings[1], /beta 0\.12\.0-beta\.1.*FORCE_UPLOAD=1/);
 });
 
 test("release cleanup is non-destructive and guarded", () => {
@@ -619,7 +621,6 @@ test("minisign envelope rejects malformed and truncated signatures", () => {
 test("stable release rejects every signing/upload bypass", () => {
   for (const name of [
     "SKIP_WIN_CODESIGN",
-    "FORCE_UPLOAD",
     "SKIP_RELEASE_MIRROR",
     "ALLOW_ASSET_REPLACE",
   ]) {
@@ -628,6 +629,14 @@ test("stable release rejects every signing/upload bypass", () => {
       new RegExp(`refuses ${name}`),
     );
   }
+});
+
+test("stable release allows FORCE_UPLOAD for platform-only draft fixes", () => {
+  // FORCE_UPLOAD only bypasses the draft target commit check. Draft and
+  // published verification still re-check the uploaded bytes and signatures.
+  assert.doesNotThrow(() =>
+    assertStableReleaseOverridesAllowed({ FORCE_UPLOAD: "1" }, "0.12.0"),
+  );
 });
 
 test("Flatpak staging and clean omit nested builder caches", () => {
