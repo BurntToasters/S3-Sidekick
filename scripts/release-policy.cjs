@@ -3,9 +3,10 @@
 const fs = require("node:fs");
 const path = require("node:path");
 
+// FORCE_UPLOAD is not listed: it only bypasses the draft target commit check,
+// which a platform-only fix to an existing stable draft needs.
 const STABLE_FORBIDDEN_ENV = [
   "SKIP_WIN_CODESIGN",
-  "FORCE_UPLOAD",
   "SKIP_RELEASE_MIRROR",
   "ALLOW_ASSET_REPLACE",
 ];

@@ -58,19 +58,17 @@ function runNpm(script, extraArgs = [], environment = {}) {
   if (result.status !== 0) process.exit(result.status ?? 1);
 }
 
-// The flag alone is the beta recovery override; stable releases refuse it.
+// The flag bypasses only the draft target commit check, so a platform-only
+// fix can upload to an existing beta or stable draft. release:prepare still
+// runs, and draft verification still re-checks the uploaded bytes.
 export function assertSkipCheckAllowed(
   skipCheck,
-  { version = readPackageVersion() } = {},
+  { version = readPackageVersion(), log = console } = {},
 ) {
   if (!skipCheck) return false;
-  if (isStableReleaseVersion(version)) {
-    throw new Error(
-      `--skip-check is not allowed for stable release ${version}; stable releases must use release:prepare and the CI release gate.`,
-    );
-  }
-  console.warn(
-    `WARNING: --skip-check on beta ${version}; this run sets FORCE_UPLOAD=1 and bypasses the draft target check.`,
+  const channel = isStableReleaseVersion(version) ? "stable" : "beta";
+  log.warn(
+    `WARNING: --skip-check on ${channel} ${version}; this run sets FORCE_UPLOAD=1 and bypasses the draft target check.`,
   );
   return true;
 }
