@@ -41,13 +41,16 @@ vi.mock("../info-panel.ts", () => ({
 
 function renderFixture(): void {
   document.body.innerHTML = `
+    <section class="content" aria-label="Object browser">
+    <button id="sidebar-backdrop" class="sidebar-backdrop" aria-label="Close bucket sidebar" hidden></button>
     <input id="filter-input" />
+    <button id="filter-clear" class="btn btn--icon filter-clear" type="button" title="Clear object filter" aria-label="Clear object filter" disabled></button>
     <input id="bucket-filter-input" />
     <ul id="bucket-list"></ul>
     <nav id="location-omnibar-browse" class="breadcrumb"></nav>
     <div id="object-panel" style="display:none"></div>
     <div id="empty-state"></div>
-    <table>
+    <table class="object-table" aria-label="Objects">
       <thead>
         <tr>
           <th data-sort="name"><span id="sort-name"></span></th>
@@ -77,6 +80,7 @@ function renderFixture(): void {
     <button id="nav-up"></button>
     <input id="location-omnibar-edit" type="text" hidden />
     <span id="status"></span>
+    </section>
   `;
 }
 
@@ -689,6 +693,51 @@ describe("browser core rendering and selection", () => {
     expect(notice?.textContent).toContain(
       "Narrow the prefix to reach the rest.",
     );
+  });
+
+  it("names the sidebar, filter, grid and section for SFTP and restores the S3 words", async () => {
+    const browser = await import("../browser.ts");
+    const { state } = await import("../state.ts");
+    state.objects = [
+      { key: "a.txt", size: 1, last_modified: "", is_folder: false },
+    ];
+    const readLabels = () => {
+      const backdrop = document.getElementById("sidebar-backdrop");
+      const clear = document.getElementById("filter-clear");
+      return {
+        backdrop: backdrop?.getAttribute("aria-label"),
+        clearTitle: clear?.getAttribute("title"),
+        clearLabel: clear?.getAttribute("aria-label"),
+        grid: document
+          .querySelector(".object-table")
+          ?.getAttribute("aria-label"),
+        section: document
+          .querySelector("section.content")
+          ?.getAttribute("aria-label"),
+      };
+    };
+
+    state.protocol = "sftp";
+    browser.renderBucketList();
+    browser.renderObjectTable();
+    expect(readLabels()).toEqual({
+      backdrop: "Close server sidebar",
+      clearTitle: "Clear file filter",
+      clearLabel: "Clear file filter",
+      grid: "Files",
+      section: "File browser",
+    });
+
+    state.protocol = "s3";
+    browser.renderBucketList();
+    browser.renderObjectTable();
+    expect(readLabels()).toEqual({
+      backdrop: "Close bucket sidebar",
+      clearTitle: "Clear object filter",
+      clearLabel: "Clear object filter",
+      grid: "Objects",
+      section: "Object browser",
+    });
   });
 
   it("updates sort indicators and handles empty state", async () => {

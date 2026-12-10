@@ -992,6 +992,21 @@ test("updater-sign matches hyphenated installers and rejects conflicting duplica
     artifactMatchesVersion("S3 Sidekick.app.tar.gz", "0.13.0"),
     true,
   );
+  for (const name of [
+    "S3-Sidekick-0.13.0-nightly.1-setup.exe",
+    "S3-Sidekick-0.13.0-preview-setup.exe",
+    "S3-Sidekick-0.13.0-canary.3-setup.exe",
+    "S3-Sidekick-0.13.0-snapshot-setup.exe",
+    "S3-Sidekick-0.13.0-next.1-setup.exe",
+  ]) {
+    assert.equal(artifactMatchesVersion(name, "0.13.0"), false, name);
+  }
+  for (const name of [
+    "S3-Sidekick-0.13.0-x64-setup.exe",
+    "S3-Sidekick-0.13.0-aarch64.dmg",
+  ]) {
+    assert.equal(artifactMatchesVersion(name, "0.13.0"), true, name);
+  }
 
   const tempTarget = fs.mkdtempSync(
     path.join(os.tmpdir(), "s3sk-updater-dups-"),

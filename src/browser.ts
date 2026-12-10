@@ -1337,10 +1337,20 @@ export function renderObjectTableSkeleton(rowCount = 8): void {
  * sidebar filter is handled by applySidebarLabels.
  */
 function applyListingFilterLabels(): void {
-  const filter = document.getElementById("filter-input");
+  const labels = protocolLabels(sessionProtocol(state));
   const noun = sessionProtocol(state) === "sftp" ? "files" : "objects";
+  const filter = document.getElementById("filter-input");
   filter?.setAttribute("aria-label", `Filter ${noun}`);
   filter?.setAttribute("placeholder", `Filter ${noun}…`);
+  const clear = document.getElementById("filter-clear");
+  clear?.setAttribute("title", labels.clearFilterLabel);
+  clear?.setAttribute("aria-label", labels.clearFilterLabel);
+  document
+    .querySelector(".object-table")
+    ?.setAttribute("aria-label", labels.listingLabel);
+  document
+    .querySelector("section.content")
+    ?.setAttribute("aria-label", labels.browserLabel);
 }
 
 function applySidebarLabels(labels: ProtocolLabels): void {
@@ -1349,6 +1359,9 @@ function applySidebarLabels(labels: ProtocolLabels): void {
   document
     .getElementById("bucket-list")
     ?.setAttribute("aria-label", labels.sidebarLabel);
+  document
+    .getElementById("sidebar-backdrop")
+    ?.setAttribute("aria-label", labels.sidebarCloseLabel);
   const title = panel?.querySelector(".sidebar__header > span");
   if (title) title.textContent = labels.sidebarTitle;
   const filter = document.getElementById("bucket-filter-input");

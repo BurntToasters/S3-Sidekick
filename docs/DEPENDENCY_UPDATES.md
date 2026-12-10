@@ -51,6 +51,8 @@ The npm side went through `npm run u` and moved `cross-spawn` to 7.1.2 and `ws` 
 
 `russh` is pinned exactly (`=0.65.1`) with `default-features = false` and `features = ["aws-lc-rs"]`. The `rsa` feature stays off because it pulls in the `rsa` crate, which carries unpatched RUSTSEC-2023-0071. The `flate2` feature (SSH compression) also stays off. The comment beside the dependency in `src-tauri/Cargo.toml` records both reasons, so do not re-enable either feature to make an update build.
 
+`russh =0.65.1` pulls in the prerelease crate `ssh-key 0.7.0-rc.11` (see `src-tauri/Cargo.lock`). It is accepted because `russh` pins it. Re-check it whenever `russh` is updated.
+
 `russh-sftp` is pinned exactly (`=3.0.1`). Its lossy decoding of non-UTF-8 names is the basis for the non-UTF-8 name rule in [ARCHITECTURE.md](ARCHITECTURE.md#sftp-sessions), so review that behavior whenever it changes.
 
 `BSD-1-Clause` is on the license allowlist in `scripts/license-policy.mjs` for `fiat-crypto`, which reaches the graph through `curve25519-dalek` (the Ed25519 backend of `russh`). Add a license only with the crate that needs it named in the change.

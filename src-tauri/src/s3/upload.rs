@@ -76,6 +76,7 @@ async fn record_pending_completion<R: tauri::Runtime>(
     if let Ok(mut pending) = pending_completions().lock() {
         pending.insert(id);
     }
+    let mut saved = false;
     // Persist the upload ID so a process restart does not lose the only record
     // of a completion that may still be live. The record deliberately has no
     // `temp_path`, so checkpoint GC can expire it once it is stale.
@@ -91,21 +92,38 @@ async fn record_pending_completion<R: tauri::Runtime>(
         // synchronous disk I/O: keep both off the Tokio workers (M-14).
         let save_app = app.clone();
         let checkpoint_id = format!("pending-upload-{upload_id}");
-        let _ = crate::security::run_blocking(move || {
-            let _storage_guard = crate::lock_storage_meta()?;
-            crate::save_transfer_checkpoint_json_unchecked(&save_app, &checkpoint_id, &json)
-        })
-        .await;
+        saved = matches!(
+            crate::security::run_blocking(move || {
+                let _storage_guard = crate::lock_storage_meta()?;
+                crate::save_transfer_checkpoint_json_unchecked(&save_app, &checkpoint_id, &json)
+            })
+            .await,
+            Ok(())
+        );
     }
     encode_transfer_error(
         "completion_pending",
         true,
         None,
+        pending_completion_message(detail, upload_id, key, saved),
+    )
+}
+
+/// Message for a multipart completion whose outcome is unknown. `saved` says
+/// whether the upload ID reached the checkpoint store on disk; if not, the
+/// retained ID survives only for this process.
+fn pending_completion_message(detail: &str, upload_id: &str, key: &str, saved: bool) -> String {
+    if saved {
         format!(
             "{} The multipart upload ID '{}' for '{}' was retained; retry or verify the destination before uploading again.",
             detail, upload_id, key
-        ),
-    )
+        )
+    } else {
+        format!(
+            "{} The multipart upload ID '{}' for '{}' could not be saved to disk and is kept only until the app closes; retry or verify the destination before uploading again.",
+            detail, upload_id, key
+        )
+    }
 }
 
 /// `true` while the upload ID still exists, `false` when the service says it is
@@ -1848,5 +1866,51 @@ mod e2e_multipart_recovery {
             default_ok && verified_ok && competing_ok,
             "multipart recovery E2E failed"
         );
+    }
+}
+
+#[cfg(test)]
+mod pending_completion_message_tests {
+    use super::*;
+
+    #[test]
+    fn pending_completion_message_names_retained_upload_when_saved() {
+        let message = pending_completion_message(
+            "Completion outcome unknown.",
+            "upload-123",
+            "photos/cat.jpg",
+            true,
+        );
+        assert_eq!(
+            message,
+            "Completion outcome unknown. The multipart upload ID 'upload-123' for 'photos/cat.jpg' was retained; retry or verify the destination before uploading again."
+        );
+        assert!(message.contains("upload-123"));
+        assert!(message.contains("photos/cat.jpg"));
+    }
+
+    #[test]
+    fn pending_completion_message_warns_when_not_saved_to_disk() {
+        let message = pending_completion_message(
+            "Completion outcome unknown.",
+            "upload-123",
+            "photos/cat.jpg",
+            false,
+        );
+        assert_eq!(
+            message,
+            "Completion outcome unknown. The multipart upload ID 'upload-123' for 'photos/cat.jpg' could not be saved to disk and is kept only until the app closes; retry or verify the destination before uploading again."
+        );
+        assert!(message.contains("upload-123"));
+        assert!(message.contains("photos/cat.jpg"));
+    }
+
+    #[test]
+    fn pending_completion_message_wording_differs_by_saved_state() {
+        let saved = pending_completion_message("Detail.", "upload-1", "key", true);
+        let unsaved = pending_completion_message("Detail.", "upload-1", "key", false);
+        assert_ne!(saved, unsaved);
+        assert!(!saved.contains("could not be saved to disk"));
+        assert!(unsaved.contains("could not be saved to disk"));
     }
 }

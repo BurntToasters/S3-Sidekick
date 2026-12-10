@@ -66,24 +66,47 @@ pub(super) const MAX_NAME_BYTES: usize = 255;
 /// Random backup names tried before an overwrite is refused.
 const BACKUP_NAME_ATTEMPTS: usize = 8;
 
-const BEST_EFFORT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longest a best-effort cleanup request (removing a leftover temp or backup, or
+/// closing a download's read handle) may wait. When it expires the request is
+/// abandoned and the SFTP session stays open, so other transfers on the
+/// connection keep working. A request that is really dead is still caught by the
+/// 45 s request timeout in `map_sftp_error`.
+pub(super) const BEST_EFFORT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Remove a leftover temp or backup path with a bounded wait; on timeout, shut
-/// down the stuck SSH transport so future calls fail cleanly instead of hanging.
-pub(super) async fn best_effort_remove_file(handle: &SftpHandle, path: &str) -> bool {
-    match tokio::time::timeout(
-        BEST_EFFORT_CLEANUP_TIMEOUT,
-        handle.sftp.remove_file(path.to_string()),
-    )
-    .await
-    {
-        Ok(Ok(())) => true,
-        Ok(Err(_)) => false,
-        Err(_) => {
-            handle.shutdown.cancel();
-            false
-        }
+/// How a bounded best-effort cleanup request ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CleanupOutcome {
+    Done,
+    Failed,
+    TimedOut,
+}
+
+/// Await one cleanup request for at most `limit`. Expiry drops the request
+/// future, which russh-sftp handles by forgetting the request id. It never
+/// touches the session or its shutdown token.
+pub(super) async fn bounded_cleanup<T, E, F>(limit: Duration, fut: F) -> CleanupOutcome
+where
+    F: Future<Output = Result<T, E>>,
+{
+    match tokio::time::timeout(limit, fut).await {
+        Ok(Ok(_)) => CleanupOutcome::Done,
+        Ok(Err(_)) => CleanupOutcome::Failed,
+        Err(_) => CleanupOutcome::TimedOut,
     }
+}
+
+/// Remove a leftover temp or backup path with a bounded wait. Returns true only
+/// when the removal succeeded. A timeout abandons the request and leaves the
+/// session open, so a slow cleanup never fails the other transfers on it.
+pub(super) async fn best_effort_remove_file(handle: &SftpHandle, path: &str) -> bool {
+    matches!(
+        bounded_cleanup(
+            BEST_EFFORT_CLEANUP_TIMEOUT,
+            handle.sftp.remove_file(path.to_string()),
+        )
+        .await,
+        CleanupOutcome::Done
+    )
 }
 
 const S_IFMT: u32 = 0o170_000;
@@ -1363,6 +1386,30 @@ fn unsupported_preview(content_type: &str, total_size: i64) -> PreviewResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bounded_cleanup_abandons_a_request_that_never_answers() {
+        let started = std::time::Instant::now();
+        let outcome = bounded_cleanup(
+            Duration::from_millis(20),
+            std::future::pending::<Result<(), ()>>(),
+        )
+        .await;
+        assert!(matches!(outcome, CleanupOutcome::TimedOut));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn bounded_cleanup_reports_done_for_a_successful_request() {
+        let outcome = bounded_cleanup(Duration::from_secs(1), async { Ok::<(), ()>(()) }).await;
+        assert!(matches!(outcome, CleanupOutcome::Done));
+    }
+
+    #[tokio::test]
+    async fn bounded_cleanup_reports_failed_for_a_request_error() {
+        let outcome = bounded_cleanup(Duration::from_secs(1), async { Err::<(), ()>(()) }).await;
+        assert!(matches!(outcome, CleanupOutcome::Failed));
+    }
 
     #[test]
     fn kind_reads_the_file_type_bits_and_ignores_permissions() {

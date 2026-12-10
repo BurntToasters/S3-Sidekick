@@ -256,6 +256,99 @@ describe("desktop panel width preferences", () => {
       document.documentElement.style.getPropertyValue("--inspector-width"),
     ).toBe("296px");
   });
+
+  describe("when layout storage throws", () => {
+    let spies: Array<{ mockRestore: () => void }> = [];
+
+    beforeEach(() => {
+      // Earlier tests leave fitted widths on <html>; start from the defaults.
+      document.documentElement.style.removeProperty("--sidebar-width");
+      document.documentElement.style.removeProperty("--inspector-width");
+      // Disabled storage and quota errors both surface as thrown exceptions.
+      const denied = (): never => {
+        throw new Error("denied");
+      };
+      spies = [
+        vi.spyOn(Storage.prototype, "getItem").mockImplementation(denied),
+        vi.spyOn(Storage.prototype, "setItem").mockImplementation(denied),
+        vi.spyOn(Storage.prototype, "removeItem").mockImplementation(denied),
+      ];
+    });
+
+    afterEach(() => {
+      for (const spy of spies) spy.mockRestore();
+    });
+
+    it("finishes layout setup on default widths without throwing", async () => {
+      const layout = await import("../app-layout.ts");
+
+      expect(() => {
+        layout.wireLayoutControls();
+        layout.wireInspectorControls();
+        document.getElementById("inspector-panel")!.removeAttribute("hidden");
+        document.getElementById("inspector-resizer")!.removeAttribute("hidden");
+        layout.syncPanelWidths();
+      }).not.toThrow();
+
+      expect(
+        document.documentElement.style.getPropertyValue("--sidebar-width"),
+      ).toBe("240px");
+      expect(
+        document.documentElement.style.getPropertyValue("--inspector-width"),
+      ).toBe("360px");
+    });
+
+    it("keeps keyboard resizing and double-click reset working without throwing", async () => {
+      const errors: ErrorEvent[] = [];
+      const onError = (event: ErrorEvent) => errors.push(event);
+      window.addEventListener("error", onError);
+      try {
+        const layout = await import("../app-layout.ts");
+        layout.wireLayoutControls();
+        layout.wireInspectorControls();
+        document.getElementById("inspector-panel")!.removeAttribute("hidden");
+        document.getElementById("inspector-resizer")!.removeAttribute("hidden");
+        layout.syncPanelWidths();
+
+        const sidebarResizer = document.getElementById("sidebar-resizer")!;
+        const inspectorResizer = document.getElementById("inspector-resizer")!;
+
+        // Each ArrowLeft step is 16px. Both writes to storage are denied.
+        sidebarResizer.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "ArrowLeft",
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+        expect(
+          document.documentElement.style.getPropertyValue("--sidebar-width"),
+        ).toBe("224px");
+
+        inspectorResizer.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "ArrowLeft",
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+        expect(
+          document.documentElement.style.getPropertyValue("--inspector-width"),
+        ).toBe("376px");
+
+        // Double-click reset removes the stored width, which is denied too.
+        sidebarResizer.dispatchEvent(
+          new MouseEvent("dblclick", { bubbles: true, cancelable: true }),
+        );
+        expect(
+          document.documentElement.style.getPropertyValue("--sidebar-width"),
+        ).toBe("240px");
+        expect(errors).toEqual([]);
+      } finally {
+        window.removeEventListener("error", onError);
+      }
+    });
+  });
 });
 
 // jsdom has no `inert` support, so the fixture gives each page element a

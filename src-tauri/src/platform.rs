@@ -313,12 +313,6 @@ fn is_macos_bundle(path: &std::path::Path) -> bool {
     extension_is_bundle || path.join("Contents").join("Info.plist").is_file()
 }
 
-/// Reveal a folder in the system file manager.
-///
-/// Restricted to directories on purpose. Handing an arbitrary existing file to
-/// `explorer` / `open` / `xdg-open` means the shell's default handler runs it,
-/// which turned this command into a local code-execution primitive reachable
-/// from the webview. The only caller ever needed to open a folder.
 /// Resolve the path handed to the OS launcher.
 ///
 /// The grant already checked its canonical identity at use time, but an

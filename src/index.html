@@ -613,12 +613,14 @@
 
         <div id="main-layout" class="main-layout" style="display: none">
           <button
+            type="button"
             id="sidebar-backdrop"
             class="sidebar-backdrop"
             aria-label="Close bucket sidebar"
             hidden
           ></button>
           <button
+            type="button"
             id="inspector-backdrop"
             class="inspector-backdrop"
             aria-label="Close inspector"
@@ -661,6 +663,7 @@
               <div class="content-toolbar__left">
                 <div class="content-toolbar__nav">
                   <button
+                    type="button"
                     id="sidebar-toggle"
                     class="btn btn--icon sidebar-toggle"
                     title="Toggle buckets"
@@ -671,6 +674,7 @@
                     <span class="lucide-icon" data-icon="database"></span>
                   </button>
                   <button
+                    type="button"
                     id="nav-back"
                     class="btn btn--icon"
                     title="Back (Alt+Left)"
@@ -680,6 +684,7 @@
                     <span class="lucide-icon" data-icon="arrow-left"></span>
                   </button>
                   <button
+                    type="button"
                     id="nav-forward"
                     class="btn btn--icon"
                     title="Forward (Alt+Right)"
@@ -689,6 +694,7 @@
                     <span class="lucide-icon" data-icon="arrow-right"></span>
                   </button>
                   <button
+                    type="button"
                     id="nav-up"
                     class="btn btn--icon"
                     title="Go up (Backspace)"
@@ -750,6 +756,7 @@
               </div>
               <div class="content-toolbar__actions">
                 <button
+                  type="button"
                   id="btn-upload"
                   class="btn btn--sm btn--primary toolbar-upload"
                   title="Upload (Ctrl+U)"
@@ -765,6 +772,7 @@
                   ></span>
                 </button>
                 <button
+                  type="button"
                   id="btn-new-folder"
                   class="btn btn--sm btn--ghost toolbar-action"
                   title="New folder (Ctrl+N)"
@@ -774,6 +782,7 @@
                   <span class="btn__label">New folder</span>
                 </button>
                 <button
+                  type="button"
                   id="btn-refresh"
                   class="btn btn--sm btn--ghost toolbar-action"
                   title="Refresh (F5)"
@@ -783,6 +792,7 @@
                   <span class="btn__label">Refresh</span>
                 </button>
                 <button
+                  type="button"
                   id="btn-toolbar-overflow"
                   class="btn btn--icon"
                   title="More toolbar actions"
@@ -794,6 +804,7 @@
                   <span class="lucide-icon" data-icon="more-horizontal"></span>
                 </button>
                 <button
+                  type="button"
                   id="btn-inspector"
                   class="btn btn--icon"
                   title="Inspector (Ctrl+Shift+I)"
@@ -3046,6 +3057,7 @@
       role="dialog"
       aria-modal="true"
       aria-labelledby="sftp-prompt-title"
+      aria-describedby="sftp-prompt-origin"
     >
       <div class="modal modal--sftp">
         <div class="modal__header">
@@ -3061,6 +3073,7 @@
         </div>
         <form id="sftp-prompt-form" class="sftp-prompt">
           <div class="modal__body">
+            <p id="sftp-prompt-origin" class="setting-note"></p>
             <p id="sftp-prompt-name" class="sftp-prompt__name" hidden></p>
             <p id="sftp-prompt-instructions" class="setting-note" hidden></p>
             <div id="sftp-prompt-fields" class="sftp-prompt__fields"></div>
@@ -3118,7 +3131,7 @@
               href="https://github.com/lucide-icons/lucide/blob/main/LICENSE"
               data-external-url
               rel="noopener"
-              >MIT license</a
+              >ISC license</a
             >.
           </div>
           <div

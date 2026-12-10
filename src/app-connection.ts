@@ -2474,7 +2474,7 @@ async function connectSftpForForm(
 ): Promise<SftpConnectOutcome> {
   const callbacks: SftpConnectCallbacks = {
     onHostKeyUnknown: (info) => promptSftpHostKeyTrust(endpoint, info, purpose),
-    onPrompt: (info) => promptSftpKeyboardInteractive(info),
+    onPrompt: (info) => promptSftpKeyboardInteractive(info, endpoint),
     isCancelled,
   };
   let passphrase = form.passphrase;

@@ -76,7 +76,7 @@ function artifactMatchesVersion(name, releaseVersion) {
   // Match exact version tokens without swallowing installer suffixes like `-setup.exe`,
   // while still rejecting prerelease/sub-patch extensions such as `-beta.2` or `.1`.
   const pattern = new RegExp(
-    `(?:^|[^0-9A-Za-z.])${escaped}(?!(?:-(?:alpha|beta|rc|pre|dev)\\b|-\\d|\\.\\d))(?=$|[^0-9A-Za-z])`,
+    `(?:^|[^0-9A-Za-z.])${escaped}(?!(?:-(?:alpha|beta|rc|pre|preview|dev|nightly|canary|next|snapshot)\\b|-\\d|\\.\\d))(?=$|[^0-9A-Za-z])`,
     "i",
   );
   return pattern.test(name);

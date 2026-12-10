@@ -359,6 +359,9 @@ test.describe("SFTP connection form", () => {
       "<b>Bold</b> sign-in",
     );
     await expect(page.locator("#sftp-prompt-overlay b")).toHaveCount(0);
+    await expect(page.locator("#sftp-prompt-origin")).toContainText(
+      "Sign-in request from sftp://",
+    );
     await expect(page.locator("#sftp-prompt-instructions")).toHaveText(
       "Enter the code from your authenticator app.",
     );

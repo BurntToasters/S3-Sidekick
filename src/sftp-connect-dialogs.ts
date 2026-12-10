@@ -150,10 +150,12 @@ export function promptSftpHostKeyTrust(
  * Show the server's keyboard-interactive challenge. Each prompt gets one input,
  * masked when the server says the answer must not be echoed. Resolves one
  * answer per prompt in order, or null when the user cancels. The inputs are
- * emptied and removed before the promise resolves.
+ * emptied and removed before the promise resolves. The dialog names `endpoint`
+ * above the server's text, so that text cannot pass as another service's.
  */
 export function promptSftpKeyboardInteractive(
   info: SftpPromptStep,
+  endpoint: string,
 ): Promise<string[] | null> {
   return new Promise<string[] | null>((resolve) => {
     const overlay = requireElement<HTMLElement>(PROMPT_OVERLAY);
@@ -169,6 +171,10 @@ export function promptSftpKeyboardInteractive(
       return;
     }
     closeSftpConnectDialogs();
+    setText(
+      "sftp-prompt-origin",
+      `Sign-in request from ${endpoint}. The text below comes from the server.`,
+    );
     setText("sftp-prompt-name", info.name);
     setText("sftp-prompt-instructions", info.instructions);
     const name = requireElement<HTMLElement>("sftp-prompt-name");

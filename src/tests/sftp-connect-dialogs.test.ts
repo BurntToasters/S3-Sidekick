@@ -16,7 +16,13 @@ import type { SftpHostKeyUnknownStep, SftpPromptStep } from "../sftp.ts";
  * - Copy fingerprint copies a different string, confirms before the copy
  *   finishes, or reports success when the clipboard refuses.
  * - A keyboard-interactive prompt with no text has no accessible name.
+ * - The sign-in dialog does not name the server asking, or names a different
+ *   one, so server text can imitate another service.
+ * - The endpoint in the sign-in origin line is inserted as HTML.
+ * - The origin line from an earlier prompt is still shown for a later one.
  */
+
+const ENDPOINT = "sftp://files.example.test:22";
 
 const trustStep: SftpHostKeyUnknownStep = {
   step: "host_key_unknown",
@@ -53,10 +59,11 @@ function mountDialogs(): void {
         <button type="button" id="sftp-trust-confirm">Trust and connect</button>
       </div>
     </div>
-    <div id="sftp-prompt-overlay" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="sftp-prompt-title">
+    <div id="sftp-prompt-overlay" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="sftp-prompt-title" aria-describedby="sftp-prompt-origin">
       <div class="modal">
         <h2 id="sftp-prompt-title">Server sign-in</h2>
         <button type="button" id="sftp-prompt-close" aria-label="Close">x</button>
+        <p id="sftp-prompt-origin" class="setting-note"></p>
         <p id="sftp-prompt-name"></p>
         <p id="sftp-prompt-instructions"></p>
         <form id="sftp-prompt-form">
@@ -183,6 +190,7 @@ describe("SFTP keyboard-interactive dialog", () => {
           { text: "Username hint: ", echo: true },
         ],
       }),
+      ENDPOINT,
     );
 
     expect(overlayActive("sftp-prompt-overlay")).toBe(true);
@@ -206,6 +214,58 @@ describe("SFTP keyboard-interactive dialog", () => {
     await pending;
   });
 
+  it("names the server that asked, from the endpoint, above the server text", async () => {
+    const dialogs = await import("../sftp-connect-dialogs.ts");
+    const pending = dialogs.promptSftpKeyboardInteractive(
+      promptStep(),
+      ENDPOINT,
+    );
+
+    expect(document.getElementById("sftp-prompt-origin")?.textContent).toBe(
+      "Sign-in request from sftp://files.example.test:22. The text below comes from the server.",
+    );
+    click("sftp-prompt-cancel");
+    await pending;
+  });
+
+  it("shows an endpoint containing markup as literal text, with no element created", async () => {
+    const dialogs = await import("../sftp-connect-dialogs.ts");
+    const pending = dialogs.promptSftpKeyboardInteractive(
+      promptStep(),
+      "sftp://<b>files.example.test</b>:22",
+    );
+
+    expect(
+      document.getElementById("sftp-prompt-origin")?.textContent,
+    ).toContain("Sign-in request from sftp://<b>files.example.test</b>:22.");
+    expect(document.querySelectorAll("#sftp-prompt-origin b")).toHaveLength(0);
+    click("sftp-prompt-cancel");
+    await pending;
+  });
+
+  it("replaces the origin line on each prompt, so an earlier server is not still named", async () => {
+    const dialogs = await import("../sftp-connect-dialogs.ts");
+    const first = dialogs.promptSftpKeyboardInteractive(
+      promptStep(),
+      "sftp://first.test:22",
+    );
+    click("sftp-prompt-cancel");
+    await first;
+
+    const second = dialogs.promptSftpKeyboardInteractive(
+      promptStep(),
+      "sftp://second.test:2222",
+    );
+    expect(
+      document.getElementById("sftp-prompt-origin")?.textContent,
+    ).toContain("sftp://second.test:2222");
+    expect(
+      document.getElementById("sftp-prompt-origin")?.textContent,
+    ).not.toContain("first.test");
+    click("sftp-prompt-cancel");
+    await second;
+  });
+
   it("resolves the answers in prompt order and clears the inputs", async () => {
     const dialogs = await import("../sftp-connect-dialogs.ts");
     const pending = dialogs.promptSftpKeyboardInteractive(
@@ -215,6 +275,7 @@ describe("SFTP keyboard-interactive dialog", () => {
           { text: "Name: ", echo: true },
         ],
       }),
+      ENDPOINT,
     );
     const inputs = document.querySelectorAll<HTMLInputElement>(
       "#sftp-prompt-fields input",
@@ -233,15 +294,24 @@ describe("SFTP keyboard-interactive dialog", () => {
   it("resolves null for Cancel, the close button, and Escape", async () => {
     const dialogs = await import("../sftp-connect-dialogs.ts");
 
-    const cancelled = dialogs.promptSftpKeyboardInteractive(promptStep());
+    const cancelled = dialogs.promptSftpKeyboardInteractive(
+      promptStep(),
+      ENDPOINT,
+    );
     click("sftp-prompt-cancel");
     await expect(cancelled).resolves.toBeNull();
 
-    const closed = dialogs.promptSftpKeyboardInteractive(promptStep());
+    const closed = dialogs.promptSftpKeyboardInteractive(
+      promptStep(),
+      ENDPOINT,
+    );
     click("sftp-prompt-close");
     await expect(closed).resolves.toBeNull();
 
-    const escaped = dialogs.promptSftpKeyboardInteractive(promptStep());
+    const escaped = dialogs.promptSftpKeyboardInteractive(
+      promptStep(),
+      ENDPOINT,
+    );
     press("Escape");
     await expect(escaped).resolves.toBeNull();
   });
@@ -250,6 +320,7 @@ describe("SFTP keyboard-interactive dialog", () => {
     const dialogs = await import("../sftp-connect-dialogs.ts");
     const pending = dialogs.promptSftpKeyboardInteractive(
       promptStep({ prompts: [] }),
+      ENDPOINT,
     );
     const form = document.getElementById("sftp-prompt-form") as HTMLFormElement;
     form.dispatchEvent(
@@ -277,7 +348,10 @@ describe("closeSftpConnectDialogs", () => {
 
   it("resolves an open prompt as cancelled and clears its answers", async () => {
     const dialogs = await import("../sftp-connect-dialogs.ts");
-    const pending = dialogs.promptSftpKeyboardInteractive(promptStep());
+    const pending = dialogs.promptSftpKeyboardInteractive(
+      promptStep(),
+      ENDPOINT,
+    );
     const input = document.querySelector<HTMLInputElement>(
       "#sftp-prompt-fields input",
     );
@@ -414,6 +488,7 @@ describe("SFTP keyboard-interactive prompt labels", () => {
     const dialogs = await import("../sftp-connect-dialogs.ts");
     const pending = dialogs.promptSftpKeyboardInteractive(
       promptStep({ prompts: [{ text: "", echo: true }] }),
+      ENDPOINT,
     );
     const input = document.querySelector<HTMLInputElement>(
       "#sftp-prompt-fields input",

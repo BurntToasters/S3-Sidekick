@@ -417,7 +417,7 @@ export async function updateBookmark(
 export function exportBookmarksJson(includeSecrets = false): string {
   if (loadError !== null) {
     throw new Error(
-      `Saved connections could not be loaded (${loadError}) Export is disabled so an incomplete list is never mistaken for the stored one.`,
+      `Saved connections could not be loaded (${loadError}). Export is disabled so an incomplete list is never mistaken for the stored one.`,
     );
   }
   // Explicit field whitelist: a future bookmark field must be added here (and

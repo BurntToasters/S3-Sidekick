@@ -1522,7 +1522,7 @@ async function refreshBookmarkListUI(): Promise<void> {
   const loadError = getBookmarkLoadError();
   if (loadError) {
     setBookmarkStatus(
-      `Saved connections could not be loaded (${loadError}) Changes and export stay disabled so the stored copy is not overwritten.`,
+      `Saved connections could not be loaded (${loadError}). Changes and export stay disabled so the stored copy is not overwritten.`,
     );
   }
 
@@ -1631,7 +1631,7 @@ async function exportBookmarksToFile(): Promise<void> {
   if (loadError) {
     await showAlert(
       "Export unavailable",
-      `Saved connections could not be loaded (${loadError}) Export is disabled so an incomplete list is never mistaken for the stored one.`,
+      `Saved connections could not be loaded (${loadError}). Export is disabled so an incomplete list is never mistaken for the stored one.`,
     );
     return;
   }

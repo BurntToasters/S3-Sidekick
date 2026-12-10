@@ -152,6 +152,12 @@
   line-height: 1.45;
 }
 
+/* The global reset zeroes list padding, which hangs bullets outside the text
+   column. Indent the list so its markers sit inside it. */
+ul.setting-description {
+  padding-inline-start: 1.25em;
+}
+
 .settings-panel .setting-item {
   flex-wrap: wrap;
   row-gap: var(--space-1);

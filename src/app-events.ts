@@ -598,9 +598,8 @@ function wireAppLifecycle(): void {
     dragDropUnlisten = null;
     void disposeTransferQueueUI();
   });
-  // Long dialog copy scrolls independently; keyboard users need the message
-  // area itself in the tab order, and the title names the group for heading
-  // navigation in screen readers.
+  // The title names the message region for heading navigation in screen
+  // readers.
   const dialogTitle = document.getElementById("dialog-title");
   if (dialogTitle) {
     dialogTitle.setAttribute("role", "heading");
@@ -608,7 +607,6 @@ function wireAppLifecycle(): void {
   }
   const dialogMessage = document.getElementById("dialog-message");
   if (dialogMessage) {
-    dialogMessage.setAttribute("tabindex", "0");
     dialogMessage.setAttribute("role", "region");
     dialogMessage.setAttribute("aria-labelledby", "dialog-title");
   }

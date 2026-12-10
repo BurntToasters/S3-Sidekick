@@ -45,6 +45,13 @@ async function unlockWithPassword(page: Page): Promise<void> {
   await expect(page.locator("#lock-view")).toBeHidden();
 }
 
+/** Computed visibility of the toast stack, which must hide under the lock view. */
+async function toastVisibility(page: Page): Promise<string> {
+  return page
+    .locator("#toast-region")
+    .evaluate((el) => getComputedStyle(el).visibility);
+}
+
 /** Tab repeatedly and report whether focus ever leaves the scope selector. */
 async function tabStaysWithin(page: Page, scope: string): Promise<boolean> {
   for (let press = 0; press < 8; press += 1) {
@@ -149,6 +156,27 @@ test("Tab stays inside the Touch ID wait overlay while it is shown", async ({
     testInfo,
     SUITE,
     "biometric-wait-tab-trap",
+    await readMockCallLog(page),
+  );
+});
+
+test("toasts stay hidden while the lock view is shown", async ({
+  page,
+}, testInfo) => {
+  await openUnlockedListing(page);
+  await expect.poll(() => toastVisibility(page)).toBe("visible");
+
+  await autoLockWhileOpen(page);
+  await expect.poll(() => toastVisibility(page)).toBe("hidden");
+
+  await unlockWithPassword(page);
+  await expect.poll(() => toastVisibility(page)).toBe("visible");
+
+  await saveArtifact(
+    page,
+    testInfo,
+    SUITE,
+    "toasts-hidden-under-lock",
     await readMockCallLog(page),
   );
 });

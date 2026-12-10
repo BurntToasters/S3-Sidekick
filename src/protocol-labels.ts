@@ -14,6 +14,10 @@ export interface ProtocolLabels {
   sidebarLabel: string;
   sidebarResizeLabel: string;
   sidebarToggleLabel: string;
+  sidebarCloseLabel: string;
+  clearFilterLabel: string;
+  listingLabel: string;
+  browserLabel: string;
   filterLabel: string;
   filterPlaceholder: string;
   noEntriesTitle: string;
@@ -48,6 +52,10 @@ const S3_LABELS: ProtocolLabels = {
   sidebarLabel: "Buckets",
   sidebarResizeLabel: "Resize bucket sidebar",
   sidebarToggleLabel: "Toggle buckets",
+  sidebarCloseLabel: "Close bucket sidebar",
+  clearFilterLabel: "Clear object filter",
+  listingLabel: "Objects",
+  browserLabel: "Object browser",
   filterLabel: "Filter buckets",
   filterPlaceholder: "Filter buckets…",
   noEntriesTitle: "No buckets found",
@@ -82,6 +90,10 @@ const SFTP_LABELS: ProtocolLabels = {
   sidebarLabel: "Servers",
   sidebarResizeLabel: "Resize server sidebar",
   sidebarToggleLabel: "Toggle servers",
+  sidebarCloseLabel: "Close server sidebar",
+  clearFilterLabel: "Clear file filter",
+  listingLabel: "Files",
+  browserLabel: "File browser",
   filterLabel: "Filter servers",
   filterPlaceholder: "Filter…",
   noEntriesTitle: "No servers found",

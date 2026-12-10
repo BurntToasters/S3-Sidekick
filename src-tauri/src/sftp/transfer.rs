@@ -49,8 +49,9 @@ use tauri::Emitter;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use super::fs::{
-    already_exists, best_effort_remove_file, call, free_backup_path, is_dir, is_symlink, kind_of,
-    leftover_backup_warning, settle, validated_path, CallError, LEASE_NAMESPACE, MAX_NAME_BYTES,
+    already_exists, best_effort_remove_file, bounded_cleanup, call, free_backup_path, is_dir,
+    is_symlink, kind_of, leftover_backup_warning, settle, validated_path, CallError,
+    BEST_EFFORT_CLEANUP_TIMEOUT, LEASE_NAMESPACE, MAX_NAME_BYTES,
 };
 use super::path::{join_remote, split_parent};
 use super::session::{map_sftp_error, require_session, RegisteredSftp, SftpFailure, SftpHandle};
@@ -69,7 +70,6 @@ const PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(100);
 const CHECKPOINT_STEP_BYTES: u64 = 16 * 1024 * 1024;
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(3);
 const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-const BEST_EFFORT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 const TEMP_NONCE_ATTEMPTS: usize = 8;
 /// Mode of the temp file while it holds the bytes of an overwrite, so the new content is never
 /// readable by more users than the file it replaces.
@@ -1716,12 +1716,8 @@ async fn download_body<R: tauri::Runtime>(
     if after_path != remote {
         return Err(Stop::Changed(CHANGED_DURING_DOWNLOAD.to_string()));
     }
-    if tokio::time::timeout(BEST_EFFORT_CLEANUP_TIMEOUT, remote_file.close())
-        .await
-        .is_err()
-    {
-        handle.shutdown.cancel();
-    }
+    // A slow close is abandoned after the cleanup bound; the session stays open.
+    let _ = bounded_cleanup(BEST_EFFORT_CLEANUP_TIMEOUT, remote_file.close()).await;
 
     local
         .flush()

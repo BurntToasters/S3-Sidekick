@@ -1820,8 +1820,8 @@ async fn pick_upload_files(
     default_path: Option<String>,
 ) -> Result<Vec<PickedPath>, String> {
     use tauri_plugin_dialog::DialogExt;
-    let default_directory = picker_default_directory(default_path);
     let paths = security::run_blocking(move || {
+        let default_directory = picker_default_directory(default_path);
         let mut dialog = app.dialog().file().set_title("Select files to upload");
         if let Some(directory) = default_directory {
             dialog = dialog.set_directory(directory);
@@ -1855,8 +1855,8 @@ async fn pick_upload_folder(
     default_path: Option<String>,
 ) -> Result<Vec<PickedPath>, String> {
     use tauri_plugin_dialog::DialogExt;
-    let default_directory = picker_default_directory(default_path);
     let paths = security::run_blocking(move || {
+        let default_directory = picker_default_directory(default_path);
         let mut dialog = app.dialog().file().set_title("Select folder(s) to upload");
         if let Some(directory) = default_directory {
             dialog = dialog.set_directory(directory);
@@ -1905,8 +1905,8 @@ async fn pick_download_file(
     let title = title
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "Save download".to_string());
-    let default_directory = picker_default_directory(default_directory);
     let path = security::run_blocking(move || {
+        let default_directory = picker_default_directory(default_directory);
         let mut dialog = app.dialog().file().set_title(title);
         if let Some(directory) = default_directory {
             dialog = dialog.set_directory(directory);
@@ -1946,8 +1946,8 @@ async fn pick_download_directory(
     let title = title
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "Select destination folder".to_string());
-    let default_directory = picker_default_directory(default_directory);
     let path = security::run_blocking(move || {
+        let default_directory = picker_default_directory(default_directory);
         let mut dialog = app.dialog().file().set_title(title);
         if let Some(directory) = default_directory {
             dialog = dialog.set_directory(directory);
@@ -2000,9 +2000,9 @@ async fn pick_text_export(
     let title = title
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "Export text".to_string());
-    let default_directory = picker_default_directory(default_directory);
     let dialog_app = app.clone();
     let path = security::run_blocking(move || {
+        let default_directory = picker_default_directory(default_directory);
         let mut dialog = dialog_app
             .dialog()
             .file()

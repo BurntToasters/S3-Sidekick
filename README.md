@@ -24,7 +24,7 @@ S3 Sidekick browses S3-compatible storage and SFTP servers.
 
 ## Quickstart (development)
 
-Requirements: Node 24+ (26.13.0 is the tested CI line), the Rust version
+Requirements: Node `^24.22.1` or `>=26.13.0` (26.13.0 is the tested CI line), the Rust version
 pinned in `rust-toolchain.toml`, and the platform Tauri prerequisites. On
 Linux, `npm run setup:linux` installs the GTK/WebKit and Flatpak toolchain.
 

@@ -2400,6 +2400,8 @@ async function resumeRecoveredTransfersOnce(): Promise<void> {
     const warning = includesMove
       ? " Some recovered moves may delete their source objects after verifying the copied destination."
       : "";
+    const promptConnectionId = state.connectionId;
+    const promptConnectionIdentity = state.connectionIdentity;
     const confirmed = await showConfirm(
       "Bind recovered transfers",
       `Beta.4 did not record which account owned these ${legacyItems.length} transfer(s). Bind them to the currently connected endpoint ${state.endpoint} for bucket(s) ${buckets || "unknown"}?${warning}`,
@@ -2409,7 +2411,14 @@ async function resumeRecoveredTransfersOnce(): Promise<void> {
         okDanger: includesMove,
       },
     );
-    if (!confirmed) {
+    // The prompt named the session that was connected when it opened. A
+    // disconnect or account switch while it was open means the answer does not
+    // apply to the session that is connected now, so nothing is bound.
+    const sameSessionAsPrompt =
+      state.connected &&
+      state.connectionId === promptConnectionId &&
+      state.connectionIdentity === promptConnectionIdentity;
+    if (!confirmed || !sameSessionAsPrompt) {
       // Keep them parked, not queued: unbound rows cannot run, and a worker
       // claiming them would fail them for a missing account identity.
       for (const item of legacyItems) {
@@ -2744,6 +2753,13 @@ function resumeBlockedReason(item: TransferItem): string | null {
 
 function resumeAllTransfers(): void {
   queuePaused = false;
+  // Without a live account nothing can resume; say why instead of doing nothing.
+  if (
+    (!state.connected || !state.connectionIdentity) &&
+    queue.some((item) => item.paused)
+  ) {
+    showToast("Connect to resume paused transfers.", { type: "info" });
+  }
   for (const item of queue) {
     // Only resume paused rows that belong to the current authenticated session
     // and protocol; unbound legacy rows or other accounts remain paused.

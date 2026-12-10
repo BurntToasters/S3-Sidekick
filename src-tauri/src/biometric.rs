@@ -637,7 +637,7 @@ mod platform {
     static AUTH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     const BLOCK_IS_GLOBAL: i32 = 1 << 28;
-    const LA_POLICY_DEVICE_OWNER_AUTHENTICATION: isize = 1;
+    const LA_POLICY_DEVICE_OWNER_AUTHENTICATION_WITH_BIOMETRICS: isize = 1;
     const AUTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
     fn auth_state() -> &'static AuthState {
@@ -758,7 +758,7 @@ mod platform {
             objc2::rc::autoreleasepool(|_| {
                 let _: () = objc2::msg_send![
                     &*ctx,
-                    evaluatePolicy: LA_POLICY_DEVICE_OWNER_AUTHENTICATION,
+                    evaluatePolicy: LA_POLICY_DEVICE_OWNER_AUTHENTICATION_WITH_BIOMETRICS,
                     localizedReason: reason.as_concrete_TypeRef() as *const c_void,
                     reply: block as *const c_void
                 ];

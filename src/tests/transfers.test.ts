@@ -2528,6 +2528,115 @@ describe("transfer recovery ownership", () => {
     expect(downloadIndex).toBeGreaterThan(bindingSaveIndex);
   });
 
+  describe("bind prompt while the session changes", () => {
+    const legacyDownloadManifest = {
+      ...EMPTY_HYDRATION,
+      manifest_json: JSON.stringify(recoveredDownload(3, false)),
+    };
+
+    function legacyRecoveryInvoke(cmd: string): unknown {
+      if (cmd === "load_transfer_manifest") return legacyDownloadManifest;
+      if (cmd === "transfer_checkpoint_gc") return 0;
+      if (cmd === "discard_download_scratch") return undefined;
+      if (cmd === "path_exists") return false;
+      if (cmd === "head_object") return { content_length: 5 };
+      if (cmd === "download_object") return 5;
+      return undefined;
+    }
+
+    /** Latest saved copy of the recovered row, as the durable manifest holds it. */
+    function lastSavedRecoveredRow(): Record<string, unknown> | undefined {
+      const saves = mockInvoke.mock.calls.filter(
+        ([cmd]) => cmd === "save_transfer_manifest",
+      );
+      for (let i = saves.length - 1; i >= 0; i -= 1) {
+        const payload = saves[i]?.[1] as { json?: unknown } | undefined;
+        const manifest = JSON.parse(String(payload?.json ?? "{}")) as {
+          items?: Array<Record<string, unknown>>;
+        };
+        const row = manifest.items?.find(
+          (item) => item.key === "docs/recovered.txt",
+        );
+        if (row) return row;
+      }
+      return undefined;
+    }
+
+    async function answerBindPromptAfterSessionChange(
+      mutateSession: (state: {
+        connected: boolean;
+        connectionId: string;
+        connectionIdentity: string;
+      }) => void,
+    ): Promise<void> {
+      const transfers = await loadTransfersModule();
+      const { state } = await import("../state.ts");
+      document.body.insertAdjacentHTML(
+        "beforeend",
+        '<div id="dialog-overlay"></div>',
+      );
+      mockShowChoiceDialog.mockResolvedValue("resume");
+      let answerBindPrompt: (confirmed: boolean) => void = () => undefined;
+      mockShowConfirm.mockImplementation(
+        () =>
+          new Promise<boolean>((resolve) => {
+            answerBindPrompt = resolve;
+          }),
+      );
+      mockInvoke.mockImplementation(async (cmd) =>
+        legacyRecoveryInvoke(String(cmd)),
+      );
+
+      const recovering = transfers.recoverPendingTransfers();
+      await vi.waitFor(() => expect(mockShowConfirm).toHaveBeenCalledTimes(1));
+      // The user disconnects or switches account while the prompt is open.
+      mutateSession(state);
+      answerBindPrompt(true);
+      await recovering;
+    }
+
+    it("keeps legacy rows unbound when the account changes while the prompt is open", async () => {
+      await answerBindPromptAfterSessionChange((state) => {
+        state.connectionId = "switched-session";
+        state.connectionIdentity = "other-identity";
+      });
+
+      expect(mockInvoke).not.toHaveBeenCalledWith(
+        "download_object",
+        expect.anything(),
+      );
+      await vi.waitFor(() => {
+        expect(lastSavedRecoveredRow()).toMatchObject({
+          paused: true,
+          legacyConnectionUnbound: true,
+        });
+      });
+      const row = lastSavedRecoveredRow();
+      expect(row?.connectionId).not.toBe("switched-session");
+      expect(row?.connectionIdentity).toBeUndefined();
+    });
+
+    it("keeps legacy rows unbound when the app disconnects while the prompt is open", async () => {
+      await answerBindPromptAfterSessionChange((state) => {
+        state.connected = false;
+      });
+
+      expect(mockInvoke).not.toHaveBeenCalledWith(
+        "download_object",
+        expect.anything(),
+      );
+      await vi.waitFor(() => {
+        expect(lastSavedRecoveredRow()).toMatchObject({
+          paused: true,
+          legacyConnectionUnbound: true,
+        });
+      });
+      const row = lastSavedRecoveredRow();
+      expect(row?.connectionId).toBeUndefined();
+      expect(row?.connectionIdentity).toBeUndefined();
+    });
+  });
+
   it("keeps terminal failures in the durable manifest", async () => {
     const transfers = await loadTransfersModule();
     await transfers.recoverPendingTransfers();
@@ -3840,5 +3949,103 @@ describe("transfer audit 0.13.0 queue fixes", () => {
       expect(btn?.disabled).toBe(true);
       expect(btn?.title).toContain("Switch back to the original connection");
     });
+  });
+});
+
+describe("resume all feedback", () => {
+  const mockShowToast = vi.fn<(...args: unknown[]) => void>();
+  const CONNECT_TO_RESUME = "Connect to resume paused transfers.";
+
+  beforeEach(() => {
+    vi.doMock("../toast.ts", async (importOriginal) => ({
+      ...(await importOriginal<typeof import("../toast.ts")>()),
+      showToast: mockShowToast,
+    }));
+    mockShowToast.mockReset();
+  });
+
+  afterEach(() => {
+    vi.doUnmock("../toast.ts");
+  });
+
+  function connectToResumeToasts(): unknown[][] {
+    return mockShowToast.mock.calls.filter(
+      ([text]) => text === CONNECT_TO_RESUME,
+    );
+  }
+
+  async function pausedUploadRow(
+    transfers: Awaited<ReturnType<typeof loadTransfersModule>>,
+  ): Promise<void> {
+    transfers.enqueuePaths([uploadSelection("C:\\tmp\\resume-all.txt")], "p/");
+    await flushMicrotasks(2);
+    document
+      .querySelector<HTMLButtonElement>(".transfer-item .transfer-pause")
+      ?.click();
+    await vi.waitFor(() =>
+      expect(
+        document.querySelector(".transfer-item")?.textContent ?? "",
+      ).toContain("Paused"),
+    );
+  }
+
+  it("tells the user to connect when Resume All cannot resume paused rows while disconnected", async () => {
+    const resumeAll = document.createElement("button");
+    resumeAll.id = "transfer-resume-all";
+    document.body.append(resumeAll);
+    const transfers = await loadTransfersModule();
+    const { state } = await import("../state.ts");
+    state.currentSettings.maxConcurrentTransfers = 0;
+    await transfers.initTransferQueueUI();
+    await pausedUploadRow(transfers);
+
+    state.connected = false;
+    state.connectionIdentity = "";
+    resumeAll.click();
+    await flushMicrotasks(4);
+
+    expect(connectToResumeToasts()).toHaveLength(1);
+    expect(connectToResumeToasts()[0]?.[1]).toEqual({ type: "info" });
+    expect(
+      document.querySelector(".transfer-item")?.textContent ?? "",
+    ).toContain("Paused");
+    resumeAll.remove();
+  });
+
+  it("does not show the connect hint when Resume All runs while connected", async () => {
+    const resumeAll = document.createElement("button");
+    resumeAll.id = "transfer-resume-all";
+    document.body.append(resumeAll);
+    const transfers = await loadTransfersModule();
+    const { state } = await import("../state.ts");
+    state.currentSettings.maxConcurrentTransfers = 0;
+    await transfers.initTransferQueueUI();
+    await pausedUploadRow(transfers);
+
+    resumeAll.click();
+    await flushMicrotasks(4);
+
+    expect(connectToResumeToasts()).toHaveLength(0);
+    resumeAll.remove();
+  });
+
+  it("does not show the connect hint when disconnected with no paused rows", async () => {
+    const resumeAll = document.createElement("button");
+    resumeAll.id = "transfer-resume-all";
+    document.body.append(resumeAll);
+    const transfers = await loadTransfersModule();
+    const { state } = await import("../state.ts");
+    state.currentSettings.maxConcurrentTransfers = 0;
+    await transfers.initTransferQueueUI();
+    transfers.enqueuePaths([uploadSelection("C:\\tmp\\queued.txt")], "p/");
+    await flushMicrotasks(2);
+
+    state.connected = false;
+    state.connectionIdentity = "";
+    resumeAll.click();
+    await flushMicrotasks(4);
+
+    expect(connectToResumeToasts()).toHaveLength(0);
+    resumeAll.remove();
   });
 });

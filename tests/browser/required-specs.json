@@ -3,7 +3,7 @@
     "chromium",
     "webkit"
   ],
-  "testCount": 1090,
+  "testCount": 1092,
   "specs": {
     "a01-lock-security.spec.ts": 6,
     "first-run.spec.ts": 4,
@@ -27,7 +27,7 @@
     "ux-inspector-edits.spec.ts": 34,
     "ux-inspector-palette.spec.ts": 14,
     "ux-inspector-preview.spec.ts": 26,
-    "ux-lock-overlays.spec.ts": 6,
+    "ux-lock-overlays.spec.ts": 8,
     "ux-lock-view.spec.ts": 24,
     "ux-modal-infra.spec.ts": 28,
     "ux-objects.spec.ts": 26,
@@ -46,5 +46,5 @@
     "ux-transfer-engine.spec.ts": 16,
     "ux-visual-tour.spec.ts": 112
   },
-  "titlesSha256": "50fd6e9ba9739ea1aa956feb61c9b9d6968adc2eb39af0bbb0cd6bc4ec652b44"
+  "titlesSha256": "a09640b7ce8aef70fefd187b318ba1509e89b855333ee27b110d3fe42729bfa7"
 }
