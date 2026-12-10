@@ -357,4 +357,27 @@ describe("lock view in the modal layer (H-10)", () => {
     ).toBe(false);
     expect(document.activeElement).toBe(opener);
   });
+
+  it("sets initial nav-back and nav-forward shortcut tooltips for macOS and non-macOS", async () => {
+    const navBack = document.createElement("button");
+    navBack.id = "nav-back";
+    navBack.title = "Back (Alt+Left)";
+    const navForward = document.createElement("button");
+    navForward.id = "nav-forward";
+    navForward.title = "Forward (Alt+Right)";
+    document.body.append(navBack, navForward);
+
+    const { state } = await import("../state.ts");
+    const layout = await import("../app-layout.ts");
+
+    state.platformName = "macos";
+    layout.updateShortcutChips();
+    expect(navBack.title).toBe("Back (\u2325\u2190)");
+    expect(navForward.title).toBe("Forward (\u2325\u2192)");
+
+    state.platformName = "windows";
+    layout.updateShortcutChips();
+    expect(navBack.title).toBe("Back (Alt+Left)");
+    expect(navForward.title).toBe("Forward (Alt+Right)");
+  });
 });

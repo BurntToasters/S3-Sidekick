@@ -630,7 +630,7 @@ const BAR_OVERFLOW_ACTIONS: ReadonlyArray<
 ];
 
 /** The fixed More menu plus any selection-bar buttons hidden by narrow layout. */
-function moreMenuItems(): MenuItem[] {
+export function moreMenuItems(): MenuItem[] {
   const context = currentActionContext();
   const items: MenuItem[] = [];
   for (const [id, buttonId] of BAR_OVERFLOW_ACTIONS) {
@@ -642,7 +642,10 @@ function moreMenuItems(): MenuItem[] {
     if (!action || !isOfferedFor(id, context) || !action.isAvailable(context)) {
       continue;
     }
-    const reason = action.disabledReason?.(context) ?? undefined;
+    const deleteBusy = id === "delete" && context.deleteInFlight;
+    const reason = deleteBusy
+      ? "Delete in progress"
+      : (action.disabledReason?.(context) ?? undefined);
     items.push({
       label: resolveActionLabel(action, context),
       action: id,

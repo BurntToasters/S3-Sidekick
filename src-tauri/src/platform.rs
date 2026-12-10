@@ -489,6 +489,24 @@ fn host_reveal_platform() -> RevealPlatform {
     }
 }
 
+fn windows_reveal_arg(target: &std::path::Path) -> Result<String, String> {
+    let target_text = target
+        .to_str()
+        .ok_or_else(|| "Path cannot be represented as UTF-8 for Windows Explorer.".to_string())?;
+    if target_text.contains('"') || target_text.contains('\0') {
+        return Err("Refusing to reveal a path containing quotes or NUL bytes.".to_string());
+    }
+    if target.parent().is_none() || target_text.ends_with('\\') || target_text.ends_with('/') {
+        return Err(format!(
+            "Refusing to reveal a root or trailing-separator path in Windows Explorer: {}",
+            target.display()
+        ));
+    }
+    // Quote only the target path so `explorer.exe` parses paths with
+    // spaces cleanly without wrapping the `/select,` switch itself.
+    Ok(format!("/select,\"{}\"", target_text))
+}
+
 /// Build the opener command that shows the granted path in the file manager,
 /// without running it. Kept apart from the spawn so tests can check the argv
 /// on any host. Every platform refuses relative, missing, and link targets
@@ -520,20 +538,10 @@ fn reveal_plan(platform: RevealPlatform, granted: &GrantedPath) -> Result<Reveal
                 ]),
             })
         }
-        RevealPlatform::Windows => {
-            let target_text = target.to_str().ok_or_else(|| {
-                "Path cannot be represented as UTF-8 for Windows Explorer.".to_string()
-            })?;
-            if target_text.contains('"') || target_text.contains('\0') {
-                return Err("Refusing to reveal a path containing quotes or NUL bytes.".to_string());
-            }
-            // Quote only the target path so `explorer.exe` parses paths with
-            // spaces cleanly without wrapping the `/select,` switch itself.
-            Ok(RevealPlan {
-                program: "explorer",
-                args: RevealArgs::WindowsRaw(format!("/select,\"{}\"", target_text)),
-            })
-        }
+        RevealPlatform::Windows => Ok(RevealPlan {
+            program: "explorer",
+            args: RevealArgs::WindowsRaw(windows_reveal_arg(&target)?),
+        }),
         RevealPlatform::Linux => {
             // Linux file managers can only open folders, so pass the parent
             // folder. The file itself never reaches xdg-open.
@@ -1266,6 +1274,28 @@ mod tests {
         assert!(RELAUNCH_HELPER_SCRIPT.contains("-gt \"$4\""));
         assert!(RELAUNCH_HELPER_SCRIPT.contains("exec \"$3\" \"$2\""));
         assert!(!RELAUNCH_HELPER_SCRIPT.contains("/usr/bin/open"));
+    }
+
+    #[test]
+    fn windows_reveal_arg_rejects_trailing_separators_quotes_and_nul() {
+        assert_eq!(
+            windows_reveal_arg(std::path::Path::new(
+                r"C:\Users\demo\My Folder\report 1.txt"
+            )),
+            Ok(r#"/select,"C:\Users\demo\My Folder\report 1.txt""#.to_string())
+        );
+        for bad in [
+            r"C:\",
+            r"C:\Users\demo\",
+            "C:/Users/demo/",
+            r#"C:\bad"name.txt"#,
+            "C:\\bad\0name.txt",
+        ] {
+            assert!(
+                windows_reveal_arg(std::path::Path::new(bad)).is_err(),
+                "{bad} must be rejected"
+            );
+        }
     }
 
     #[test]

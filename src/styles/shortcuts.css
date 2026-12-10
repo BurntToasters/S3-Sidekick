@@ -11,12 +11,6 @@
   color: var(--text-secondary);
 }
 
-.dialog-box--content .dialog-box__message:focus-visible {
-  outline: var(--focus-ring-width) solid var(--focus-ring-color);
-  outline-offset: 2px;
-  border-radius: var(--radius-sm);
-}
-
 .shortcut-list {
   display: flex;
   flex-direction: column;

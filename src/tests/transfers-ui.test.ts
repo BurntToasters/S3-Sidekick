@@ -458,6 +458,22 @@ describe("transfer row contracts (UX audit 0.12.0)", () => {
     ).toBe(true);
   });
 
+  it("disables the resume control with an explanatory label when resumeBlockedReason is set", async () => {
+    const { renderTransferRow } = await loadTransfersModule();
+    const template = document.createElement("template");
+    template.innerHTML = renderTransferRow(transferFixture({ paused: true }), {
+      resumeBlockedReason:
+        "Switch back to the original connection to resume this transfer.",
+    });
+    const row = template.content.firstElementChild as HTMLElement;
+    const btn = row.querySelector<HTMLButtonElement>(".transfer-pause");
+    expect(btn?.disabled).toBe(true);
+    expect(btn?.title).toContain("Switch back to the original connection");
+    expect(btn?.getAttribute("aria-label")).toContain(
+      "Switch back to the original connection",
+    );
+  });
+
   it("does not call a healthy single-request upload stalled", () => {
     const item = transferFixture({
       operation: "upload",

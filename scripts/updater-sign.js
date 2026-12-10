@@ -71,10 +71,15 @@ function walk(directory) {
 }
 
 function artifactMatchesVersion(name, releaseVersion) {
-  const versions = name.match(
-    /\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?/g,
+  if (!/\d+\.\d+\.\d+/.test(name)) return true;
+  const escaped = releaseVersion.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  // Match exact version tokens without swallowing installer suffixes like `-setup.exe`,
+  // while still rejecting prerelease/sub-patch extensions such as `-beta.2` or `.1`.
+  const pattern = new RegExp(
+    `(?:^|[^0-9A-Za-z.])${escaped}(?!(?:-(?:alpha|beta|rc|pre|dev)\\b|-\\d|\\.\\d))(?=$|[^0-9A-Za-z])`,
+    "i",
   );
-  return !versions || versions.some((value) => value === releaseVersion);
+  return pattern.test(name);
 }
 
 function isUpdaterArtifact(filePath) {
@@ -100,13 +105,8 @@ function assertSigningCredential(environment = process.env) {
   }
 }
 
-function signUpdaterArtifacts({
-  targetRootPath = targetRoot,
-  environment = process.env,
-  appVersion,
-} = {}) {
+function collectUpdaterArtifacts(targetRootPath = targetRoot, appVersion) {
   const version = appVersion ?? readAppVersion();
-  assertSigningCredential(environment);
   const artifacts = updaterSearchDirs(targetRootPath)
     .flatMap((directory) => walk(directory))
     .filter(
@@ -114,6 +114,28 @@ function signUpdaterArtifacts({
         isUpdaterArtifact(filePath) &&
         artifactMatchesVersion(path.basename(filePath), version),
     );
+  const byBasename = new Map();
+  for (const artifact of artifacts) {
+    const base = path.basename(artifact);
+    const existing = byBasename.get(base);
+    if (existing) {
+      throw new Error(
+        `Conflicting updater artifacts found for ${base}: ${existing} and ${artifact}.`,
+      );
+    }
+    byBasename.set(base, artifact);
+  }
+  return artifacts;
+}
+
+function signUpdaterArtifacts({
+  targetRootPath = targetRoot,
+  environment = process.env,
+  appVersion,
+} = {}) {
+  const version = appVersion ?? readAppVersion();
+  assertSigningCredential(environment);
+  const artifacts = collectUpdaterArtifacts(targetRootPath, version);
   if (artifacts.length === 0) {
     throw new Error(`No updater artifacts found under ${targetRootPath}.`);
   }
@@ -150,7 +172,9 @@ if (isDirectExecution(import.meta.url)) {
 }
 
 export {
+  artifactMatchesVersion,
   assertSigningCredential,
+  collectUpdaterArtifacts,
   isUpdaterArtifact,
   readAppVersion,
   signUpdaterArtifacts,

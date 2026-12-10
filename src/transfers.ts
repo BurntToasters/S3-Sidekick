@@ -1154,14 +1154,14 @@ function shouldRetryError(err: unknown): boolean {
   }
 
   return (
-    /\btimed?\s*out\b(?![.\w-])/.test(text) ||
-    /\btimeout\b(?![.\w-])/.test(text) ||
+    /\btimed?\s*out\b(?![\w-]|\.\w)/.test(text) ||
+    /\btimeout\b(?![\w-]|\.\w)/.test(text) ||
     text.includes("connection reset") ||
     text.includes("connection closed") ||
-    /\bnetwork\b(?![.\w-])/.test(text) ||
+    /\bnetwork\b(?![\w-]|\.\w)/.test(text) ||
     text.includes("temporar") ||
     /\bslow\s*down\b|\bslowdown\b/.test(text) ||
-    /\bdispatch\b(?![.\w-])/.test(text)
+    /\bdispatch\b(?![\w-]|\.\w)/.test(text)
   );
 }
 
@@ -2483,6 +2483,10 @@ async function resumeRecoveredTransfersOnce(): Promise<void> {
     writeQueueManifest();
   }
 
+  // Keep row controls (such as foreign-account resume locks) synchronized with
+  // the newly active session even when no claimable items start running.
+  queueRender();
+
   // The queue can run for hours. Callers (the connect flow) must not stay
   // busy until it drains, so start it and return.
   void processQueue().catch((err: unknown) => {
@@ -2721,11 +2725,21 @@ function pauseAllTransfers(): void {
   writeQueueManifest();
 }
 
+const OTHER_CONNECTION_RESUME_REASON =
+  "Switch back to the original connection to resume this transfer.";
+
 function canResumeInCurrentSession(item: TransferItem): boolean {
   if (!state.connected || !state.connectionIdentity) return false;
   if (transferProtocolOf(item) !== sessionProtocol(state)) return false;
   if (!item.connectionIdentity) return false;
   return item.connectionIdentity === state.connectionIdentity;
+}
+
+function resumeBlockedReason(item: TransferItem): string | null {
+  if (!item.paused || !state.connected || canResumeInCurrentSession(item)) {
+    return null;
+  }
+  return OTHER_CONNECTION_RESUME_REASON;
 }
 
 function resumeAllTransfers(): void {
@@ -2748,7 +2762,9 @@ function togglePauseTransferItem(id: number): void {
   const item = queue.find((row) => row.id === id);
   if (!item) return;
   if (item.paused) {
-    if (state.connected && !canResumeInCurrentSession(item)) {
+    const blockedReason = resumeBlockedReason(item);
+    if (blockedReason) {
+      showToast(blockedReason, { type: "info" });
       return;
     }
     if (resume(item)) {
@@ -2849,10 +2865,12 @@ function rowRenderOptions(
 ): {
   selectedTransferId: number | null;
   holdLabel: string | null;
+  resumeBlockedReason: string | null;
 } {
   return {
     selectedTransferId,
     holdLabel: rowHoldLabel(item, endpointHold),
+    resumeBlockedReason: resumeBlockedReason(item),
   };
 }
 

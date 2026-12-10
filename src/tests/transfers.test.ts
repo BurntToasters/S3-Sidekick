@@ -3768,4 +3768,77 @@ describe("transfer audit 0.13.0 queue fixes", () => {
     );
     expect(calls).toBe(1);
   });
+
+  it("still retries real timeout errors that end with sentence punctuation", async () => {
+    const transfers = await loadTransfersModule();
+    const { state } = await import("../state.ts");
+    state.currentBucket = "bucket-a";
+    state.currentSettings.transferRetryAttempts = 2;
+    state.currentSettings.transferRetryBaseMs = 1;
+    let calls = 0;
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "load_transfer_manifest") return EMPTY_HYDRATION;
+      if (cmd === "transfer_checkpoint_gc") return 0;
+      if (cmd === "object_exists") return false;
+      if (cmd === "head_object") return { content_length: 10 };
+      if (cmd === "download_object") {
+        calls += 1;
+        if (calls === 1) {
+          throw new Error("Request timed out.");
+        }
+        return 10;
+      }
+      return undefined;
+    });
+
+    await transfers.initTransferQueueUI();
+    transfers.enqueueDownloads([
+      {
+        bucket: "bucket-a",
+        key: "archive/report.txt",
+        destination: "C:\\tmp\\report.txt",
+        destinationToken: "grant",
+      },
+    ]);
+    await vi.waitFor(() =>
+      expect(
+        document.getElementById("transfer-list")?.textContent ?? "",
+      ).toContain("Completed"),
+    );
+    expect(calls).toBe(2);
+  });
+
+  it("disables and explains the per-row resume control for another connection's paused transfer", async () => {
+    const transfers = await loadTransfersModule();
+    const { state } = await import("../state.ts");
+    state.currentSettings.maxConcurrentTransfers = 0;
+    state.connectionIdentity = "other-ident";
+
+    await transfers.initTransferQueueUI();
+    await transfers.recoverPendingTransfers();
+    transfers.enqueuePaths([uploadSelection("C:\\tmp\\foreign.txt")], "p/");
+    await flushMicrotasks(2);
+
+    const getForeignRow = () =>
+      Array.from(
+        document.querySelectorAll<HTMLElement>("#transfer-list .transfer-item"),
+      ).find((row) => row.textContent?.includes("foreign.txt"));
+
+    getForeignRow()
+      ?.querySelector<HTMLButtonElement>(".transfer-pause")
+      ?.click();
+    await vi.waitFor(() =>
+      expect(getForeignRow()?.textContent ?? "").toContain("Paused"),
+    );
+
+    state.connectionId = "test-connection-2";
+    state.connectionIdentity = "test-identity";
+    await transfers.resumeRecoveredTransfersAfterConnect();
+    await vi.waitFor(() => {
+      const btn =
+        getForeignRow()?.querySelector<HTMLButtonElement>(".transfer-pause");
+      expect(btn?.disabled).toBe(true);
+      expect(btn?.title).toContain("Switch back to the original connection");
+    });
+  });
 });

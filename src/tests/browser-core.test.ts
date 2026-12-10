@@ -71,6 +71,7 @@ function renderFixture(): void {
     <div id="load-more-row"></div>
     <span id="statusbar-count"></span>
     <span id="object-count"></span>
+    <button id="sidebar-toggle"><span class="lucide-icon" data-icon="database"></span></button>
     <button id="nav-back"></button>
     <button id="nav-forward"></button>
     <button id="nav-up"></button>
@@ -1021,5 +1022,28 @@ describe("browser core rendering and selection", () => {
 
     expect(list.querySelector<HTMLElement>(".list__spacer")).not.toBeNull();
     expect(list.querySelector('[data-bucket="bucket-399"]')).not.toBeNull();
+  });
+
+  it("updates the sidebar-toggle icon between server and database for SFTP vs S3", async () => {
+    const browser = await import("../browser.ts");
+    const { state } = await import("../state.ts");
+    state.connected = true;
+    state.protocol = "sftp";
+    state.buckets = [{ name: "files.example.test", creation_date: "" }];
+    browser.renderBucketList();
+
+    expect(
+      document
+        .querySelector("#sidebar-toggle .lucide-icon")
+        ?.getAttribute("data-icon"),
+    ).toBe("server");
+
+    state.protocol = "s3";
+    browser.renderBucketList();
+    expect(
+      document
+        .querySelector("#sidebar-toggle .lucide-icon")
+        ?.getAttribute("data-icon"),
+    ).toBe("database");
   });
 });

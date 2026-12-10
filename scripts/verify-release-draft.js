@@ -130,7 +130,19 @@ export function assertDraftReleaseShape({
   }
   const required = requiredDraftAssetNames();
   const requiredSet = new Set(required);
-  const present = new Set(assetNames);
+  const duplicates = [];
+  const present = new Set();
+  for (const name of assetNames) {
+    if (present.has(name) && !duplicates.includes(name)) {
+      duplicates.push(name);
+    }
+    present.add(name);
+  }
+  if (duplicates.length > 0) {
+    throw new Error(
+      `Draft ${tag} contains duplicate assets: ${duplicates.join(", ")}.`,
+    );
+  }
   const missing = required.filter((name) => !present.has(name));
   if (missing.length > 0) {
     throw new Error(

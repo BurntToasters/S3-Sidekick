@@ -428,4 +428,28 @@ describe("dialogs", () => {
       ).classList.contains("active"),
     ).toBe(false);
   });
+
+  it("only adds tabindex=0 to #dialog-message when content overflows or uses a body node", async () => {
+    const dialogs = await import("../dialogs.ts");
+    const messageEl = document.getElementById("dialog-message") as HTMLElement;
+
+    const shortConfirm = dialogs.showConfirm("Short", "Short message");
+    expect(messageEl.hasAttribute("tabindex")).toBe(false);
+    (document.getElementById("dialog-ok") as HTMLButtonElement).click();
+    await expect(shortConfirm).resolves.toBe(true);
+
+    Object.defineProperty(messageEl, "scrollHeight", {
+      configurable: true,
+      value: 400,
+    });
+    Object.defineProperty(messageEl, "clientHeight", {
+      configurable: true,
+      value: 120,
+    });
+    const longConfirm = dialogs.showConfirm("Long", "Long scrollable message");
+    expect(messageEl.getAttribute("tabindex")).toBe("0");
+    (document.getElementById("dialog-ok") as HTMLButtonElement).click();
+    await expect(longConfirm).resolves.toBe(true);
+    expect(messageEl.hasAttribute("tabindex")).toBe(false);
+  });
 });

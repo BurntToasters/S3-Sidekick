@@ -134,7 +134,9 @@ function renderFixture(): void {
     <input id="conn-sftp-username" />
     <select id="conn-sftp-auth"><option value="password">Password</option><option value="key">Private key</option><option value="keyboard-interactive">Keyboard-interactive</option></select>
     <input id="conn-sftp-password" type="password" />
+    <button type="button" id="sftp-password-toggle" aria-pressed="false">Show</button>
     <input id="conn-sftp-passphrase" type="password" />
+    <button type="button" id="sftp-passphrase-toggle" aria-pressed="false">Show</button>
     <span id="conn-sftp-key-status"></span>
     <button type="button" id="conn-sftp-reset-hostkey" hidden>Reset host key</button>
     <button id="bookmark-save-btn"></button>
@@ -1162,8 +1164,17 @@ describe("SFTP and R2 field errors", () => {
     expect(s3Secret.value).toBe("");
 
     sftpPassword.value = "ssh-pw";
+    const sftpReveal = document.getElementById(
+      "sftp-password-toggle",
+    ) as HTMLButtonElement;
+    sftpReveal.click();
+    expect(sftpPassword.type).toBe("text");
+    expect(sftpReveal.getAttribute("aria-pressed")).toBe("true");
+
     s3Radio.checked = true;
     s3Radio.dispatchEvent(new Event("change"));
     expect(sftpPassword.value).toBe("");
+    expect(sftpPassword.type).toBe("password");
+    expect(sftpReveal.getAttribute("aria-pressed")).toBe("false");
   });
 });

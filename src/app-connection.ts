@@ -559,8 +559,8 @@ function handleProtocolChange(): void {
       const input = formInput(id);
       if (input) input.value = "";
     }
-    resetSecretRevealState();
   }
+  resetSecretRevealState();
   renderSftpKeyStatus();
   setConnectionFormError(null);
   applyProtocolLayout(nextProtocol);

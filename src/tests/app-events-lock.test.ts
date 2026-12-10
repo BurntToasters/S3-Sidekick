@@ -405,4 +405,43 @@ describe("SFTP sidebar context menu (H16)", () => {
     expect(items).toContain("Copy host name");
     expect(items).not.toContain("Copy bucket ARN");
   });
+
+  it("disables overflowed Delete in More menu while a delete operation is in flight", async () => {
+    mountIndexFixture();
+    const { state } = await import("../state.ts");
+    state.connected = true;
+    state.protocol = "s3";
+    state.currentBucket = "test-bucket";
+    state.selectedKeys.add("file.txt");
+
+    const batchDelete = document.getElementById("batch-delete")!;
+    batchDelete.dataset.operationInFlight = "true";
+    const origGetComputedStyle = window.getComputedStyle.bind(window);
+    const styleSpy = vi
+      .spyOn(window, "getComputedStyle")
+      .mockImplementation((el, pseudo) => {
+        if ((el as HTMLElement).id === "batch-delete") {
+          return { display: "none" } as CSSStyleDeclaration;
+        }
+        return origGetComputedStyle(el, pseudo);
+      });
+
+    try {
+      const { moreMenuItems } = await import("../app-events.ts");
+      const deleteItem = moreMenuItems().find(
+        (item) => "action" in item && item.action === "delete",
+      );
+      expect(deleteItem).toBeDefined();
+      expect(
+        deleteItem && "disabled" in deleteItem && deleteItem.disabled,
+      ).toBe(true);
+      expect(
+        deleteItem &&
+          "disabledReason" in deleteItem &&
+          deleteItem.disabledReason,
+      ).toBe("Delete in progress");
+    } finally {
+      styleSpy.mockRestore();
+    }
+  });
 });

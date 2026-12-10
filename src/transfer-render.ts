@@ -289,6 +289,8 @@ export interface TransferRenderOptions {
   now?: number;
   /** Why a queued row is not moving, e.g. "Queue paused". */
   holdLabel?: string | null;
+  /** Why a paused row cannot resume in the active session. */
+  resumeBlockedReason?: string | null;
 }
 
 /** Single-request uploads report only 0% and 100%; no interim progress is due. */
@@ -539,17 +541,24 @@ export function renderTransferRow(
     !t.paused &&
     t.phase !== "paused" &&
     !cancelling;
+  const resumeBlockedReason = t.paused
+    ? (options.resumeBlockedReason ?? null)
+    : null;
   const canPause =
     !(t.operation === "upload" && t.status === "uploading" && !t.paused) &&
     (t.status === "queued" || t.status === "uploading" || t.paused);
-  const pauseLabel = `${t.paused ? TRANSFER_TEXT.resume : TRANSFER_TEXT.pause} ${t.fileName}`;
+  const pauseLabel = resumeBlockedReason
+    ? `${TRANSFER_TEXT.resume} ${t.fileName} (${resumeBlockedReason})`
+    : `${t.paused ? TRANSFER_TEXT.resume : TRANSFER_TEXT.pause} ${t.fileName}`;
   const pauseButton = canPause
     ? rowControl(
         "pause",
         pauseLabel,
         t.paused ? "play" : "pause",
-        "transfer-pause",
-        cancelling,
+        resumeBlockedReason
+          ? "transfer-pause transfer-pause--unavailable"
+          : "transfer-pause",
+        cancelling || resumeBlockedReason !== null,
       )
     : pauseBlocked
       ? rowControl(

@@ -641,32 +641,25 @@ pub(super) async fn rollback_prefix_copy_unbounded(
                 ));
                 continue;
             }
-            match copy_one(
-                client,
-                bucket,
-                &backup.backup_key,
-                bucket,
+            match classify_backup_restore_result(
                 &backup.destination_key,
-                Some(backup.source_info.clone()),
-                false,
-                provider,
-                &rollback_cancel,
-            )
-            .await
-            {
-                Ok(restored) if restored.ownership_ambiguous => {
-                    failures.push(format!(
-                        "restored '{}' with ambiguous ownership; retained backup '{}'",
-                        backup.destination_key, backup.backup_key
-                    ));
-                    continue;
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    failures.push(format!(
-                        "could not recreate '{}' without overwriting a concurrent writer: {}; the destination is currently missing and retained backup '{}' is its only copy",
-                        backup.destination_key, err, backup.backup_key
-                    ));
+                &backup.backup_key,
+                copy_one(
+                    client,
+                    bucket,
+                    &backup.backup_key,
+                    bucket,
+                    &backup.destination_key,
+                    Some(backup.source_info.clone()),
+                    false,
+                    provider,
+                    &rollback_cancel,
+                )
+                .await,
+            ) {
+                BackupRestoreOutcome::Restored => {}
+                BackupRestoreOutcome::RetainBackup(message) => {
+                    failures.push(message);
                     continue;
                 }
             }
@@ -749,6 +742,32 @@ pub(super) async fn rollback_prefix_copy_unbounded(
     failures
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum BackupRestoreOutcome {
+    Restored,
+    RetainBackup(String),
+}
+
+fn classify_backup_restore_result(
+    destination_key: &str,
+    backup_key: &str,
+    result: Result<DestinationIdentity, String>,
+) -> BackupRestoreOutcome {
+    match result {
+        Ok(restored) if restored.ownership_ambiguous => BackupRestoreOutcome::RetainBackup(
+            format!(
+                "restored '{}' with ambiguous ownership; retained backup '{}'",
+                destination_key, backup_key
+            ),
+        ),
+        Ok(_) => BackupRestoreOutcome::Restored,
+        Err(err) => BackupRestoreOutcome::RetainBackup(format!(
+            "could not recreate '{}' without overwriting a concurrent writer: {}; the destination is currently missing and retained backup '{}' is its only copy",
+            destination_key, err, backup_key
+        )),
+    }
+}
+
 /// Bound automatic rollback per request, never with a deadline that can strike
 /// between removing a replacement and restoring its backup.
 ///
@@ -811,12 +830,48 @@ mod tests {
     }
 
     #[test]
-    fn ambiguous_restore_identity_flags_backup_retention() {
-        let ambiguous = DestinationIdentity {
-            etag: "e1".to_string(),
-            version_id: None,
-            ownership_ambiguous: true,
-        };
-        assert!(ambiguous.ownership_ambiguous);
+    fn backup_restore_classification_retains_backup_on_ambiguity_or_error() {
+        assert_eq!(
+            classify_backup_restore_result(
+                "dst.txt",
+                ".backup/dst.txt",
+                Ok(DestinationIdentity {
+                    etag: "e1".to_string(),
+                    version_id: None,
+                    ownership_ambiguous: false,
+                }),
+            ),
+            BackupRestoreOutcome::Restored
+        );
+
+        let ambiguous = classify_backup_restore_result(
+            "dst.txt",
+            ".backup/dst.txt",
+            Ok(DestinationIdentity {
+                etag: "e1".to_string(),
+                version_id: None,
+                ownership_ambiguous: true,
+            }),
+        );
+        assert_eq!(
+            ambiguous,
+            BackupRestoreOutcome::RetainBackup(
+                "restored 'dst.txt' with ambiguous ownership; retained backup '.backup/dst.txt'"
+                    .to_string()
+            )
+        );
+
+        let errored = classify_backup_restore_result(
+            "dst.txt",
+            ".backup/dst.txt",
+            Err("412 Precondition Failed".to_string()),
+        );
+        assert_eq!(
+            errored,
+            BackupRestoreOutcome::RetainBackup(
+                "could not recreate 'dst.txt' without overwriting a concurrent writer: 412 Precondition Failed; the destination is currently missing and retained backup '.backup/dst.txt' is its only copy"
+                    .to_string()
+            )
+        );
     }
 }

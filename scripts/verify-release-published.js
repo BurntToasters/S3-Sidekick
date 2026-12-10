@@ -7,10 +7,7 @@ import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { isDirectExecution } from "./direct-execution.js";
-import {
-  requiredDraftAssetNames,
-  requiredDraftManifestNames,
-} from "./verify-release-draft.js";
+import { requiredDraftAssetNames } from "./verify-release-draft.js";
 import {
   normalizeUpdaterSignature,
   verifyUpdaterSignature,
@@ -130,12 +127,20 @@ async function main() {
   const assets = listAssets(release.id);
   const required = requiredDraftAssetNames();
   const requiredSet = new Set(required);
-  const names = new Set(assets.map((asset) => asset.name));
-  for (const name of required) {
-    if (!names.has(name))
-      throw new Error(`Published release is missing ${name}.`);
+  const duplicates = [];
+  const names = new Set();
+  for (const asset of assets) {
+    if (names.has(asset.name) && !duplicates.includes(asset.name)) {
+      duplicates.push(asset.name);
+    }
+    names.add(asset.name);
   }
-  for (const name of requiredDraftManifestNames()) {
+  if (duplicates.length > 0) {
+    throw new Error(
+      `Published release contains duplicate assets: ${duplicates.join(", ")}.`,
+    );
+  }
+  for (const name of required) {
     if (!names.has(name))
       throw new Error(`Published release is missing ${name}.`);
   }

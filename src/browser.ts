@@ -1357,6 +1357,19 @@ function applySidebarLabels(labels: ProtocolLabels): void {
   const toggle = document.getElementById("sidebar-toggle");
   toggle?.setAttribute("title", labels.sidebarToggleLabel);
   toggle?.setAttribute("aria-label", labels.sidebarToggleLabel);
+  const toggleIcon = toggle?.querySelector(".lucide-icon");
+  if (toggleIcon) {
+    const iconName = sessionProtocol(state) === "sftp" ? "server" : "database";
+    const iconHtml = getIconHtml(iconName, {
+      className: toggleIcon.getAttribute("class") ?? "lucide-icon",
+      decorative: true,
+    });
+    if (iconHtml) {
+      const template = document.createElement("template");
+      template.innerHTML = iconHtml;
+      toggleIcon.replaceWith(template.content);
+    }
+  }
   document
     .getElementById("sidebar-resizer")
     ?.setAttribute("aria-label", labels.sidebarResizeLabel);

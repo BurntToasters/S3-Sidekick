@@ -37,7 +37,12 @@ import {
   verifyBetaManifestAssets,
   verifyBetaManifestChecksums,
 } from "./gpg-sign.js";
-import { readAppVersion, signerArgs } from "./updater-sign.js";
+import {
+  artifactMatchesVersion,
+  collectUpdaterArtifacts,
+  readAppVersion,
+  signerArgs,
+} from "./updater-sign.js";
 import { hasMinisignEnvelope } from "./validate-updater-manifest.js";
 import {
   bundleConfig,
@@ -922,6 +927,16 @@ test("draft shape rejects unexpected extra assets and live updater rejects signa
     /unexpected assets.*S3-Sidekick-Linux-x64\.deb/,
   );
 
+  assert.throws(
+    () =>
+      assertDraftReleaseShape({
+        release: { draft: true, prerelease: false },
+        assetNames: [...required, required[0]],
+        version: "0.13.0",
+      }),
+    /duplicate assets/,
+  );
+
   const manifestA = JSON.stringify({
     version: "0.13.0",
     platforms: {
@@ -950,5 +965,58 @@ test("Flatpak staging excludes test-results and report artifacts", () => {
   const root = process.cwd();
   for (const name of ["test-results", "playwright-report", "blob-report"]) {
     assert.equal(shouldStage(path.join(root, name)), false, name);
+  }
+});
+
+test("updater-sign matches hyphenated installers and rejects conflicting duplicate bundles", () => {
+  assert.equal(
+    artifactMatchesVersion("S3 Sidekick_0.13.0_x64-setup.exe", "0.13.0"),
+    true,
+  );
+  assert.equal(
+    artifactMatchesVersion("S3-Sidekick-0.13.0-setup.exe", "0.13.0"),
+    true,
+  );
+  assert.equal(
+    artifactMatchesVersion("S3-Sidekick-0.13.0-beta.2-setup.exe", "0.13.0"),
+    false,
+  );
+  assert.equal(
+    artifactMatchesVersion(
+      "S3-Sidekick-0.13.0-beta.2-setup.exe",
+      "0.13.0-beta.2",
+    ),
+    true,
+  );
+  assert.equal(
+    artifactMatchesVersion("S3 Sidekick.app.tar.gz", "0.13.0"),
+    true,
+  );
+
+  const tempTarget = fs.mkdtempSync(
+    path.join(os.tmpdir(), "s3sk-updater-dups-"),
+  );
+  try {
+    const staleDir = path.join(tempTarget, "release", "bundle", "macos");
+    const universalDir = path.join(
+      tempTarget,
+      "universal-apple-darwin",
+      "release",
+      "bundle",
+      "macos",
+    );
+    fs.mkdirSync(staleDir, { recursive: true });
+    fs.mkdirSync(universalDir, { recursive: true });
+    fs.writeFileSync(path.join(staleDir, "S3 Sidekick.app.tar.gz"), "stale");
+    fs.writeFileSync(
+      path.join(universalDir, "S3 Sidekick.app.tar.gz"),
+      "universal",
+    );
+    assert.throws(
+      () => collectUpdaterArtifacts(tempTarget, "0.13.0"),
+      /Conflicting updater artifacts.*S3 Sidekick\.app\.tar\.gz/,
+    );
+  } finally {
+    fs.rmSync(tempTarget, { recursive: true, force: true });
   }
 });

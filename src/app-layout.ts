@@ -111,6 +111,11 @@ function setTitle(id: string, title: string): void {
 
 function updateToolbarShortcutTitles(isMac: boolean): void {
   const accel = isMac ? "⌘" : "Ctrl+";
+  setTitle("nav-back", isMac ? "Back (\u2325\u2190)" : "Back (Alt+Left)");
+  setTitle(
+    "nav-forward",
+    isMac ? "Forward (\u2325\u2192)" : "Forward (Alt+Right)",
+  );
   setTitle("btn-new-folder", `New folder (${accel}N)`);
   setTitle("btn-upload", `Upload (${accel}U)`);
   setTitle("palette-hint", `Commands (${accel}K)`);
