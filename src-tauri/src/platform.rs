@@ -942,13 +942,18 @@ mod tests {
         );
     }
 
+    // Windows filesystems refuse `"` in filenames, so this on-disk fixture
+    // only exists on Unix hosts. The pure guard is covered on every host by
+    // `windows_reveal_arg_rejects_trailing_separators_quotes_and_nul`.
+    #[cfg(unix)]
     #[test]
     fn reveal_local_plan_windows_rejects_embedded_quotes() {
         let dir = reveal_scratch("windows-quote");
         let file = reveal_file(&dir, "bad\"quote.csv");
         let result = reveal_plan(RevealPlatform::Windows, &reveal_grant(&file, false));
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(result.is_err());
+        let err = result.expect_err("a quoted path must be refused");
+        assert!(err.contains("quotes"), "unexpected error: {}", err);
     }
 
     #[test]
