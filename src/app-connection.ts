@@ -49,7 +49,22 @@ import {
   clearNavHistory,
   readLastBucket,
   navigateToFolder,
+  captureNavHistory,
+  restoreNavHistory,
+  renderObjectTable,
+  setListingSort,
+  updateFilterClearButton,
 } from "./browser.ts";
+import {
+  bindActiveTab,
+  getActiveTab,
+  sameIdentity,
+  setTabSettled,
+  setTabView,
+  tabIsLive,
+  type TabIdentity,
+  type TabView,
+} from "./tabs.ts";
 import {
   addBookmark,
   getBookmarks,
@@ -128,6 +143,11 @@ let savedConnectionsLocked = false;
 let unlockHandler: (() => Promise<boolean>) | null = null;
 /** Manual Lock now flow shared with Settings; registered by app-init. */
 let lockNowHandler: (() => Promise<void>) | null = null;
+/** Opens a workspace tab for the switcher's "New…" item; registered by app-tabs. */
+let newTabHandler: (() => void) | null = null;
+
+/** Dispatched when the tab strip may need to re-render (surface or bookmark bar changed). */
+export const TABS_SURFACE_EVENT = "s3-sidekick:tabs-surface";
 
 /** Which backend the connect form is set up for. S3 is the default. */
 export type ConnectionProtocol = "s3" | "sftp";
@@ -848,6 +868,11 @@ export function setLockNowHandler(handler: () => Promise<void>): void {
   lockNowHandler = handler;
 }
 
+/** Registers the workspace-tab flow that the switcher's "New…" item runs. */
+export function setNewTabHandler(handler: () => void): void {
+  newTabHandler = handler;
+}
+
 /**
  * Run the registered unlock flow (startup/auto-lock/Settings share it), so
  * bookmarks reload and the change handler is registered in one place.
@@ -1256,15 +1281,12 @@ export function wireConnectionSwitcher(): void {
   newBtn?.setAttribute("role", "menuitem");
   newBtn?.addEventListener("click", () => {
     closeSwitcherMenu();
+    if (newTabHandler) {
+      newTabHandler();
+      return;
+    }
     startNewConnectionFromSwitcher();
   });
-  // Top-bar "+": the same flow as "New…", so one session at a time.
-  document
-    .getElementById("conn-switcher-add")
-    ?.addEventListener("click", () => {
-      closeSwitcherMenu();
-      startNewConnectionFromSwitcher();
-    });
   const manageBtn = document.getElementById("conn-switcher-manage");
   manageBtn?.setAttribute("role", "menuitem");
   manageBtn?.addEventListener("click", () => {
@@ -1291,7 +1313,7 @@ export function wireConnectionSwitcher(): void {
   });
 }
 
-/** "New…" and the top-bar "+" share this entry point and its failure report. */
+/** "New…" starts a new tab's connect form and reports its own failures. */
 function startNewConnectionFromSwitcher(): void {
   void handleNewConnection().catch((err) =>
     reportAsyncActionFailure("Start new connection", err),
@@ -1743,15 +1765,16 @@ export function refreshBookmarkBar(): void {
   refreshReconnectCard();
   refreshConnectionSwitcher();
   updateBookmarkBtn();
+  document.dispatchEvent(new Event(TABS_SURFACE_EVENT));
 }
 
+/**
+ * The connect form for a new tab: clears it and focuses the endpoint. A live
+ * session stays open; it belongs to the tab that holds it.
+ */
 export async function handleNewConnection(): Promise<void> {
   // A connect or test owns the form; clearing it now would pull inputs from under it.
   if (formDisabledByWork) return;
-  if (state.connected) {
-    if (!(await confirmSessionTeardown("Starting a new connection"))) return;
-    if (!(await handleDisconnect())) return;
-  }
   setConnectionInputs("", "", "", "");
   setInlineEditBookmark(null);
   resetProviderPresetFields();
@@ -1920,6 +1943,97 @@ async function rememberAgreedSecretSftp(
   }
 }
 
+/**
+ * Connect to the identity the live session already holds, from a tab that is
+ * not live. This tab is bound to it and shown; no connect, disconnect or secret
+ * prompt runs. Returns false when the rule does not apply.
+ */
+function reuseLiveSessionFor(identity: TabIdentity): boolean {
+  const live = liveConnectionIdentity();
+  if (live === null || !sameIdentity(live, identity)) return false;
+  if (tabIsLive(getActiveTab(), live)) return false;
+  bindActiveTab(live);
+  setConnectionUI(true);
+  // Synchronous on purpose: no extra microtask before the form's own checks.
+  void restoreActiveTabLocation();
+  return true;
+}
+
+/** Identity the SFTP form names, or null while its host, port or username is invalid. */
+function sftpFormIdentity(form: SftpFormValues): TabIdentity | null {
+  if (
+    validateSftpDraft(sftpDraftFromForm(form), { requireSecret: false }) !==
+    null
+  ) {
+    return null;
+  }
+  return {
+    protocol: "sftp",
+    endpoint: formatSftpEndpoint(form.host, Number(form.port)),
+    accessKey: form.username,
+  };
+}
+
+/** The saved connection for a tab's identity, or null. Locked saved connections never match. */
+export function findSavedConnectionForIdentity(
+  identity: TabIdentity,
+): Bookmark | null {
+  if (isSavedConnectionsLocked()) return null;
+  return (
+    getBookmarks().find(
+      (b) =>
+        (b.protocol ?? "s3") === identity.protocol &&
+        b.endpoint === identity.endpoint &&
+        b.access_key === identity.accessKey,
+    ) ?? null
+  );
+}
+
+export function savedConnectionNameForIdentity(
+  identity: TabIdentity,
+): string | null {
+  return findSavedConnectionForIdentity(identity)?.name ?? null;
+}
+
+/**
+ * Connect a tab's saved connection through the same path a saved-row click
+ * uses. Resolves whether the live session now has this identity. No saved
+ * connection means no IPC at all.
+ */
+export async function openSavedConnectionForIdentity(
+  identity: TabIdentity,
+): Promise<boolean> {
+  const saved = findSavedConnectionForIdentity(identity);
+  if (saved === null) return false;
+  await switchToBookmark(
+    saved.name,
+    saved.endpoint,
+    saved.region,
+    saved.access_key,
+    saved.secret_key,
+    saved.session_token ?? "",
+  );
+  return sameIdentity(liveConnectionIdentity(), identity);
+}
+
+/**
+ * Fill the connect form for a tab's identity. Protocol, endpoint and access key
+ * or username only: every secret, password, passphrase and token stays empty.
+ */
+export function prefillConnectionForm(identity: TabIdentity): void {
+  setInlineEditBookmark(null);
+  setConnectionFormError(null);
+  if (identity.protocol === "sftp") {
+    setSftpConnectionInputs(
+      sftpFormValuesFrom(identity.endpoint, identity.accessKey, "", {
+        auth: "password",
+      }),
+    );
+    return;
+  }
+  setConnectionInputs(identity.endpoint, "", identity.accessKey, "");
+}
+
 export async function switchToBookmark(
   name: string,
   endpoint: string,
@@ -1946,6 +2060,9 @@ export async function switchToBookmark(
   }
   // A switch supersedes any inline edit of the form.
   setInlineEditBookmark(null);
+  if (reuseLiveSessionFor({ protocol: "s3", endpoint, accessKey })) {
+    return;
+  }
   let secret = secretKey;
   let secretWasPrompted = false;
   if (!secret) {
@@ -1984,6 +2101,15 @@ export async function switchToBookmark(
  */
 async function switchToSftpBookmark(bookmark: Bookmark): Promise<void> {
   setInlineEditBookmark(null);
+  if (
+    reuseLiveSessionFor({
+      protocol: "sftp",
+      endpoint: bookmark.endpoint,
+      accessKey: bookmark.access_key,
+    })
+  ) {
+    return;
+  }
   const values = sftpValuesFromBookmark(bookmark);
   let secret = values.auth === "key" ? values.passphrase : values.password;
   let secretWasPrompted = false;
@@ -2105,8 +2231,8 @@ function setConnectionFormDisabled(disabled: boolean): void {
     "conn-sftp-key-choose",
     "conn-sftp-reset-hostkey",
     "conn-new-btn",
-    // A new connection would clear the form under a running connect or test.
-    "conn-switcher-add",
+    // A new tab would clear the form under a running connect or test.
+    "tab-new",
     "conn-switcher-new",
     "conn-saved-filter",
     "bookmark-save-btn",
@@ -2177,21 +2303,48 @@ export function handleConnectButton(): void {
   void handleConnect();
 }
 
+/**
+ * Identity of the live session, or null when none is live. Workspace tabs
+ * compare it with the identity they hold; no secret or session ID is in it.
+ */
+export function liveConnectionIdentity(): TabIdentity | null {
+  if (!state.connected || !state.endpoint || !connectedAccessKey) return null;
+  return {
+    protocol: state.protocol,
+    endpoint: state.endpoint,
+    accessKey: connectedAccessKey,
+  };
+}
+
+/**
+ * The single owner of which surface shows. The browser needs a live session
+ * and an active tab that holds its identity; otherwise the connect screen shows,
+ * even while a session is live in another tab.
+ */
 export function setConnectionUI(connected: boolean): void {
   const mainLayout = document.getElementById("main-layout");
   const connScreen = document.getElementById("connection-screen");
+  const showBrowser =
+    connected && tabIsLive(getActiveTab(), liveConnectionIdentity());
+  state.browserVisible = showBrowser;
 
-  if (connected) {
-    dom.connectBtn.style.display = "none";
+  // The Connect button belongs to the connect screen, so it follows what shows.
+  dom.connectBtn.style.display = showBrowser ? "none" : "";
+  if (showBrowser) {
     if (mainLayout) mainLayout.style.display = "flex";
     if (connScreen) connScreen.style.display = "none";
-    setConnectionFormError(null);
   } else {
-    dom.connectBtn.style.display = "";
     if (mainLayout) mainLayout.style.display = "none";
     if (connScreen) connScreen.style.display = "flex";
   }
+  if (connected) setConnectionFormError(null);
   refreshBookmarkBar();
+  document.dispatchEvent(new Event(TABS_SURFACE_EVENT));
+}
+
+/** Re-pick the visible surface from the current session and active tab. */
+export function refreshConnectionSurface(): void {
+  setConnectionUI(state.connected);
 }
 
 function isGenerationCurrent(
@@ -2272,10 +2425,14 @@ async function restoreSftpLocation(
 ): Promise<void> {
   if (!isGenerationCurrent(generation, connectionId)) return;
   const bucket = sftpVirtualBucket(state.endpoint);
+  // A tab's own view wins over connection memory; its empty bucket means home.
+  const view = getActiveTab().view;
   const active = activeSavedConnection();
-  const memory = active
-    ? readConnectionLocation(active.name, active.endpoint)
-    : null;
+  const memory = view
+    ? { bucket: view.bucket, prefix: view.prefix }
+    : active
+      ? readConnectionLocation(active.name, active.endpoint)
+      : null;
   const remembered = memory?.bucket === bucket ? memory : null;
   const openFolder = async (prefix: string): Promise<void> => {
     // selectBucket would list the root first. SFTP has one virtual bucket, and
@@ -2332,18 +2489,21 @@ async function restoreLastBucket(
     await restoreSftpLocation(generation, connectionId);
     return;
   }
-  // Per-connection memory wins; the global last bucket is the fallback for
+  // A tab's own view wins; an empty view bucket is the top level. Otherwise
+  // per-connection memory wins, and the global last bucket is the fallback for
   // connections that were never saved.
+  const view = getActiveTab().view;
   const active = activeSavedConnection();
   const memory = active
     ? readConnectionLocation(active.name, active.endpoint)
     : null;
   const rememberedBucket = memory?.bucket;
-  const lastBucket =
-    rememberedBucket && rememberedBucket.length > 0
+  const lastBucket = view
+    ? view.bucket
+    : rememberedBucket && rememberedBucket.length > 0
       ? rememberedBucket
       : readLastBucket();
-  const restorePrefix = memory?.prefix ?? "";
+  const restorePrefix = view ? view.prefix : (memory?.prefix ?? "");
   // Restore the last bucket if still present; otherwise stay unselected
   // rather than auto-selecting buckets[0].
   const restoreTarget = lastBucket
@@ -2385,6 +2545,139 @@ async function restoreLastBucket(
     logActivity(message, "warning");
     renderBucketList();
   }
+}
+
+/**
+ * Store the active tab's location, sort, filters and history, so the tab can
+ * show the same place again. Only a live, visible, settled tab is captured: a
+ * tab still restoring must not be stored with another tab's location.
+ */
+export function captureActiveTabView(): void {
+  const tab = getActiveTab();
+  if (!state.connected || !state.browserVisible || !tab.settled) return;
+  if (!tabIsLive(tab, liveConnectionIdentity())) return;
+  const history = captureNavHistory();
+  setTabView(tab.id, {
+    bucket: state.currentBucket,
+    prefix: state.currentPrefix,
+    history: history.entries,
+    historyIndex: history.index,
+    sortColumn: state.sortColumn,
+    sortAsc: state.sortAsc,
+    filterText: state.filterText,
+    bucketFilterText: state.bucketFilterText,
+  });
+}
+
+/** Bumped by each tab restore; a restore that is no longer the latest stops quietly. */
+let tabRestoreGeneration = 0;
+
+/** The top level of an S3 session: the bucket list with no bucket open. */
+function showTopLevel(): void {
+  state.currentBucket = "";
+  state.currentPrefix = "";
+  state.objects = [];
+  state.prefixes = [];
+  state.continuationToken = "";
+  state.hasMore = false;
+  showEmptyState();
+  renderBucketList();
+}
+
+/**
+ * Open the bucket and folder a tab's view names. A null view or an empty bucket
+ * is the top level: the bucket list for S3, the home folder for SFTP.
+ */
+async function openTabLocation(view: TabView | null): Promise<void> {
+  if (state.protocol === "sftp") {
+    const bucket = sftpVirtualBucket(state.endpoint);
+    const prefix =
+      view?.bucket === bucket
+        ? view.prefix
+        : sftpKeyFromPath(state.sftpHomePath, true);
+    // navigateToFolder lists under the current bucket, so name it first.
+    state.currentBucket = bucket;
+    await navigateToFolder(prefix);
+    renderBucketList();
+    return;
+  }
+  if (
+    view === null ||
+    view.bucket === "" ||
+    !state.buckets.some((b) => b.name === view.bucket)
+  ) {
+    showTopLevel();
+    return;
+  }
+  await selectBucket(view.bucket);
+  if (view.prefix && state.currentBucket === view.bucket) {
+    await navigateToFolder(view.prefix);
+  }
+}
+
+/**
+ * Apply a tab's sort and filters to state and to the controls that show them.
+ * Navigation clears the object filter itself, so this runs after it.
+ */
+function applyTabListing(view: TabView | null): void {
+  clearFilterInputDebounce();
+  state.filterText = view?.filterText ?? "";
+  state.bucketFilterText = view?.bucketFilterText ?? "";
+  const filterInput = document.getElementById(
+    "filter-input",
+  ) as HTMLInputElement | null;
+  if (filterInput) filterInput.value = state.filterText;
+  const bucketFilterInput = document.getElementById(
+    "bucket-filter-input",
+  ) as HTMLInputElement | null;
+  if (bucketFilterInput) bucketFilterInput.value = state.bucketFilterText;
+  // A tab with no saved view shows the default name ascending sort.
+  setListingSort(view?.sortColumn ?? "name", view?.sortAsc ?? true);
+  updateFilterClearButton();
+  renderBucketList();
+  if (state.currentBucket !== "") renderObjectTable();
+}
+
+/**
+ * Show the active tab's own location after switching to a tab that shares the
+ * live session. No connect or disconnect runs. The tab is settled only once its
+ * location, sort, filters and history are all applied; a restore that a newer
+ * restore, another active tab, or a new session supersedes applies nothing.
+ */
+export async function restoreActiveTabLocation(): Promise<void> {
+  const tab = getActiveTab();
+  const view = tab.view;
+  if (!state.connected || !tabIsLive(tab, liveConnectionIdentity())) return;
+  const generation = ++tabRestoreGeneration;
+  const connectionId = state.connectionId;
+  const isCurrent = (): boolean =>
+    generation === tabRestoreGeneration &&
+    state.connectionId === connectionId &&
+    getActiveTab().id === tab.id;
+  setTabSettled(tab.id, false);
+  setConnectionUI(state.connected);
+  clearSelection();
+  try {
+    await openTabLocation(view);
+  } catch (err) {
+    if (!isCurrent()) return;
+    const message = `Failed to open this tab's location: ${friendlyError(err)}`;
+    reportNavFailure(message, () => {
+      if (getActiveTab().id !== tab.id) return;
+      void restoreActiveTabLocation();
+    });
+    logActivity(message, "warning");
+    renderBucketList();
+  }
+  if (!isCurrent()) return;
+  applyTabListing(view);
+  if (view) {
+    restoreNavHistory({ entries: view.history, index: view.historyIndex });
+  } else {
+    clearNavHistory();
+  }
+  setTabSettled(tab.id, true);
+  setConnectionUI(state.connected);
 }
 
 /**
@@ -2534,7 +2827,10 @@ export async function handleConnect(
   let accessKey: string;
   let secretKey = "";
   let sessionToken = "";
+  let formIdentity: TabIdentity | null = null;
   if (sftpForm) {
+    formIdentity = sftpFormIdentity(sftpForm);
+    if (formIdentity !== null && reuseLiveSessionFor(formIdentity)) return;
     const invalid = validateSftpDraft(sftpDraftFromForm(sftpForm));
     if (invalid) {
       setConnectionFormError(invalid.message, invalid.fieldId);
@@ -2550,6 +2846,9 @@ export async function handleConnect(
     accessKey = inputs.accessKey;
     secretKey = inputs.secretKey;
     sessionToken = inputs.sessionToken;
+    formIdentity = { protocol: "s3", endpoint, accessKey };
+    // The live session already holds this identity: no secret is needed.
+    if (reuseLiveSessionFor(formIdentity)) return;
     if (!endpoint || !accessKey || !secretKey) {
       const message = "Endpoint, access key, and secret key are required.";
       const invalidField = !endpoint
@@ -2576,6 +2875,21 @@ export async function handleConnect(
   if (!(await confirmCleartextEndpoint(endpoint))) {
     setStatus("Connection cancelled.", 5000);
     return;
+  }
+  // From a tab that is not showing the live session (the connect screen of a new
+  // or offline tab), a different identity closes the live session first, with the
+  // same prompt and order a saved-connection switch uses. While the browser is
+  // visible, connect() supersedes the session as before. The same identity
+  // reconnects in place, and a session whose identity is not known yet is left
+  // to connect() as well.
+  const liveNow = liveConnectionIdentity();
+  if (
+    liveNow !== null &&
+    !state.browserVisible &&
+    !sameIdentity(liveNow, formIdentity)
+  ) {
+    if (!(await confirmSessionTeardown("Switching connections"))) return;
+    if (!(await handleDisconnect())) return;
   }
   state.connecting = true;
   const attempt: ConnectAttempt = { cancelled: false, sessionId: "" };
@@ -2693,6 +3007,9 @@ export async function handleConnect(
     if (bucketFilterInput) bucketFilterInput.value = "";
     renderBucketList();
     connectedAccessKey = accessKey;
+    // The connecting tab becomes the live one and holds this identity.
+    const live = liveConnectionIdentity();
+    if (live !== null) bindActiveTab(live);
     // Mark the saved connection (if any) as just used for the reconnect card
     // and the last-used markers; the bucket/prefix memory updates on restore
     // and on disconnect.
@@ -2814,6 +3131,8 @@ export async function handleDisconnect(
   } else {
     setInspectorOpen(false);
   }
+  // Keep the tab's own view before the teardown clears state.
+  captureActiveTabView();
   // Snapshot the location under the saved connection's name+endpoint before
   // the teardown clears state, so switching back restores it.
   rememberActiveConnectionLocation();

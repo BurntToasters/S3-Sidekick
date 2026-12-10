@@ -12,7 +12,7 @@ import {
   isConnectionAccessLocked,
   type ConnectionSnapshot,
 } from "./connection.ts";
-import { state } from "./state.ts";
+import { isBrowserActive, state } from "./state.ts";
 import { SECURITY_LOCKED_EVENT } from "./security.ts";
 import { protocolLabels, sessionProtocol } from "./protocol-labels.ts";
 import {
@@ -127,7 +127,7 @@ function handleNativeDropEvent(payload: {
   const accepted =
     !escapedNativeDrop &&
     paths.length > 0 &&
-    state.connected &&
+    isBrowserActive() &&
     !isConnectionAccessLocked() &&
     Boolean(state.currentBucket) &&
     !document.body.classList.contains("modal-open");

@@ -51,6 +51,11 @@ vi.mock("../browser.ts", () => ({
   clearNavHistory: clearNavHistoryMock,
   readLastBucket: readLastBucketMock,
   navigateToFolder: vi.fn(async () => undefined),
+  captureNavHistory: vi.fn(() => ({ entries: [], index: -1 })),
+  restoreNavHistory: vi.fn(),
+  setListingSort: vi.fn(),
+  renderObjectTable: vi.fn(),
+  updateFilterClearButton: vi.fn(),
 }));
 
 vi.mock("../bookmarks.ts", () => ({
@@ -88,6 +93,19 @@ vi.mock("../inspector.ts", () => ({
   requestCloseInspector: requestCloseInspectorMock,
   setInspectorOpen: vi.fn(),
 }));
+
+/**
+ * connect() is mocked, so this publishes the session fields the real connect()
+ * sets. The surface and the tab identity both read them.
+ */
+async function publishSessionLikeConnect(endpoint?: string): Promise<string> {
+  const { state } = await import("../state.ts");
+  state.connected = true;
+  state.protocol = "s3";
+  state.endpoint = endpoint ?? "https://alpha.example.com";
+  state.connectionId = "conn-test";
+  return "us-east-1";
+}
 
 function renderFixture(): void {
   document.body.innerHTML = `
@@ -539,27 +557,42 @@ describe("header + and New connection with a live session", () => {
     state.activeTransferCount = 0;
   });
 
-  it("keeps the session and never disconnects when the transfer warning is declined", async () => {
+  it("keeps the live session and never asks or disconnects while transfers run", async () => {
     const app = await import("../app-connection.ts");
     const { state } = await import("../state.ts");
-    showConfirmMock.mockResolvedValueOnce(false);
 
     await app.handleNewConnection();
 
-    expect(showConfirmMock).toHaveBeenCalledTimes(1);
+    expect(showConfirmMock).not.toHaveBeenCalled();
     expect(disconnectMock).not.toHaveBeenCalled();
     expect(state.connected).toBe(true);
     expect(state.connectionId).toBe("conn-live");
   });
 
-  it("disconnects the live session once the transfer warning is accepted", async () => {
+  it("clears the form and focuses the endpoint without touching the session", async () => {
     const app = await import("../app-connection.ts");
-    showConfirmMock.mockResolvedValueOnce(true);
+    (document.getElementById("conn-endpoint") as HTMLInputElement).value =
+      "https://alpha.example.com";
+    (document.getElementById("conn-access-key") as HTMLInputElement).value =
+      "AKIA";
+    (document.getElementById("conn-secret-key") as HTMLInputElement).value =
+      "secret";
 
     await app.handleNewConnection();
 
-    expect(showConfirmMock).toHaveBeenCalledTimes(1);
-    expect(disconnectMock).toHaveBeenCalledTimes(1);
+    expect(
+      (document.getElementById("conn-endpoint") as HTMLInputElement).value,
+    ).toBe("");
+    expect(
+      (document.getElementById("conn-access-key") as HTMLInputElement).value,
+    ).toBe("");
+    expect(
+      (document.getElementById("conn-secret-key") as HTMLInputElement).value,
+    ).toBe("");
+    expect(document.activeElement).toBe(
+      document.getElementById("conn-endpoint"),
+    );
+    expect(disconnectMock).not.toHaveBeenCalled();
   });
 });
 
@@ -596,7 +629,7 @@ describe("switcher and + action failures are reported (pure logic)", () => {
 describe("connect shows the layout before restoring the last bucket", () => {
   beforeEach(async () => {
     vi.resetModules();
-    connectMock.mockReset().mockResolvedValue("us-east-1");
+    connectMock.mockReset().mockImplementation(publishSessionLikeConnect);
     disconnectMock.mockReset().mockResolvedValue(true);
     saveConnectionMock.mockReset().mockResolvedValue(undefined);
     refreshBucketsMock.mockReset().mockResolvedValue(undefined);
@@ -1091,5 +1124,195 @@ describe("busy state, form reset, and saved-connection controls", () => {
       "typed-secret",
       "",
     );
+  });
+});
+
+describe("workspace tabs over the live session", () => {
+  const ENDPOINT = "https://alpha.example.com";
+  const OTHER_ENDPOINT = "https://beta.example.com";
+  const ACCESS_KEY = "AKIA-TAB-TEST";
+  const SECRET = "wJalrXUtnFEMI-SECRET-KEY-DO-NOT-STORE";
+
+  function fillS3Form(endpoint: string, secret: string): void {
+    (document.getElementById("conn-endpoint") as HTMLInputElement).value =
+      endpoint;
+    (document.getElementById("conn-access-key") as HTMLInputElement).value =
+      ACCESS_KEY;
+    (document.getElementById("conn-secret-key") as HTMLInputElement).value =
+      secret;
+  }
+
+  beforeEach(async () => {
+    vi.resetModules();
+    connectMock.mockReset().mockImplementation(publishSessionLikeConnect);
+    disconnectMock.mockReset().mockResolvedValue(true);
+    saveConnectionMock.mockReset().mockResolvedValue(undefined);
+    refreshBucketsMock.mockReset().mockResolvedValue(undefined);
+    showConfirmMock.mockReset().mockResolvedValue(true);
+    requestCloseInspectorMock.mockReset().mockResolvedValue(true);
+    readLastBucketMock.mockReset().mockReturnValue(null);
+    renderFixture();
+    const { state } = await import("../state.ts");
+    state.connected = false;
+    state.connecting = false;
+    state.connectionId = "";
+    state.endpoint = "";
+    state.buckets = [];
+    state.browserVisible = false;
+  });
+
+  it("liveConnectionIdentity is null without a session and the identity once connected", async () => {
+    const app = await import("../app-connection.ts");
+    expect(app.liveConnectionIdentity()).toBeNull();
+
+    fillS3Form(ENDPOINT, SECRET);
+    await app.handleConnect();
+
+    expect(app.liveConnectionIdentity()).toEqual({
+      protocol: "s3",
+      endpoint: ENDPOINT,
+      accessKey: ACCESS_KEY,
+    });
+  });
+
+  it("a same-identity form connect over a live session binds the new tab with no connect or disconnect", async () => {
+    const app = await import("../app-connection.ts");
+    const tabs = await import("../tabs.ts");
+    const { state } = await import("../state.ts");
+    fillS3Form(ENDPOINT, SECRET);
+    await app.handleConnect();
+    tabs.createTab();
+    app.refreshConnectionSurface();
+    expect(document.getElementById("connection-screen")!.style.display).toBe(
+      "flex",
+    );
+    connectMock.mockClear();
+    disconnectMock.mockClear();
+
+    // No secret typed: the live session already holds this identity.
+    fillS3Form(ENDPOINT, "");
+    await app.handleConnect();
+
+    expect(connectMock).not.toHaveBeenCalled();
+    expect(disconnectMock).not.toHaveBeenCalled();
+    expect(tabs.getActiveTab().identity).toEqual({
+      protocol: "s3",
+      endpoint: ENDPOINT,
+      accessKey: ACCESS_KEY,
+    });
+    expect(state.browserVisible).toBe(true);
+    expect(document.getElementById("main-layout")!.style.display).toBe("flex");
+    await vi.waitFor(() => {
+      expect(tabs.getActiveTab().settled).toBe(true);
+    });
+  });
+
+  it("a different-identity form connect closes the live session before connecting", async () => {
+    const app = await import("../app-connection.ts");
+    const tabs = await import("../tabs.ts");
+    const { state } = await import("../state.ts");
+    fillS3Form(ENDPOINT, SECRET);
+    await app.handleConnect();
+    tabs.createTab();
+    app.refreshConnectionSurface();
+    disconnectMock.mockImplementationOnce(async () => {
+      state.connected = false;
+      state.endpoint = "";
+      state.connectionId = "";
+      return true;
+    });
+    connectMock.mockClear();
+
+    fillS3Form(OTHER_ENDPOINT, SECRET);
+    await app.handleConnect();
+
+    expect(disconnectMock).toHaveBeenCalledTimes(1);
+    expect(connectMock).toHaveBeenCalledTimes(1);
+    expect(app.liveConnectionIdentity()).toEqual({
+      protocol: "s3",
+      endpoint: OTHER_ENDPOINT,
+      accessKey: ACCESS_KEY,
+    });
+  });
+
+  it("a different-identity connect while the browser is visible supersedes without disconnecting or prompting", async () => {
+    const app = await import("../app-connection.ts");
+    const { state } = await import("../state.ts");
+    fillS3Form(ENDPOINT, SECRET);
+    await app.handleConnect();
+    expect(state.browserVisible).toBe(true);
+    connectMock.mockClear();
+    disconnectMock.mockClear();
+    showConfirmMock.mockClear();
+    // A pending transfer would make the teardown prompt; none may appear here.
+    state.activeTransferCount = 1;
+
+    fillS3Form(OTHER_ENDPOINT, SECRET);
+    await app.handleConnect();
+    state.activeTransferCount = 0;
+
+    expect(connectMock).toHaveBeenCalledTimes(1);
+    expect(disconnectMock).not.toHaveBeenCalled();
+    expect(showConfirmMock).not.toHaveBeenCalled();
+  });
+
+  it("setConnectionUI(true) shows the connect screen while the active tab is unbound", async () => {
+    const app = await import("../app-connection.ts");
+    const tabs = await import("../tabs.ts");
+    const { state } = await import("../state.ts");
+    fillS3Form(ENDPOINT, SECRET);
+    await app.handleConnect();
+    tabs.createTab();
+
+    app.setConnectionUI(true);
+
+    expect(document.getElementById("connection-screen")!.style.display).toBe(
+      "flex",
+    );
+    expect(document.getElementById("main-layout")!.style.display).toBe("none");
+    expect(state.connected).toBe(true);
+    expect(state.browserVisible).toBe(false);
+  });
+
+  it("captureActiveTabView stores nothing while the active tab is not settled or not live", async () => {
+    const app = await import("../app-connection.ts");
+    const tabs = await import("../tabs.ts");
+    fillS3Form(ENDPOINT, SECRET);
+    await app.handleConnect();
+    const liveTab = tabs.getActiveTab();
+
+    tabs.setTabSettled(liveTab.id, false);
+    app.captureActiveTabView();
+    expect(tabs.getTab(liveTab.id)?.view).toBeNull();
+
+    tabs.setTabSettled(liveTab.id, true);
+    const newTab = tabs.createTab();
+    app.refreshConnectionSurface();
+    app.captureActiveTabView();
+    expect(tabs.getTab(newTab!.id)?.view).toBeNull();
+    expect(tabs.getTab(liveTab.id)?.view).toBeNull();
+
+    // The same call stores the view once the live tab is active and settled.
+    tabs.setActiveTab(liveTab.id);
+    app.refreshConnectionSurface();
+    app.captureActiveTabView();
+    expect(tabs.getTab(liveTab.id)?.view).not.toBeNull();
+  });
+
+  it("a captured tab view never contains the secret key", async () => {
+    const app = await import("../app-connection.ts");
+    const tabs = await import("../tabs.ts");
+    const { state } = await import("../state.ts");
+    fillS3Form(ENDPOINT, SECRET);
+    await app.handleConnect();
+    state.currentBucket = "bucket-a";
+    state.currentPrefix = "docs/";
+
+    app.captureActiveTabView();
+
+    const view = tabs.getActiveTab().view;
+    expect(view).not.toBeNull();
+    expect(view?.bucket).toBe("bucket-a");
+    expect(JSON.stringify(tabs.getTabs())).not.toContain(SECRET);
   });
 });

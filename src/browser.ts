@@ -1026,6 +1026,13 @@ export function toggleSort(column: SortColumn): void {
   renderObjectTable();
 }
 
+/** Show a workspace tab's sort. Unlike toggleSort, the saved sort preference is left alone. */
+export function setListingSort(column: SortColumn, asc: boolean): void {
+  state.sortColumn = column;
+  state.sortAsc = asc;
+  updateSortIndicators();
+}
+
 const SORT_COLUMN_LABELS: Record<SortColumn, string> = {
   name: "name",
   size: "size",
@@ -2639,6 +2646,41 @@ export function clearNavHistory(): void {
   navigationGeneration += 1;
   navHistory = [];
   navIndex = -1;
+  historySuppressRequest = 0;
+  committedListingSnapshot = null;
+  updateNavButtons();
+}
+
+/** A copy of the back/forward history, for a workspace tab to keep while another tab is shown. */
+export interface NavHistorySnapshot {
+  entries: Array<{ bucket: string; prefix: string }>;
+  index: number;
+}
+
+export function captureNavHistory(): NavHistorySnapshot {
+  return {
+    entries: navHistory.map((entry) => ({
+      bucket: entry.bucket,
+      prefix: entry.prefix,
+    })),
+    index: navIndex,
+  };
+}
+
+/** Replace the back/forward history with a copy of `snapshot`. Empty history is a clear. */
+export function restoreNavHistory(snapshot: NavHistorySnapshot): void {
+  if (snapshot.entries.length === 0) {
+    clearNavHistory();
+    return;
+  }
+  // Navigations started before the restore must not push onto the restored history.
+  navigationGeneration += 1;
+  navHistory = snapshot.entries.map((entry) => ({
+    bucket: entry.bucket,
+    prefix: entry.prefix,
+  }));
+  const index = Number.isInteger(snapshot.index) ? snapshot.index : 0;
+  navIndex = Math.min(Math.max(index, 0), navHistory.length - 1);
   historySuppressRequest = 0;
   committedListingSnapshot = null;
   updateNavButtons();

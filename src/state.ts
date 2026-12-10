@@ -26,6 +26,8 @@ export const state = {
   lastPersistedSettings: { ...SETTING_DEFAULTS } as UserSettings,
   settingsExtras: {} as Record<string, unknown>,
   connected: false,
+  /** True while the browser (not the connect screen) is the visible surface. */
+  browserVisible: false,
   connecting: false,
   /** The session is being torn down; queued transfers park until reconnect. */
   transfersHeldForDisconnect: false,
@@ -66,6 +68,11 @@ export const state = {
   platformName: "",
   statusTimeout: undefined as ReturnType<typeof setTimeout> | undefined,
 };
+
+/** True only when a live session is shown in the browser; the connect screen fails closed. */
+export function isBrowserActive(): boolean {
+  return state.connected && state.browserVisible;
+}
 
 export const dom = {
   get app() {

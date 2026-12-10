@@ -109,6 +109,30 @@ export const SHORTCUTS: readonly ShortcutEntry[] = [
     other: ["Ctrl+/"],
   },
   {
+    action: "New tab",
+    group: "App",
+    macos: ["⌘T"],
+    other: ["Ctrl+T"],
+  },
+  {
+    action: "Close tab",
+    group: "App",
+    macos: ["⌘W"],
+    other: ["Ctrl+W"],
+  },
+  {
+    action: "Next tab",
+    group: "App",
+    macos: ["⌃Tab"],
+    other: ["Ctrl+Tab"],
+  },
+  {
+    action: "Previous tab",
+    group: "App",
+    macos: ["⌃⇧Tab"],
+    other: ["Ctrl+Shift+Tab"],
+  },
+  {
     action: "Close the topmost panel, dialog, or palette",
     group: "App",
     macos: ["Escape"],

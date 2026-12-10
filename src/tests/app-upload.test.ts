@@ -10,6 +10,10 @@ const mockEnqueuePaths = vi.fn();
 const mockEnqueueFolderEntries = vi.fn();
 const ENQUEUE_ACCEPTED = { accepted: true, count: 1 };
 const mockInvoke = vi.fn<(...args: unknown[]) => Promise<unknown>>();
+const mockLogActivity = vi.fn();
+const dragDrop = vi.hoisted(() => ({
+  handler: null as null | ((event: { payload: unknown }) => void),
+}));
 
 vi.mock("@tauri-apps/plugin-dialog", () => ({}));
 
@@ -21,6 +25,20 @@ vi.mock("../path-grants.ts", () => ({
   pickUploadFiles: (defaultPath?: string) => mockPickUploadFiles(defaultPath),
   pickUploadFolder: (defaultPath?: string) => mockPickUploadFolder(defaultPath),
   takeDroppedUploadGrants: () => mockTakeDroppedUploadGrants(),
+}));
+
+vi.mock("@tauri-apps/api/webview", () => ({
+  getCurrentWebview: () => ({
+    onDragDropEvent: (handler: (event: { payload: unknown }) => void) => {
+      dragDrop.handler = handler;
+      return Promise.resolve(() => {});
+    },
+  }),
+}));
+
+vi.mock("../activity-log.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../activity-log.ts")>()),
+  logActivity: (...args: unknown[]) => mockLogActivity(...args),
 }));
 
 vi.mock("../transfers.ts", () => ({
@@ -56,6 +74,7 @@ describe("upload chooser account binding", () => {
 
     const { state } = await import("../state.ts");
     state.connected = true;
+    state.browserVisible = true;
     state.connectionId = "conn-1";
     state.connectionIdentity = "ident-1";
     state.endpoint = "https://s3.example.com";
@@ -229,5 +248,52 @@ describe("upload chooser account binding", () => {
       expect.anything(),
     );
     expect(mockEnqueuePaths).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("native drop gate", () => {
+  beforeEach(async () => {
+    vi.resetModules();
+    mockLogActivity.mockReset();
+    mockTakeDroppedUploadGrants.mockReset();
+    mockTakeDroppedUploadGrants.mockResolvedValue([fileGrant("/tmp/drop.txt")]);
+    dragDrop.handler = null;
+    const { state } = await import("../state.ts");
+    state.connected = true;
+    state.connectionId = "conn-1";
+    state.connectionIdentity = "ident-1";
+    state.endpoint = "https://s3.example.com";
+    state.currentBucket = "bucket-a";
+    state.currentPrefix = "uploads/";
+  });
+
+  async function dropOnce(): Promise<void> {
+    await import("../app-upload.ts");
+    expect(dragDrop.handler).not.toBeNull();
+    dragDrop.handler?.({ payload: { type: "drop", paths: ["/tmp/drop.txt"] } });
+    await vi.waitFor(() =>
+      expect(mockTakeDroppedUploadGrants).toHaveBeenCalled(),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+
+  it("accepts a native drop while the session is shown", async () => {
+    const { state } = await import("../state.ts");
+    state.browserVisible = true;
+    await dropOnce();
+    expect(mockLogActivity).not.toHaveBeenCalledWith(
+      expect.stringContaining("Discarded"),
+      expect.anything(),
+    );
+  });
+
+  it("discards a native drop while the connect screen is shown over a live session", async () => {
+    const { state } = await import("../state.ts");
+    state.browserVisible = false;
+    await dropOnce();
+    expect(mockLogActivity).toHaveBeenCalledWith(
+      expect.stringContaining("Discarded"),
+      expect.anything(),
+    );
   });
 });

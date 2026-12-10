@@ -140,6 +140,7 @@ describe("macOS delete keys and modal Escape routing", () => {
     renderFixture();
     const { state } = await import("../state.ts");
     state.connected = true;
+    state.browserVisible = true;
     state.platformName = "windows";
     state.selectedKeys.clear();
   });
@@ -391,6 +392,7 @@ describe("keyboard shortcuts extended", () => {
     renderFixture();
     const { state } = await import("../state.ts");
     state.connected = true;
+    state.browserVisible = true;
     state.platformName = "windows";
     state.selectedKeys.clear();
   });

@@ -61,6 +61,7 @@ import {
 } from "./transfers.ts";
 import { initializeIcons } from "./icons.ts";
 import { wireTitlebar } from "./titlebar.ts";
+import { initTabs } from "./app-tabs.ts";
 import { showToast } from "./toast.ts";
 import {
   enableWindowSizePersistence,
@@ -322,6 +323,7 @@ export async function init(): Promise<void> {
   applyPlatformClass();
   prepareTransferRecovery();
   wireEvents();
+  initTabs();
   wireTitlebar();
 
   // Independent of settings IO below: start early so it settles in parallel.

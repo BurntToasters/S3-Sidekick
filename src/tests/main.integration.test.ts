@@ -243,6 +243,7 @@ vi.mock("../connection.ts", () => ({
   saveConnection: mockSaveConnection,
   loadConnection: mockLoadConnection,
   setConnectionAccessLocked: vi.fn(),
+  isConnectionAccessLocked: vi.fn(() => false),
   refreshBuckets: mockRefreshBuckets,
   refreshObjects: mockRefreshObjects,
   loadMoreObjects: mockLoadMoreObjects,
@@ -380,6 +381,8 @@ vi.mock("../transfers.ts", () => ({
 
 vi.mock("../keyboard.ts", () => ({
   wireKeyboardShortcuts: mockWireKeyboardShortcuts,
+  setTabCommandHandlers: vi.fn(),
+  runTabCommand: vi.fn(),
 }));
 
 vi.mock("../preview.ts", () => ({
@@ -923,6 +926,8 @@ describe("main integration", () => {
     expect(mockSaveConnection).toHaveBeenCalledTimes(1);
 
     state.connected = true;
+
+    state.browserVisible = true;
     state.connectionId = "test-connection";
     state.connectionIdentity = "test-identity";
     state.currentBucket = "bucket-a";
@@ -1084,6 +1089,8 @@ describe("main integration", () => {
     state.endpoint = "https://s3.us-east-1.amazonaws.com";
 
     state.connected = true;
+
+    state.browserVisible = true;
     state.connectionId = "test-connection";
     state.connectionIdentity = "test-identity";
     state.currentBucket = "bucket-a";
@@ -1297,6 +1304,8 @@ describe("main integration", () => {
     await flushMicrotasks();
 
     state.connected = true;
+
+    state.browserVisible = true;
     state.currentBucket = "bucket-a";
     state.selectedKeys.add("docs/file.txt");
     // Copy ARNs is AWS-only; the More menu runs against an AWS endpoint here.
@@ -1350,6 +1359,8 @@ describe("main integration", () => {
     await flushMicrotasks();
 
     state.connected = true;
+
+    state.browserVisible = true;
     state.connectionId = "test-connection";
     state.connectionIdentity = "test-identity";
     state.currentBucket = "bucket-a";
@@ -1415,6 +1426,8 @@ describe("main integration", () => {
     await flushMicrotasks();
 
     state.connected = true;
+
+    state.browserVisible = true;
     state.connectionId = "test-connection";
     state.connectionIdentity = "test-identity";
     state.currentBucket = "bucket-a";
@@ -1642,6 +1655,8 @@ describe("main integration", () => {
     ).toContain("Connect to a bucket first.");
 
     state.connected = true;
+
+    state.browserVisible = true;
     state.connectionId = "test-connection";
     state.connectionIdentity = "test-identity";
     state.currentBucket = "bucket-a";
@@ -1667,6 +1682,8 @@ describe("main integration", () => {
     await flushMicrotasks();
 
     state.connected = true;
+
+    state.browserVisible = true;
     state.connectionId = "test-connection";
     state.connectionIdentity = "test-identity";
     state.currentBucket = "bucket-a";
@@ -1884,6 +1901,8 @@ describe("main integration", () => {
     ).toContain("Connect to a bucket first.");
 
     state.connected = true;
+
+    state.browserVisible = true;
     state.connectionId = "test-connection";
     state.connectionIdentity = "test-identity";
     state.currentBucket = "bucket-a";
@@ -1994,6 +2013,8 @@ describe("main integration", () => {
     );
 
     state.connected = true;
+
+    state.browserVisible = true;
     state.connectionId = "test-connection";
     state.connectionIdentity = "test-identity";
     state.currentBucket = "bucket-a";
@@ -2069,6 +2090,8 @@ describe("main integration", () => {
     await flushMicrotasks();
 
     state.connected = true;
+
+    state.browserVisible = true;
     state.connectionId = "test-connection";
     state.connectionIdentity = "test-identity";
     state.currentBucket = "bucket-a";
@@ -2117,6 +2140,8 @@ describe("main integration", () => {
     await flushMicrotasks();
 
     state.connected = true;
+
+    state.browserVisible = true;
     state.endpoint = "https://old.example.com";
     state.connectionId = "old-connection";
     state.connectionIdentity = "old-identity";
@@ -2152,6 +2177,8 @@ describe("main integration", () => {
     await flushMicrotasks();
 
     state.connected = true;
+
+    state.browserVisible = true;
     state.connectionId = "test-connection";
     state.connectionIdentity = "test-identity";
     state.currentBucket = "bucket-a";
@@ -2388,6 +2415,8 @@ describe("main integration", () => {
     expect(getCommand("go-up").available?.()).toBe(false);
 
     state.connected = true;
+
+    state.browserVisible = true;
     state.connectionId = "test-connection";
     state.connectionIdentity = "test-identity";
     state.currentBucket = "bucket-a";
@@ -2465,6 +2494,8 @@ describe("main integration", () => {
     await flushMicrotasks();
 
     state.connected = true;
+
+    state.browserVisible = true;
     state.connectionId = "test-connection";
     state.connectionIdentity = "test-identity";
     state.currentBucket = "bucket-a";
@@ -2836,6 +2867,8 @@ describe("main integration", () => {
     await flushMicrotasks();
 
     state.connected = true;
+
+    state.browserVisible = true;
     state.connectionId = "test-connection";
     state.connectionIdentity = "test-identity";
     state.endpoint = "https://s3.example.com";
@@ -2917,6 +2950,8 @@ describe("main integration", () => {
     await flushMicrotasks();
 
     state.connected = true;
+
+    state.browserVisible = true;
     state.connectionId = "test-connection";
     state.connectionIdentity = "test-identity";
     state.endpoint = "https://s3.example.com";
@@ -2959,6 +2994,8 @@ describe("main integration", () => {
     await flushMicrotasks();
 
     state.connected = true;
+
+    state.browserVisible = true;
     state.connectionId = "test-connection";
     state.connectionIdentity = "test-identity";
     state.endpoint = "https://s3.example.com";
@@ -3003,6 +3040,8 @@ describe("main integration", () => {
     await flushMicrotasks();
 
     state.connected = true;
+
+    state.browserVisible = true;
     state.connectionId = "test-connection";
     state.connectionIdentity = "test-identity";
     state.currentBucket = "bucket-a";
@@ -3035,6 +3074,8 @@ describe("main integration", () => {
     expect(mockShowContextMenu.mock.calls.length).toBe(ctxBeforeDisconnected);
 
     state.connected = true;
+
+    state.browserVisible = true;
     state.connectionId = "test-connection";
     state.connectionIdentity = "test-identity";
     mockSelectBucket.mockRejectedValueOnce(new Error("ctx open failed"));
@@ -3531,6 +3572,8 @@ describe("main integration", () => {
     expect(filterInput.value).toBe("");
 
     state.connected = true;
+
+    state.browserVisible = true;
     state.connectionId = "test-connection";
     state.connectionIdentity = "test-identity";
     const bucketPanel = document.getElementById(
@@ -3553,6 +3596,8 @@ describe("main integration", () => {
     expect(mockRefreshBuckets.mock.calls.length).toBe(refreshBucketsBefore);
 
     state.connected = true;
+
+    state.browserVisible = true;
     state.connectionId = "test-connection";
     state.connectionIdentity = "test-identity";
     state.currentBucket = "bucket-a";

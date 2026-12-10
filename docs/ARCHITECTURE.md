@@ -17,6 +17,7 @@ closes.
 | Queue bounds, disk preflight, and reconciliation          | [Transfer integrity](#transfer-integrity)                                                                       |
 | Update modes and release trust                            | [Update modes](#update-modes)                                                                                   |
 | SFTP session authority, host-key pinning, and file safety | [SFTP sessions](#sftp-sessions)                                                                                 |
+| One live session behind workspace tabs                    | [Workspace tabs](#workspace-tabs)                                                                               |
 
 ## Versioning
 
@@ -119,6 +120,15 @@ Row density is a CSS token: `--row-height` is 36px, and `html[data-density="comp
 ## Connection location memory
 
 Each saved connection remembers its last bucket and prefix in local storage under `s3-sidekick.connection-memory`, keyed by the connection name and endpoint only. Credentials, session IDs, and secrets are never part of the key or the record. The memory is restored when the user switches connections and is forgotten when the connection is removed. **Test connection** connects, lists buckets, and disconnects; it never keeps the resulting session.
+
+## Workspace tabs
+
+The tab strip (0.13.1) holds up to 12 workspaces. The store and the controller are split so the rules can be tested without the DOM. `src/tabs.ts` is a pure store with no DOM, no IPC, and no app imports; it holds each tab's identity and view (bucket, folder, history, sort, filters). `src/app-tabs.ts` is the controller: it renders the strip and decides what a tab action does to the session. `setConnectionUI` in `src/app-connection.ts` is the single owner of which surface shows, the browser or the connect screen. Browse actions check `isBrowserActive()` in `src/state.ts`, which is true only when a live session is shown in the active tab, so a shortcut or menu action cannot reach a hidden tab's bucket.
+
+- **One live session.** Rust still holds one connection session, minted by `connect()`. The webview never sends a session ID chosen by a tab, and a tab stores none. Activating a tab on another server replaces the live session after the transfer prompt. Closing a tab never reconnects its neighbor; closing the tab that owns the live session disconnects it, with the same prompt.
+- **Identity is protocol, endpoint, and access key.** A tab's identity is its protocol, endpoint, and access key (the username for SFTP), compared by `sameIdentity`. It never holds a secret key, password, key passphrase, session token, or connection session ID. `src/tests/tabs.test.ts` checks the store shape, and the ux-tabs E2E suite checks that no secret reaches the strip or web storage.
+- **Liveness is derived, not stored.** `tabIsLive` compares a tab's identity with the live connection's identity on each render. No tab carries a live flag, so a reconnect or disconnect cannot leave a stale one.
+- **Tabs are not persisted.** Tabs exist in memory for the life of the window. They are not written to web storage, so a restart opens a single connect screen. Tabs survive lock and unlock; the strip is hidden while the app is locked.
 
 ## SFTP sessions
 

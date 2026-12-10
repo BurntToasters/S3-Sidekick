@@ -1,9 +1,6 @@
 {
-  "projects": [
-    "chromium",
-    "webkit"
-  ],
-  "testCount": 1092,
+  "projects": ["chromium", "webkit"],
+  "testCount": 1138,
   "specs": {
     "a01-lock-security.spec.ts": 6,
     "first-run.spec.ts": 4,
@@ -41,10 +38,11 @@
     "ux-sftp-connect.spec.ts": 52,
     "ux-sftp-delete-cancel.spec.ts": 8,
     "ux-sftp-transfers.spec.ts": 36,
+    "ux-tabs.spec.ts": 46,
     "ux-theme-tokens.spec.ts": 56,
     "ux-toolbar-actions.spec.ts": 18,
     "ux-transfer-engine.spec.ts": 16,
     "ux-visual-tour.spec.ts": 112
   },
-  "titlesSha256": "a09640b7ce8aef70fefd187b318ba1509e89b855333ee27b110d3fe42729bfa7"
+  "titlesSha256": "b8d200799e432ea5b097273e21ea2d71cbd46c687e17345901ffac01cb22ad08"
 }
