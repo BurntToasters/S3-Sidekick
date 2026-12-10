@@ -33,6 +33,9 @@ const TOKEN_HEX_LEN: usize = TOKEN_BYTES * 2;
 /// Grants survive a long working session but not forever. Expiry is a second
 /// line of defence; the process boundary is the primary one.
 const GRANT_TTL: Duration = Duration::from_secs(12 * 60 * 60);
+/// Minimum time between sweeps of expired grants. Expired grants are refused
+/// at use whether or not a sweep has run; the sweep only bounds table growth.
+const GRANT_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
 /// A single drag can carry a folder tree. The paths themselves are minted on
 /// demand during the scan, so only the drop roots are queued here.
@@ -168,7 +171,8 @@ impl GrantedPath {
     }
 }
 
-fn metadata_is_link_or_reparse(metadata: &Metadata) -> bool {
+/// True for a symbolic link or, on Windows, a reparse point of any kind.
+pub(crate) fn metadata_is_link_or_reparse(metadata: &Metadata) -> bool {
     if metadata.file_type().is_symlink() {
         return true;
     }
@@ -236,12 +240,29 @@ fn insert_grant(
     };
     if let Ok(mut table) = grants().lock() {
         table.insert(token.clone(), grant);
-        // Expired entries are never spendable, but drop them opportunistically
-        // so a long session does not grow the table without bound.
+        // Expired entries are never spendable, but drop them now and then so
+        // a long session does not grow the table without bound. A sweep per
+        // insert made a large folder scan quadratic under this lock.
         let now = Instant::now();
-        table.retain(|_, entry| entry.expires_at > now);
+        if let Ok(mut last_sweep) = last_grant_sweep().lock() {
+            if sweep_due(*last_sweep, now) {
+                table.retain(|_, entry| entry.expires_at > now);
+                *last_sweep = Some(now);
+            }
+        }
     }
     token
+}
+
+/// When the last expired-grant sweep ran. Only taken while the grant table
+/// lock is held, so it adds no lock-order edge of its own.
+fn last_grant_sweep() -> &'static Mutex<Option<Instant>> {
+    static LAST_SWEEP: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+    LAST_SWEEP.get_or_init(|| Mutex::new(None))
+}
+
+fn sweep_due(last_sweep: Option<Instant>, now: Instant) -> bool {
+    last_sweep.is_none_or(|last| now.saturating_duration_since(last) >= GRANT_SWEEP_INTERVAL)
 }
 
 /// Mint a grant for a path the user chose in a native dialog.
@@ -377,24 +398,37 @@ pub(crate) struct OpenedUploadSource {
     pub size: u64,
 }
 
+/// `O_NOFOLLOW` for this Unix target, from libc. Every no-follow open in the
+/// crate uses this one helper: a hardcoded value is wrong on some targets
+/// (Linux ARM64 uses 0x8000, not the x86_64 0x20000) and then the open
+/// silently follows a final-component symlink.
+#[cfg(unix)]
+pub(crate) fn no_follow_open_flag() -> i32 {
+    libc::O_NOFOLLOW
+}
+
 #[cfg(unix)]
 fn open_upload_source_no_follow(path: &Path) -> std::io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    const O_NOFOLLOW: i32 = 0o400000;
-    #[cfg(target_os = "macos")]
-    const O_NOFOLLOW: i32 = 0x0100;
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
-    const O_NOFOLLOW: i32 = 0;
-
     OpenOptions::new()
         .read(true)
-        .custom_flags(O_NOFOLLOW)
+        .custom_flags(no_follow_open_flag() | libc::O_NONBLOCK)
         .open(path)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn open_upload_source_no_follow(path: &Path) -> std::io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn open_upload_source_no_follow(path: &Path) -> std::io::Result<File> {
     OpenOptions::new().read(true).open(path)
 }
@@ -514,6 +548,13 @@ pub(crate) struct DroppedPathGrant {
     pub is_dir: bool,
 }
 
+/// Whether a dropped entry may become a grant. A symbolic link or Windows
+/// reparse point never may: the grant would name the link, not the item the
+/// user dropped (L-04).
+fn drop_entry_is_grantable(metadata: &Metadata) -> bool {
+    !metadata_is_link_or_reparse(metadata)
+}
+
 /// Take the paths of the most recent native drop as freshly minted grants.
 pub(crate) fn take_native_drop_grants() -> Vec<DroppedPathGrant> {
     let mut queue = match pending_drops().lock() {
@@ -525,7 +566,7 @@ pub(crate) fn take_native_drop_grants() -> Vec<DroppedPathGrant> {
         let Ok(metadata) = path.symlink_metadata() else {
             continue;
         };
-        if metadata.file_type().is_symlink() {
+        if !drop_entry_is_grantable(&metadata) {
             continue;
         }
         let is_dir = metadata.is_dir();
@@ -617,6 +658,21 @@ mod tests {
         assert!(authorize(&"0".repeat(TOKEN_HEX_LEN), GrantUse::QueryPath)
             .expect_err("random token must not authorize")
             .contains("no longer valid"));
+    }
+
+    /// A 20,000-file folder scan mints 20,000 grants that live 12 hours. A
+    /// full-table sweep on every insert made each mint walk the whole table
+    /// while holding the lock running uploads need, so sweeps are rate-limited.
+    #[test]
+    fn expired_grant_sweeps_run_at_most_once_per_interval() {
+        let base = Instant::now();
+        assert!(sweep_due(None, base));
+        assert!(!sweep_due(Some(base), base));
+        assert!(!sweep_due(
+            Some(base),
+            base + GRANT_SWEEP_INTERVAL - Duration::from_millis(1)
+        ));
+        assert!(sweep_due(Some(base), base + GRANT_SWEEP_INTERVAL));
     }
 
     #[test]
@@ -802,6 +858,65 @@ mod tests {
         assert!(!first[0].is_dir);
         assert!(authorize(&first[0].token, GrantUse::ReadUploadFile).is_ok());
         assert!(take_native_drop_grants().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_follow_open_flag_is_the_libc_value_for_this_target() {
+        assert_eq!(no_follow_open_flag(), libc::O_NOFOLLOW);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn upload_source_open_refuses_a_final_symlink() {
+        let dir = scratch_dir("open-symlink");
+        let target = dir.join("target.txt");
+        std::fs::write(&target, b"target").unwrap();
+        let link = dir.join("link.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(
+            open_upload_source_no_follow(&link).is_err(),
+            "the no-follow open must refuse a final symlink"
+        );
+        assert!(open_upload_source_no_follow(&target).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dropped_symlink_is_never_granted() {
+        let dir = scratch_dir("drop-symlink");
+        let target = dir.join("target.txt");
+        std::fs::write(&target, b"t").unwrap();
+        let link = dir.join("link.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let link_meta = link.symlink_metadata().unwrap();
+        assert!(!drop_entry_is_grantable(&link_meta));
+        let target_meta = target.symlink_metadata().unwrap();
+        assert!(drop_entry_is_grantable(&target_meta));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn upload_source_open_does_not_block_on_a_fifo() {
+        let dir = scratch_dir("fifo-upload");
+        let fifo = dir.join("pipe.txt");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(made.success(), "mkfifo must create the fixture");
+        let token = mint(GrantPurpose::UploadFile, &fifo, false, Some(0));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(revalidate_upload_source(&token).is_err());
+        });
+        let refused = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("revalidating a FIFO upload source must not block");
+        assert!(refused);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

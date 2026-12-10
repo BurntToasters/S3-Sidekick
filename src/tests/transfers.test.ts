@@ -442,7 +442,9 @@ describe("transfers queue UI", () => {
     );
   });
 
-  it("falls back to legacy manifest persistence when backend manifest load is unavailable", async () => {
+  // The queue manifest names buckets, keys and local paths. Web storage is
+  // never encrypted, so an unhydrated queue must not write it there.
+  it("never writes the queue manifest to web storage when backend manifest load is unavailable", async () => {
     const transfers = await loadTransfersModule();
     const { state } = await import("../state.ts");
     state.currentSettings.maxConcurrentTransfers = 1;
@@ -475,15 +477,10 @@ describe("transfers queue UI", () => {
     ]);
     await flushMicrotasks(8);
 
-    const raw = localStorage.getItem("s3-sidekick.transfer-manifest.v1");
-    expect(raw).toBeTruthy();
-    const parsed = JSON.parse(raw ?? "{}") as {
-      version?: unknown;
-      items?: unknown[];
-    };
-    expect(parsed.version).toBe(6);
-    expect(Array.isArray(parsed.items)).toBe(true);
-    expect((parsed.items ?? []).length).toBeGreaterThan(0);
+    expect(localStorage.getItem("s3-sidekick.transfer-manifest.v1")).toBeNull();
+    expect(JSON.stringify({ ...localStorage })).not.toContain(
+      "docs/persist.txt",
+    );
 
     resolveDownload(0);
     await flushMicrotasks(8);
@@ -495,9 +492,12 @@ describe("transfers queue UI", () => {
     state.currentSettings.maxConcurrentTransfers = 1;
 
     let resolveUpload = () => {};
-    mockInvoke.mockImplementation(async (cmd) => {
-      if (cmd === "load_transfer_manifest") {
-        throw new Error("unknown command");
+    const savedManifests: string[] = [];
+    mockInvoke.mockImplementation(async (cmd, payload) => {
+      if (cmd === "load_transfer_manifest") return EMPTY_HYDRATION;
+      if (cmd === "save_transfer_manifest") {
+        savedManifests.push(String((payload as { json?: unknown }).json));
+        return undefined;
       }
       if (cmd === "transfer_checkpoint_gc") return undefined;
       if (cmd === "object_exists") return false;
@@ -512,6 +512,7 @@ describe("transfers queue UI", () => {
     });
 
     await transfers.initTransferQueueUI();
+    await transfers.recoverPendingTransfers();
     transfers.enqueuePaths(
       [uploadSelection("C:\\tmp\\persist.txt")],
       "uploads/",
@@ -521,7 +522,7 @@ describe("transfers queue UI", () => {
     // The upload is now in-flight ("uploading"). It is persisted as queued +
     // paused so an app kill surfaces the row for explicit retry instead of
     // silently vanishing (M2); it is never offered as an automatic resume.
-    const raw = localStorage.getItem("s3-sidekick.transfer-manifest.v1");
+    const raw = savedManifests.at(-1);
     const parsed = JSON.parse(raw ?? "{}") as {
       items?: Array<{ status?: string; paused?: boolean; operation?: string }>;
     };
@@ -2527,6 +2528,115 @@ describe("transfer recovery ownership", () => {
     expect(downloadIndex).toBeGreaterThan(bindingSaveIndex);
   });
 
+  describe("bind prompt while the session changes", () => {
+    const legacyDownloadManifest = {
+      ...EMPTY_HYDRATION,
+      manifest_json: JSON.stringify(recoveredDownload(3, false)),
+    };
+
+    function legacyRecoveryInvoke(cmd: string): unknown {
+      if (cmd === "load_transfer_manifest") return legacyDownloadManifest;
+      if (cmd === "transfer_checkpoint_gc") return 0;
+      if (cmd === "discard_download_scratch") return undefined;
+      if (cmd === "path_exists") return false;
+      if (cmd === "head_object") return { content_length: 5 };
+      if (cmd === "download_object") return 5;
+      return undefined;
+    }
+
+    /** Latest saved copy of the recovered row, as the durable manifest holds it. */
+    function lastSavedRecoveredRow(): Record<string, unknown> | undefined {
+      const saves = mockInvoke.mock.calls.filter(
+        ([cmd]) => cmd === "save_transfer_manifest",
+      );
+      for (let i = saves.length - 1; i >= 0; i -= 1) {
+        const payload = saves[i]?.[1] as { json?: unknown } | undefined;
+        const manifest = JSON.parse(String(payload?.json ?? "{}")) as {
+          items?: Array<Record<string, unknown>>;
+        };
+        const row = manifest.items?.find(
+          (item) => item.key === "docs/recovered.txt",
+        );
+        if (row) return row;
+      }
+      return undefined;
+    }
+
+    async function answerBindPromptAfterSessionChange(
+      mutateSession: (state: {
+        connected: boolean;
+        connectionId: string;
+        connectionIdentity: string;
+      }) => void,
+    ): Promise<void> {
+      const transfers = await loadTransfersModule();
+      const { state } = await import("../state.ts");
+      document.body.insertAdjacentHTML(
+        "beforeend",
+        '<div id="dialog-overlay"></div>',
+      );
+      mockShowChoiceDialog.mockResolvedValue("resume");
+      let answerBindPrompt: (confirmed: boolean) => void = () => undefined;
+      mockShowConfirm.mockImplementation(
+        () =>
+          new Promise<boolean>((resolve) => {
+            answerBindPrompt = resolve;
+          }),
+      );
+      mockInvoke.mockImplementation(async (cmd) =>
+        legacyRecoveryInvoke(String(cmd)),
+      );
+
+      const recovering = transfers.recoverPendingTransfers();
+      await vi.waitFor(() => expect(mockShowConfirm).toHaveBeenCalledTimes(1));
+      // The user disconnects or switches account while the prompt is open.
+      mutateSession(state);
+      answerBindPrompt(true);
+      await recovering;
+    }
+
+    it("keeps legacy rows unbound when the account changes while the prompt is open", async () => {
+      await answerBindPromptAfterSessionChange((state) => {
+        state.connectionId = "switched-session";
+        state.connectionIdentity = "other-identity";
+      });
+
+      expect(mockInvoke).not.toHaveBeenCalledWith(
+        "download_object",
+        expect.anything(),
+      );
+      await vi.waitFor(() => {
+        expect(lastSavedRecoveredRow()).toMatchObject({
+          paused: true,
+          legacyConnectionUnbound: true,
+        });
+      });
+      const row = lastSavedRecoveredRow();
+      expect(row?.connectionId).not.toBe("switched-session");
+      expect(row?.connectionIdentity).toBeUndefined();
+    });
+
+    it("keeps legacy rows unbound when the app disconnects while the prompt is open", async () => {
+      await answerBindPromptAfterSessionChange((state) => {
+        state.connected = false;
+      });
+
+      expect(mockInvoke).not.toHaveBeenCalledWith(
+        "download_object",
+        expect.anything(),
+      );
+      await vi.waitFor(() => {
+        expect(lastSavedRecoveredRow()).toMatchObject({
+          paused: true,
+          legacyConnectionUnbound: true,
+        });
+      });
+      const row = lastSavedRecoveredRow();
+      expect(row?.connectionId).toBeUndefined();
+      expect(row?.connectionIdentity).toBeUndefined();
+    });
+  });
+
   it("keeps terminal failures in the durable manifest", async () => {
     const transfers = await loadTransfersModule();
     await transfers.recoverPendingTransfers();
@@ -3393,5 +3503,549 @@ describe("transfer coverage lift", () => {
     expect(list.textContent).not.toContain("bulk-0.txt");
     // Leave the next test's afterEach with an empty list instead of 200 rows.
     transfers.clearCompletedTransfers();
+  });
+});
+
+// Failure modes covered before implementation (0.13.0 audit H-11, H-12, L-13, M-21):
+// - Resume All clears the pause-cancel flag of a row whose cancel has not landed.
+// - A clean disconnect and reconnect parks rows, toasts, or un-pauses a user pause.
+// - A user pause on a row that a disconnect auto-parked is released on reconnect.
+// - A row waiting on a prompt counts as running activity for auto-lock.
+// - Prioritize moves a row that is not queued (done, cancelled, error, uploading).
+describe("transfer audit 0.13.0 queue fixes", () => {
+  it("keeps a paused row cancelling when Resume All runs before the cancel lands", async () => {
+    const resumeAll = document.createElement("button");
+    resumeAll.id = "transfer-resume-all";
+    document.body.append(resumeAll);
+    const transfers = await loadTransfersModule();
+    const { state } = await import("../state.ts");
+    state.currentSettings.maxConcurrentTransfers = 1;
+
+    let downloadCalls = 0;
+    let rejectFirstAttempt: (err: Error) => void = () => undefined;
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "load_transfer_manifest") return EMPTY_HYDRATION;
+      if (cmd === "transfer_checkpoint_gc") return 0;
+      if (cmd === "path_exists") return false;
+      if (cmd === "head_object") return { content_length: 0 };
+      if (cmd === "download_object") {
+        downloadCalls += 1;
+        if (downloadCalls === 1) {
+          return new Promise<number>((_resolve, reject) => {
+            rejectFirstAttempt = reject;
+          });
+        }
+        return 1234;
+      }
+      return undefined;
+    });
+
+    await transfers.initTransferQueueUI();
+    transfers.enqueueDownloads([
+      {
+        bucket: "bucket-a",
+        key: "held.txt",
+        destination: "C:\\tmp\\held.txt",
+        destinationToken: "test-grant",
+      },
+    ]);
+    await vi.waitFor(() => expect(downloadCalls).toBe(1));
+
+    document
+      .querySelector<HTMLButtonElement>(".transfer-item .transfer-pause")
+      ?.click();
+    await flushMicrotasks(2);
+    // Resume All while the backend still owns the attempt being cancelled.
+    resumeAll.click();
+    await flushMicrotasks(2);
+
+    // The cancelled attempt settles. It must run again, not fail.
+    rejectFirstAttempt(new Error("Transfer cancelled"));
+    await vi.waitFor(() => expect(downloadCalls).toBe(2));
+    await vi.waitFor(() =>
+      expect(
+        document.getElementById("activity-list")?.textContent ?? "",
+      ).toContain("Downloaded"),
+    );
+    expect(
+      document.getElementById("transfer-queue-summary")?.textContent ?? "",
+    ).not.toMatch(/failed/i);
+    resumeAll.remove();
+  });
+
+  it("does not re-park, toast, or un-pause user-paused rows after a clean disconnect and reconnect", async () => {
+    const transfers = await loadTransfersModule();
+    const { state } = await import("../state.ts");
+    const { disconnect } = await import("../connection.ts");
+    state.currentSettings.maxConcurrentTransfers = 0;
+    await transfers.initTransferQueueUI();
+    await transfers.recoverPendingTransfers();
+    transfers.enqueueDownloads([
+      {
+        bucket: "bucket-a",
+        key: "kept.txt",
+        destination: "C:\\tmp\\kept.txt",
+        destinationToken: "test-grant",
+      },
+      {
+        bucket: "bucket-a",
+        key: "free.txt",
+        destination: "C:\\tmp\\free.txt",
+        destinationToken: "test-grant",
+      },
+    ]);
+    await flushMicrotasks(4);
+    const keptRow = Array.from(
+      document.querySelectorAll<HTMLElement>(".transfer-item"),
+    ).find((row) => row.textContent?.includes("kept.txt"));
+    keptRow?.querySelector<HTMLButtonElement>(".transfer-pause")?.click();
+    await flushMicrotasks(2);
+
+    // The real teardown path: disconnect() sets the gate, then closes the session.
+    await disconnect();
+    expect(state.connected).toBe(false);
+
+    // Reconnect to the same account with a fresh session id.
+    state.connectionId = "fresh-connection";
+    state.connectionIdentity = "test-identity";
+    state.connected = true;
+    state.currentSettings.maxConcurrentTransfers = 1;
+    await transfers.resumeRecoveredTransfersAfterConnect();
+
+    await vi.waitFor(() =>
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "download_object",
+        expect.objectContaining({ key: "free.txt" }),
+      ),
+    );
+    await flushMicrotasks(8);
+    expect(mockInvoke).not.toHaveBeenCalledWith(
+      "download_object",
+      expect.objectContaining({ key: "kept.txt" }),
+    );
+    expect(document.body.textContent ?? "").not.toContain(
+      "live session was replaced",
+    );
+    expect(keptRow?.textContent ?? "").toContain("Paused");
+  });
+
+  it("keeps a user-paused in-flight row paused and cancels it on the old session when the session is replaced", async () => {
+    const transfers = await loadTransfersModule();
+    const { state } = await import("../state.ts");
+    state.currentSettings.maxConcurrentTransfers = 1;
+
+    let downloadCalls = 0;
+    let rejectAttempt: (err: Error) => void = () => undefined;
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "load_transfer_manifest") return EMPTY_HYDRATION;
+      if (cmd === "transfer_checkpoint_gc") return 0;
+      if (cmd === "path_exists") return false;
+      if (cmd === "head_object") return { content_length: 0 };
+      if (cmd === "download_object") {
+        downloadCalls += 1;
+        return new Promise<number>((_resolve, reject) => {
+          rejectAttempt = reject;
+        });
+      }
+      return undefined;
+    });
+
+    await transfers.initTransferQueueUI();
+    await transfers.recoverPendingTransfers();
+    transfers.enqueueDownloads([
+      {
+        bucket: "bucket-a",
+        key: "paused.txt",
+        destination: "C:\\tmp\\paused.txt",
+        destinationToken: "test-grant",
+      },
+    ]);
+    await vi.waitFor(() => expect(downloadCalls).toBe(1));
+    document
+      .querySelector<HTMLButtonElement>(".transfer-item .transfer-pause")
+      ?.click();
+    await flushMicrotasks(2);
+
+    // A new live session replaces the old one while the paused attempt is cancelling.
+    state.connectionId = "replacement-connection";
+    await transfers.resumeRecoveredTransfersAfterConnect();
+    await flushMicrotasks(4);
+
+    expect(mockInvoke).toHaveBeenCalledWith(
+      "cancel_transfer",
+      expect.objectContaining({ connectionId: "test-connection" }),
+    );
+    expect(document.body.textContent ?? "").not.toContain(
+      "live session was replaced",
+    );
+
+    rejectAttempt(new Error("Transfer cancelled"));
+    await flushMicrotasks(8);
+    expect(downloadCalls).toBe(1);
+    expect(
+      document.querySelector<HTMLElement>(".transfer-item")?.textContent ?? "",
+    ).toContain("Paused");
+  });
+
+  it("does not count a transfer waiting on a conflict prompt as auto-lock activity", async () => {
+    const transfers = await loadTransfersModule();
+    const { state } = await import("../state.ts");
+    state.currentSettings.maxConcurrentTransfers = 2;
+    mockInvoke.mockImplementation(async (cmd, payload) => {
+      if (cmd === "load_transfer_manifest") return EMPTY_HYDRATION;
+      if (cmd === "transfer_checkpoint_gc") return 0;
+      if (cmd === "head_object") return { content_length: 0 };
+      if (cmd === "object_exists") {
+        const key = String((payload as { key?: string }).key ?? "");
+        return key.endsWith("prompted.txt");
+      }
+      if (cmd === "upload_object") return new Promise<void>(() => undefined);
+      return undefined;
+    });
+    // The conflict prompt stays unanswered.
+    mockShowChoiceDialog.mockImplementation(
+      () => new Promise<unknown>(() => undefined),
+    );
+
+    await transfers.initTransferQueueUI();
+    expect(transfers.autoLockActivityTransferCount()).toBe(0);
+    transfers.enqueuePaths(
+      [
+        uploadSelection("C:\\tmp\\prompted.txt"),
+        uploadSelection("C:\\tmp\\busy.txt"),
+      ],
+      "uploads/",
+    );
+    await vi.waitFor(() =>
+      expect(
+        mockInvoke.mock.calls.filter(([cmd]) => cmd === "upload_object"),
+      ).toHaveLength(1),
+    );
+    await flushMicrotasks(8);
+
+    // busy.txt is running. prompted.txt is blocked on the user and is not activity.
+    expect(transfers.autoLockActivityTransferCount()).toBe(1);
+  });
+
+  it("only moves queued rows to the front", async () => {
+    const transfers = await loadTransfersModule();
+    const { state } = await import("../state.ts");
+    state.currentSettings.maxConcurrentTransfers = 0;
+    await transfers.initTransferQueueUI();
+
+    transfers.enqueuePaths(
+      [
+        uploadSelection("C:\\tmp\\first.txt"),
+        uploadSelection("C:\\tmp\\second.txt"),
+      ],
+      "uploads/",
+    );
+    await flushMicrotasks(2);
+    const rowFor = (name: string) =>
+      Array.from(document.querySelectorAll<HTMLElement>(".transfer-item")).find(
+        (row) => row.textContent?.includes(name),
+      );
+    rowFor("second.txt")
+      ?.querySelector<HTMLButtonElement>(".transfer-cancel")
+      ?.click();
+    await vi.waitFor(() =>
+      expect(rowFor("second.txt")?.textContent).toContain("Cancelled"),
+    );
+
+    // The cancelled row is selected; it is not queued, so it must not move.
+    rowFor("second.txt")?.click();
+    transfers.prioritizeSelectedTransfer();
+    await new Promise<void>((resolve) =>
+      window.requestAnimationFrame(() => resolve()),
+    );
+
+    const order = Array.from(
+      document.querySelectorAll<HTMLElement>(".transfer-item"),
+    ).map((row) => row.textContent ?? "");
+    expect(order[0]).toContain("first.txt");
+    expect(order[1]).toContain("second.txt");
+  });
+
+  it("resets conflictApplyAll when only paused rows remain so the next batch prompts again", async () => {
+    const resumeAll = document.createElement("button");
+    resumeAll.id = "transfer-resume-all";
+    document.body.append(resumeAll);
+    const transfers = await loadTransfersModule();
+    const { state } = await import("../state.ts");
+    state.currentSettings.conflictPolicy = "ask";
+    state.currentSettings.maxConcurrentTransfers = 1;
+
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "load_transfer_manifest") return EMPTY_HYDRATION;
+      if (cmd === "transfer_checkpoint_gc") return 0;
+      if (cmd === "object_exists") return true;
+      if (cmd === "head_object") return { content_length: 0 };
+      return undefined;
+    });
+    // Batch 1: confirm replace AND apply-to-all across two queued files.
+    mockShowConfirm.mockResolvedValue(true);
+
+    await transfers.initTransferQueueUI();
+    state.currentBucket = "bucket-a";
+    transfers.enqueuePaths(
+      [
+        uploadSelection("C:\\tmp\\batch1-a.txt"),
+        uploadSelection("C:\\tmp\\batch1-b.txt"),
+      ],
+      "uploads/",
+    );
+    await vi.waitFor(() => {
+      const done = Array.from(
+        document.querySelectorAll<HTMLElement>("#transfer-list .transfer-item"),
+      ).filter((row) => row.textContent?.includes("Completed"));
+      expect(done).toHaveLength(2);
+    });
+
+    // Enqueue a row for another account and pause it before adding a fresh batch.
+    state.currentSettings.maxConcurrentTransfers = 0;
+    state.connectionIdentity = "other-ident";
+    transfers.enqueuePaths([uploadSelection("C:\\tmp\\other-acct.txt")], "p/");
+    await flushMicrotasks(2);
+    const otherRow = Array.from(
+      document.querySelectorAll<HTMLElement>("#transfer-list .transfer-item"),
+    ).find((row) => row.textContent?.includes("other-acct.txt"));
+    otherRow?.querySelector<HTMLButtonElement>(".transfer-pause")?.click();
+    await vi.waitFor(() =>
+      expect(otherRow?.textContent ?? "").toContain("Paused"),
+    );
+
+    // Switch back and queue a fresh upload: conflict prompt must appear again.
+    state.currentSettings.maxConcurrentTransfers = 1;
+    state.connectionIdentity = "test-identity";
+    const callsBeforeBatch2 = mockShowConfirm.mock.calls.length;
+    mockShowConfirm.mockResolvedValue(false);
+    transfers.enqueuePaths(
+      [uploadSelection("C:\\tmp\\batch2.txt")],
+      "uploads/",
+    );
+    await vi.waitFor(() =>
+      expect(mockShowConfirm.mock.calls.length).toBeGreaterThan(
+        callsBeforeBatch2,
+      ),
+    );
+    // Resume All only unpauses matching identity/protocol, leaving other-ident paused.
+    resumeAll.click();
+    await flushMicrotasks(4);
+    expect(
+      Array.from(document.querySelectorAll(".transfer-item")).some(
+        (row) =>
+          row.textContent?.includes("other-acct.txt") &&
+          row.textContent?.includes("Paused"),
+      ),
+    ).toBe(true);
+    resumeAll.remove();
+  });
+
+  it("does not treat error keywords inside quoted filenames as transient retries", async () => {
+    const transfers = await loadTransfersModule();
+    const { state } = await import("../state.ts");
+    state.currentBucket = "bucket-a";
+    state.currentSettings.transferRetryAttempts = 2;
+    let calls = 0;
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "load_transfer_manifest") return EMPTY_HYDRATION;
+      if (cmd === "transfer_checkpoint_gc") return 0;
+      if (cmd === "object_exists") return false;
+      if (cmd === "head_object") return { content_length: 10 };
+      if (cmd === "download_object") {
+        calls += 1;
+        throw new Error(
+          "NoSuchKey: object 'archive/timeout.txt' does not exist",
+        );
+      }
+      return undefined;
+    });
+
+    await transfers.initTransferQueueUI();
+    transfers.enqueueDownloads([
+      {
+        bucket: "bucket-a",
+        key: "archive/timeout.txt",
+        destination: "C:\\tmp\\timeout.txt",
+        destinationToken: "grant",
+      },
+    ]);
+    await vi.waitFor(() =>
+      expect(
+        document.getElementById("transfer-list")?.textContent ?? "",
+      ).toContain("Failed"),
+    );
+    expect(calls).toBe(1);
+  });
+
+  it("still retries real timeout errors that end with sentence punctuation", async () => {
+    const transfers = await loadTransfersModule();
+    const { state } = await import("../state.ts");
+    state.currentBucket = "bucket-a";
+    state.currentSettings.transferRetryAttempts = 2;
+    state.currentSettings.transferRetryBaseMs = 1;
+    let calls = 0;
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "load_transfer_manifest") return EMPTY_HYDRATION;
+      if (cmd === "transfer_checkpoint_gc") return 0;
+      if (cmd === "object_exists") return false;
+      if (cmd === "head_object") return { content_length: 10 };
+      if (cmd === "download_object") {
+        calls += 1;
+        if (calls === 1) {
+          throw new Error("Request timed out.");
+        }
+        return 10;
+      }
+      return undefined;
+    });
+
+    await transfers.initTransferQueueUI();
+    transfers.enqueueDownloads([
+      {
+        bucket: "bucket-a",
+        key: "archive/report.txt",
+        destination: "C:\\tmp\\report.txt",
+        destinationToken: "grant",
+      },
+    ]);
+    await vi.waitFor(() =>
+      expect(
+        document.getElementById("transfer-list")?.textContent ?? "",
+      ).toContain("Completed"),
+    );
+    expect(calls).toBe(2);
+  });
+
+  it("disables and explains the per-row resume control for another connection's paused transfer", async () => {
+    const transfers = await loadTransfersModule();
+    const { state } = await import("../state.ts");
+    state.currentSettings.maxConcurrentTransfers = 0;
+    state.connectionIdentity = "other-ident";
+
+    await transfers.initTransferQueueUI();
+    await transfers.recoverPendingTransfers();
+    transfers.enqueuePaths([uploadSelection("C:\\tmp\\foreign.txt")], "p/");
+    await flushMicrotasks(2);
+
+    const getForeignRow = () =>
+      Array.from(
+        document.querySelectorAll<HTMLElement>("#transfer-list .transfer-item"),
+      ).find((row) => row.textContent?.includes("foreign.txt"));
+
+    getForeignRow()
+      ?.querySelector<HTMLButtonElement>(".transfer-pause")
+      ?.click();
+    await vi.waitFor(() =>
+      expect(getForeignRow()?.textContent ?? "").toContain("Paused"),
+    );
+
+    state.connectionId = "test-connection-2";
+    state.connectionIdentity = "test-identity";
+    await transfers.resumeRecoveredTransfersAfterConnect();
+    await vi.waitFor(() => {
+      const btn =
+        getForeignRow()?.querySelector<HTMLButtonElement>(".transfer-pause");
+      expect(btn?.disabled).toBe(true);
+      expect(btn?.title).toContain("Switch back to the original connection");
+    });
+  });
+});
+
+describe("resume all feedback", () => {
+  const mockShowToast = vi.fn<(...args: unknown[]) => void>();
+  const CONNECT_TO_RESUME = "Connect to resume paused transfers.";
+
+  beforeEach(() => {
+    vi.doMock("../toast.ts", async (importOriginal) => ({
+      ...(await importOriginal<typeof import("../toast.ts")>()),
+      showToast: mockShowToast,
+    }));
+    mockShowToast.mockReset();
+  });
+
+  afterEach(() => {
+    vi.doUnmock("../toast.ts");
+  });
+
+  function connectToResumeToasts(): unknown[][] {
+    return mockShowToast.mock.calls.filter(
+      ([text]) => text === CONNECT_TO_RESUME,
+    );
+  }
+
+  async function pausedUploadRow(
+    transfers: Awaited<ReturnType<typeof loadTransfersModule>>,
+  ): Promise<void> {
+    transfers.enqueuePaths([uploadSelection("C:\\tmp\\resume-all.txt")], "p/");
+    await flushMicrotasks(2);
+    document
+      .querySelector<HTMLButtonElement>(".transfer-item .transfer-pause")
+      ?.click();
+    await vi.waitFor(() =>
+      expect(
+        document.querySelector(".transfer-item")?.textContent ?? "",
+      ).toContain("Paused"),
+    );
+  }
+
+  it("tells the user to connect when Resume All cannot resume paused rows while disconnected", async () => {
+    const resumeAll = document.createElement("button");
+    resumeAll.id = "transfer-resume-all";
+    document.body.append(resumeAll);
+    const transfers = await loadTransfersModule();
+    const { state } = await import("../state.ts");
+    state.currentSettings.maxConcurrentTransfers = 0;
+    await transfers.initTransferQueueUI();
+    await pausedUploadRow(transfers);
+
+    state.connected = false;
+    state.connectionIdentity = "";
+    resumeAll.click();
+    await flushMicrotasks(4);
+
+    expect(connectToResumeToasts()).toHaveLength(1);
+    expect(connectToResumeToasts()[0]?.[1]).toEqual({ type: "info" });
+    expect(
+      document.querySelector(".transfer-item")?.textContent ?? "",
+    ).toContain("Paused");
+    resumeAll.remove();
+  });
+
+  it("does not show the connect hint when Resume All runs while connected", async () => {
+    const resumeAll = document.createElement("button");
+    resumeAll.id = "transfer-resume-all";
+    document.body.append(resumeAll);
+    const transfers = await loadTransfersModule();
+    const { state } = await import("../state.ts");
+    state.currentSettings.maxConcurrentTransfers = 0;
+    await transfers.initTransferQueueUI();
+    await pausedUploadRow(transfers);
+
+    resumeAll.click();
+    await flushMicrotasks(4);
+
+    expect(connectToResumeToasts()).toHaveLength(0);
+    resumeAll.remove();
+  });
+
+  it("does not show the connect hint when disconnected with no paused rows", async () => {
+    const resumeAll = document.createElement("button");
+    resumeAll.id = "transfer-resume-all";
+    document.body.append(resumeAll);
+    const transfers = await loadTransfersModule();
+    const { state } = await import("../state.ts");
+    state.currentSettings.maxConcurrentTransfers = 0;
+    await transfers.initTransferQueueUI();
+    transfers.enqueuePaths([uploadSelection("C:\\tmp\\queued.txt")], "p/");
+    await flushMicrotasks(2);
+
+    state.connected = false;
+    state.connectionIdentity = "";
+    resumeAll.click();
+    await flushMicrotasks(4);
+
+    expect(connectToResumeToasts()).toHaveLength(0);
+    resumeAll.remove();
   });
 });

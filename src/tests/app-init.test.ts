@@ -15,6 +15,8 @@ const mockLoadConnection = vi.fn<() => Promise<unknown>>();
 const mockGetConnectionLoadError = vi.fn<() => string | null>(() => null);
 const mockLoadBookmarks = vi.fn<() => Promise<void>>();
 const mockSetBookmarkChangeHandler = vi.fn();
+const mockSetLockNowHandler = vi.fn();
+const mockRunManualLockNow = vi.fn<() => Promise<void>>();
 const mockInitUpdater = vi.fn<() => Promise<void>>();
 const mockAutoCheckUpdates = vi.fn<() => Promise<void>>();
 const mockLogActivity = vi.fn();
@@ -38,6 +40,7 @@ const mockPrepareTransferRecovery = vi.fn();
 const mockRecoverPendingTransfers = vi.fn<() => Promise<void>>();
 const mockInitializeIcons = vi.fn();
 const mockWireTitlebar = vi.fn();
+const mockIsSavedConnectionsLocked = vi.fn<() => boolean>();
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: mockInvoke,
@@ -94,6 +97,7 @@ vi.mock("../activity-log.ts", () => ({
 vi.mock("../security.ts", () => ({
   ensureSecurityReady: mockEnsureSecurityReady,
   startAutoLockWatcher: vi.fn(),
+  SECURITY_LOCKED_EVENT: "s3-sidekick:security-locked",
 }));
 
 vi.mock("../dialogs.ts", () => ({
@@ -126,7 +130,9 @@ vi.mock("../app-connection.ts", () => ({
   refreshBookmarkBar: mockRefreshBookmarkBar,
   setConnectionUI: mockSetConnectionUI,
   setSavedConnectionsLocked: vi.fn(),
+  isSavedConnectionsLocked: mockIsSavedConnectionsLocked,
   setUnlockSavedConnectionsHandler: vi.fn(),
+  setLockNowHandler: mockSetLockNowHandler,
   cancelPendingConnect: vi.fn(),
   cancelPendingTestConnection: vi.fn(),
 }));
@@ -134,11 +140,13 @@ vi.mock("../app-connection.ts", () => ({
 vi.mock("../app-events.ts", () => ({
   wireEvents: mockWireEvents,
   clearSessionAfterAutoLock: vi.fn(),
+  runManualLockNow: mockRunManualLockNow,
 }));
 
 vi.mock("../transfers.ts", () => ({
   prepareTransferRecovery: mockPrepareTransferRecovery,
   recoverPendingTransfers: mockRecoverPendingTransfers,
+  autoLockActivityTransferCount: vi.fn(() => 0),
 }));
 
 vi.mock("../icons.ts", () => ({
@@ -170,6 +178,8 @@ describe("app-init startup waterfall", () => {
     mockGetConnectionLoadError.mockReset().mockReturnValue(null);
     mockLoadBookmarks.mockReset();
     mockSetBookmarkChangeHandler.mockReset();
+    mockSetLockNowHandler.mockReset();
+    mockRunManualLockNow.mockReset();
     mockInitUpdater.mockReset();
     mockAutoCheckUpdates.mockReset();
     mockLogActivity.mockReset();
@@ -192,6 +202,7 @@ describe("app-init startup waterfall", () => {
     mockRecoverPendingTransfers.mockReset();
     mockInitializeIcons.mockReset();
     mockWireTitlebar.mockReset();
+    mockIsSavedConnectionsLocked.mockReset().mockReturnValue(false);
 
     document.body.innerHTML = `<span id="version-label"></span><div id="status"></div>`;
     const { state } = await import("../state.ts");
@@ -254,6 +265,7 @@ describe("app-init startup waterfall", () => {
     expect(mockPrepareTransferRecovery).toHaveBeenCalledTimes(1);
     expect(mockWireEvents).toHaveBeenCalledTimes(1);
     expect(mockWireTitlebar).toHaveBeenCalledTimes(1);
+    expect(mockSetLockNowHandler).toHaveBeenCalledWith(mockRunManualLockNow);
     expect(document.getElementById("version-label")?.textContent).toBe(
       "v0.11.0",
     );
@@ -698,6 +710,80 @@ describe("app-init startup waterfall", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("defers the support prompt while the vault is locked, then shows it after unlock", async () => {
+    vi.useFakeTimers();
+    try {
+      mockIsSupportPromptDismissed.mockReturnValue(false);
+      mockIncrementLaunchCount.mockResolvedValue(5);
+      mockIsSavedConnectionsLocked.mockReturnValue(true);
+      document.body.innerHTML = `
+        <span id="version-label"></span><div id="status"></div>
+        <div id="support-overlay" hidden>
+          <button id="support-no">No</button>
+          <button id="support-yes">Yes</button>
+        </div>
+      `;
+      const { init } = await import("../app-init.ts");
+      await init();
+      await vi.advanceTimersByTimeAsync(1600);
+      await vi.advanceTimersByTimeAsync(2100);
+      await vi.advanceTimersByTimeAsync(1600);
+      expect(
+        document.getElementById("support-overlay")?.hasAttribute("hidden"),
+      ).toBe(true);
+
+      // Each retry is a 2 s wait followed by the usual 1.5 s check delay.
+      mockIsSavedConnectionsLocked.mockReturnValue(false);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(
+        document.getElementById("support-overlay")?.hasAttribute("hidden"),
+      ).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("hides the support prompt when the vault locks while it shows, without recording a dismissal", async () => {
+    vi.useFakeTimers();
+    try {
+      mockIsSupportPromptDismissed.mockReturnValue(false);
+      mockIncrementLaunchCount.mockResolvedValue(5);
+      document.body.innerHTML = `
+        <span id="version-label"></span><div id="status"></div>
+        <div id="support-overlay" hidden>
+          <button id="support-no">No</button>
+          <button id="support-yes">Yes</button>
+        </div>
+      `;
+      const { init } = await import("../app-init.ts");
+      await init();
+      await vi.advanceTimersByTimeAsync(1600);
+      const overlay = document.getElementById("support-overlay") as HTMLElement;
+      expect(overlay.hasAttribute("hidden")).toBe(false);
+
+      window.dispatchEvent(new Event("s3-sidekick:security-locked"));
+      expect(overlay.hasAttribute("hidden")).toBe(true);
+      expect(mockMarkSupportPromptDismissed).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("gives the auto-lock watcher a saved-connections check that follows the lock state", async () => {
+    const { init } = await import("../app-init.ts");
+    const security = await import("../security.ts");
+    await init();
+    const watcher = vi.mocked(security.startAutoLockWatcher);
+    expect(watcher).toHaveBeenCalledTimes(1);
+    const hasUnlockedState = watcher.mock.calls[0][1];
+    expect(hasUnlockedState).toBeTypeOf("function");
+
+    mockIsSavedConnectionsLocked.mockReturnValue(false);
+    expect(hasUnlockedState?.()).toBe(true);
+    mockIsSavedConnectionsLocked.mockReturnValue(true);
+    expect(hasUnlockedState?.()).toBe(false);
   });
 
   it("handles Escape, missing palette state, and prompt unavailability", async () => {

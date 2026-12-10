@@ -58,4 +58,11 @@ test("screenshot capture version tracks the app minor version", () => {
     minor(packageJson.version),
     "recapture the AppStream screenshots and update Capture version for this release line",
   );
+  if (!packageJson.version.includes("-")) {
+    assert.equal(
+      match[1].includes("-"),
+      false,
+      `stable release ${packageJson.version} must not ship screenshots captured on prerelease ${match[1]}; recapture on the stable version`,
+    );
+  }
 });

@@ -1,7 +1,7 @@
 [package]
 name = "s3-sidekick"
-version = "0.12.0"
-description = "Cross-platform desktop client for S3-compatible object storage."
+version = "0.13.0"
+description = "Cross-platform desktop client for S3-compatible object storage and SFTP servers."
 authors = ["BurntToasters <code@rosie.run>"]
 license = "MPL-2.0"
 edition = "2021"
@@ -13,10 +13,9 @@ tauri-build = { version = "=2.7.4", features = [] }
 
 [dependencies]
 tauri = { version = "=2.12.5", features = [] }
-serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.151"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
 tauri-plugin-dialog = "=2.8.0"
-tauri-plugin-process = "=2.4.0"
 tauri-plugin-notification = "=2.5.0"
 aws-sdk-s3 = { version = "=1.144.0", default-features = false, features = [
     "default-https-client",
@@ -24,19 +23,34 @@ aws-sdk-s3 = { version = "=1.144.0", default-features = false, features = [
     "rt-tokio",
     "sigv4a",
 ] }
-tokio = { version = "=1.53.1", features = ["full"] }
+# Direct use of the SDK's HTTP client builder and DNS resolver trait, so the S3
+# client can check every lookup (H-07). Pinned to the versions the SDK already
+# resolves to; the rustls-aws-lc feature matches the SDK's default HTTPS client.
+aws-smithy-http-client = { version = "=1.5.2", features = ["rustls-aws-lc"] }
+aws-smithy-runtime-api = "=1.21.0"
+tokio = { version = "=1.53.3", features = ["full"] }
 aes-gcm = "=0.10.3"
 argon2 = "=0.6.0"
 base64 = "=0.22.1"
+# Already in the graph through `pbkdf2`; used directly for vault tags
+# instead of a hand-written RFC 2104 implementation.
+hmac = "=0.12.1"
 pbkdf2 = "=0.12.2"
 rand = "=0.8.7"
 sha2 = "=0.10.9"
 subtle = "=2.6.1"
+# NFC for upload keys and the case-fold collision check. Replaces ~3,500 lines
+# of embedded Unicode tables that had no generator or recorded version.
+unicode-normalization = "=0.1.25"
 urlencoding = "=2.1.3"
 zeroize = "=1.9.0"
 fs2 = "=0.4.3"
 bytes = "=1.12.1"
 md-5 = "=0.11.0"
+# `rsa` feature is off: it pulls the `rsa` crate (RUSTSEC-2023-0071). `flate2`
+# (SSH compression) is also off.
+russh = { version = "=0.65.1", default-features = false, features = ["aws-lc-rs"] }
+russh-sftp = "=3.0.1"
 
 tauri-plugin-single-instance = "=2.5.0"
 # Only v2 updater artifacts are published (createUpdaterArtifacts = true).
@@ -45,6 +59,12 @@ tauri-plugin-updater = { version = "=2.13.0", default-features = false, features
     "rustls-tls",
     "system-proxy",
 ] }
+
+[target.'cfg(unix)'.dependencies]
+# O_NOFOLLOW differs by target (0x8000 on Linux ARM, 0x20000 on x86_64 Linux,
+# 0x100 on macOS). Hardcoded values opened symlinks on other Linux targets.
+# Already in the lock file through the graph; pinned to the locked version.
+libc = "=0.2.191"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "=0.6.4"
@@ -63,11 +83,27 @@ windows = { version = "=0.58.0", features = [
     "Win32_Storage_FileSystem",
 ] }
 
+[features]
+# Test-only startup hooks: the startup trace and the app-data override read
+# from S3_SIDEKICK_E2E_STARTUP_TRACE and S3_SIDEKICK_TEST_APP_DATA. Only the
+# Windows startup E2E and the full-stack CI build enable it; release builds
+# never do, so two environment variables cannot redirect a shipped app.
+e2e-hooks = []
+
 [dev-dependencies]
 tauri = { version = "=2.12.5", features = ["test"] }
 # Parses the command signatures for the generated IPC contract. Already in
 # the graph through the Tauri macros; pinned to the locked version.
 syn = { version = "=2.0.119", features = ["full"] }
+
+# AGENTS.md: no raw unwrap, expect or panic in production Rust. With
+# `panic = "abort"` one panic ends the app mid-transfer with no cleanup, so the
+# rule is a Clippy error, not a review item. Test builds are allowed these in
+# `main.rs`; the build script allows its one `expect` in `build.rs`.
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
 
 [profile.release]
 panic = "abort"

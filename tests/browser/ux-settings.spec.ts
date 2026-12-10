@@ -719,3 +719,24 @@ test("Settings boolean labels toggle their switch, Space toggles it, and a Tab-f
   expect(ring.style).not.toBe("none");
   expect(ring.width).toBeGreaterThanOrEqual(2);
 });
+
+test("settings search excludes hidden updater warning and hidden security rows", async ({
+  page,
+}) => {
+  await openMockListing(page, { objectCount: 0 });
+  await page.locator("#settings-btn").click();
+  await expect(page.locator("#settings-overlay")).toHaveClass(/active/);
+  // Simulate a native-updater build (macOS/Windows/AppImage) where #updater-unsupported stays hidden.
+  await page.evaluate(() => {
+    const el = document.getElementById("updater-unsupported");
+    if (el) el.style.display = "none";
+  });
+
+  const search = page.locator("#settings-search");
+  await search.fill("DEB");
+  await expect(page.locator(".settings-search-empty")).toBeVisible();
+  await expect(page.locator(".settings-search-group")).toHaveCount(0);
+
+  await search.fill("auto-lock");
+  await expect(page.locator(".settings-search-group")).toHaveCount(0);
+});

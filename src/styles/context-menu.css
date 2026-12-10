@@ -63,7 +63,11 @@
   color: var(--danger-text);
 }
 
-.context-menu__item--danger:hover:not(:disabled) {
+.context-menu__item--danger:hover:not(
+    :disabled,
+    .context-menu__item--disabled,
+    [aria-disabled="true"]
+  ) {
   background: var(--danger-hover);
   color: var(--accent-text);
 }
@@ -79,6 +83,12 @@
   font-size: var(--text-sm);
 }
 
+/* On the red danger hover, the shortcut follows the item colour so it stays
+   readable against --danger-hover. */
+.context-menu__item--danger:hover .context-menu__shortcut {
+  color: inherit;
+}
+
 .context-menu__reason {
   padding: 0 var(--space-3) var(--space-1);
   color: var(--text-secondary);
@@ -92,12 +102,18 @@
   background: var(--bg-hover);
 }
 
-.context-menu__item:disabled {
-  opacity: 0.4;
+/* Disabled items use aria-disabled (the button stays focusable with the reason
+   text), so every disabled rule matches both signals. */
+.context-menu__item:disabled,
+.context-menu__item--disabled,
+.context-menu__item[aria-disabled="true"] {
+  opacity: 0.55;
   cursor: not-allowed;
 }
 
-.context-menu__item:disabled:hover {
+.context-menu__item:disabled:hover,
+.context-menu__item--disabled:hover,
+.context-menu__item[aria-disabled="true"]:hover {
   background: transparent;
 }
 
@@ -146,7 +162,9 @@
     color: CanvasText;
   }
 
-  .context-menu__item:disabled {
+  .context-menu__item:disabled,
+  .context-menu__item--disabled,
+  .context-menu__item[aria-disabled="true"] {
     color: GrayText;
     opacity: 1;
   }

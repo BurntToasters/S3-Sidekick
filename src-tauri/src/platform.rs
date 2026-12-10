@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+use crate::path_authority::GrantedPath;
+
 /// Resolve a Windows system executable from the OS directory, never from the
 /// current directory or PATH. A malicious `rundll32.exe` beside the app must
 /// not be able to intercept URL/path opening.
@@ -55,6 +57,59 @@ fn launcher_command(program: &str) -> Result<Command, String> {
         Ok(Command::new(exe))
     } else {
         Ok(Command::new(unix_launcher(program)?))
+    }
+}
+
+/// How long a Unix launcher may take to report an immediate failure (no
+/// handler, bad target) before it is treated as having handed off.
+#[cfg(unix)]
+const LAUNCHER_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Spawn a Unix launcher and return once it has exited or `grace` has passed.
+///
+/// `xdg-open` in generic mode (no desktop environment detected) runs the
+/// handler in the foreground and exits only when the browser or file manager
+/// exits, so waiting on it would hold the command, and the window, for as
+/// long as that app stays open. A failure inside the grace period is still
+/// reported. A launcher that is still running afterwards is reaped on a
+/// helper thread so it never becomes a zombie.
+#[cfg(unix)]
+fn launch_and_reap(
+    mut command: Command,
+    grace: std::time::Duration,
+    action: &str,
+) -> Result<(), String> {
+    // A launcher inherits nothing from the app: its output must not reach the
+    // app's stdio, and it must not wait on a terminal for input.
+    let mut child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Failed to {action}: {e}"))?;
+    let deadline = std::time::Instant::now() + grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => {
+                return Err(format!(
+                    "Launcher used to {action} exited with status {status}"
+                ))
+            }
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                // Builder, not thread::spawn: a failed spawn under
+                // `panic = "abort"` must become an error, not an abort.
+                std::thread::Builder::new()
+                    .name("launcher-reaper".to_string())
+                    .spawn(move || {
+                        let _ = child.wait();
+                    })
+                    .map_err(|e| format!("Failed to {action}: {e}"))?;
+                return Ok(());
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
+            Err(e) => return Err(format!("Failed to {action}: {e}")),
+        }
     }
 }
 
@@ -152,8 +207,27 @@ pub(crate) fn is_app_translocated() -> Result<bool, String> {
     }
 }
 
-#[tauri::command]
-pub(crate) fn open_external_url(url: String) -> Result<(), String> {
+/// Whether a byte may appear in a URL: RFC 3986 unreserved, reserved, or `%`.
+/// Everything else (quotes, angle brackets, `|`, backslash, backtick, space,
+/// controls, non-ASCII) is refused before any OS opener sees the URL.
+fn is_rfc_3986_url_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            // unreserved
+            b'-' | b'.' | b'_' | b'~'
+            // gen-delims
+            | b':' | b'/' | b'?' | b'#' | b'[' | b']' | b'@'
+            // sub-delims
+            | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'='
+            // percent-encoding introducer
+            | b'%'
+        )
+}
+
+/// The checks every external URL must pass before it reaches the OS opener.
+/// Split out so the allowlist is testable without launching anything.
+fn validate_external_url(url: &str) -> Result<(), String> {
     if !url.starts_with("https://") {
         return Err("Only https:// URLs are allowed".to_string());
     }
@@ -165,26 +239,48 @@ pub(crate) fn open_external_url(url: String) -> Result<(), String> {
     if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err("URL must not contain whitespace or control characters".to_string());
     }
-
-    let status = if cfg!(target_os = "windows") {
-        launcher_command("rundll32")?
-            .args(["url.dll,FileProtocolHandler", &url])
-            .status()
-    } else if cfg!(target_os = "macos") {
-        launcher_command("open")?.arg(&url).status()
-    } else {
-        launcher_command("xdg-open")?.arg(&url).status()
+    if !url.bytes().all(is_rfc_3986_url_byte) {
+        return Err("URL contains characters outside RFC 3986".to_string());
     }
-    .map_err(|e| format!("Failed to launch external URL: {}", e))?;
+    Ok(())
+}
 
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "External URL launcher exited with status {}",
-            status
-        ))
-    }
+/// Runs on the blocking pool so a launcher wait or URL validation never blocks
+/// an async worker thread.
+#[tauri::command]
+pub(crate) async fn open_external_url(url: String) -> Result<(), String> {
+    crate::security::run_blocking(move || {
+        validate_external_url(&url)?;
+
+        #[cfg(windows)]
+        {
+            let status = launcher_command("rundll32")?
+                .args(["url.dll,FileProtocolHandler", &url])
+                .status()
+                .map_err(|e| format!("Failed to launch external URL: {}", e))?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "External URL launcher exited with status {}",
+                    status
+                ))
+            }
+        }
+
+        #[cfg(unix)]
+        {
+            let program = if cfg!(target_os = "macos") {
+                "open"
+            } else {
+                "xdg-open"
+            };
+            let mut command = launcher_command(program)?;
+            command.arg(&url);
+            launch_and_reap(command, LAUNCHER_GRACE, "launch external URL")
+        }
+    })
+    .await
 }
 
 /// Whether a directory is a macOS bundle that `open` would launch or install
@@ -217,12 +313,6 @@ fn is_macos_bundle(path: &std::path::Path) -> bool {
     extension_is_bundle || path.join("Contents").join("Info.plist").is_file()
 }
 
-/// Reveal a folder in the system file manager.
-///
-/// Restricted to directories on purpose. Handing an arbitrary existing file to
-/// `explorer` / `open` / `xdg-open` means the shell's default handler runs it,
-/// which turned this command into a local code-execution primitive reachable
-/// from the webview. The only caller ever needed to open a folder.
 /// Resolve the path handed to the OS launcher.
 ///
 /// The grant already checked its canonical identity at use time, but an
@@ -230,17 +320,64 @@ fn is_macos_bundle(path: &std::path::Path) -> bool {
 /// redirect the launcher. Re-resolve immediately before building argv and
 /// launch the canonical path, which has no symlink components at this point
 /// (M9). A final-component symlink is refused rather than resolved.
-fn resolve_launch_target(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
-    let canonical = std::fs::canonicalize(path)
-        .map_err(|err| format!("Failed to resolve local path '{}': {}", path.display(), err))?;
-    if canonical
-        .symlink_metadata()
-        .map(|meta| meta.file_type().is_symlink())
-        .unwrap_or(false)
-    {
+fn expected_launch_identity(granted: &GrantedPath) -> Result<std::path::PathBuf, String> {
+    let identity = std::fs::canonicalize(&granted.identity_path).map_err(|err| {
+        format!(
+            "Failed to resolve granted location '{}': {}",
+            granted.identity_path.display(),
+            err
+        )
+    })?;
+    if granted.path == granted.identity_path {
+        return Ok(identity);
+    }
+    // A child grant joins exactly one name under its verified folder.
+    if granted.path.parent() != Some(granted.identity_path.as_path()) {
         return Err(format!(
-            "Refusing to launch a symbolic link: {}",
-            canonical.display()
+            "Granted path is not a child of its verified folder: {}",
+            granted.path.display()
+        ));
+    }
+    let name = granted
+        .path
+        .file_name()
+        .ok_or_else(|| format!("Granted path has no file name: {}", granted.path.display()))?;
+    Ok(identity.join(name))
+}
+
+/// Resolve the granted path to the location the OS launcher is given.
+///
+/// The grant was verified when it was spent, but an ancestor swapped for a
+/// symlink between that check and the spawn can still redirect the launcher.
+/// Re-verify the grant, refuse a link on the final component, then require the
+/// canonical path to equal the canonical granted location. A child grant is
+/// compared against its canonical parent plus the child name. Any mismatch,
+/// and any failure to inspect, refuses (M-02).
+fn resolve_launch_target(
+    granted: &crate::path_authority::GrantedPath,
+) -> Result<std::path::PathBuf, String> {
+    granted.verify_identity()?;
+    granted.reject_symlink()?;
+    let expected = expected_launch_identity(granted)?;
+    let canonical = std::fs::canonicalize(&granted.path).map_err(|err| {
+        format!(
+            "Failed to resolve local path '{}': {}",
+            granted.path.display(),
+            err
+        )
+    })?;
+    if canonical != expected {
+        return Err(format!(
+            "Refusing to launch '{}': it resolves to '{}', not the granted location '{}'",
+            granted.path.display(),
+            canonical.display(),
+            expected.display()
+        ));
+    }
+    if crate::path_is_link_or_reparse(&granted.path)? {
+        return Err(format!(
+            "Refusing to launch a symbolic link or reparse point: {}",
+            granted.path.display()
         ));
     }
     #[cfg(windows)]
@@ -251,76 +388,70 @@ fn resolve_launch_target(path: &std::path::Path) -> Result<std::path::PathBuf, S
 }
 
 #[tauri::command]
-pub(crate) fn open_local_path(token: String) -> Result<(), String> {
-    // Only a path the user chose in a native picker (or a completed download's
-    // destination grant) may be opened. A raw renderer path has no grant and
-    // fails closed.
-    let granted =
-        crate::path_authority::authorize(&token, crate::path_authority::GrantUse::Reveal)?;
-    let parsed = granted.path;
-    if !parsed.is_absolute() {
-        return Err(format!("Path must be absolute: {}", parsed.display()));
-    }
-    if !parsed.exists() {
-        return Err(format!("Path does not exist: {}", parsed.display()));
-    }
-    if !parsed.is_dir() {
-        return Err(format!(
-            "Only folders can be opened, not individual files: {}",
-            parsed.display()
-        ));
-    }
-    if parsed
-        .symlink_metadata()
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false)
-    {
-        return Err(format!(
-            "Refusing to open a symbolic link: {}",
-            parsed.display()
-        ));
-    }
-    // Resolve ancestors at the last moment and launch the canonical path.
-    let parsed = resolve_launch_target(&parsed)?;
-    if !parsed.is_dir() {
-        return Err(format!(
-            "Only folders can be opened, not individual files: {}",
-            parsed.display()
-        ));
-    }
+pub(crate) async fn open_local_path(token: String) -> Result<(), String> {
+    crate::security::run_blocking(move || {
+        // Only a path the user chose in a native picker (or a completed download's
+        // destination grant) may be opened. A raw renderer path has no grant and
+        // fails closed.
+        let granted =
+            crate::path_authority::authorize(&token, crate::path_authority::GrantUse::Reveal)?;
+        let parsed = granted.path.clone();
+        if !parsed.is_absolute() {
+            return Err(format!("Path must be absolute: {}", parsed.display()));
+        }
+        if !parsed.exists() {
+            return Err(format!("Path does not exist: {}", parsed.display()));
+        }
+        if !parsed.is_dir() {
+            return Err(format!(
+                "Only folders can be opened, not individual files: {}",
+                parsed.display()
+            ));
+        }
+        // Resolve ancestors at the last moment and launch the canonical path. A
+        // symlink or reparse point at the granted path is refused inside.
+        let parsed = resolve_launch_target(&granted)?;
+        if !parsed.is_dir() {
+            return Err(format!(
+                "Only folders can be opened, not individual files: {}",
+                parsed.display()
+            ));
+        }
 
-    if cfg!(target_os = "windows") {
-        // `explorer.exe` is widely observed to return a non-zero exit code even
-        // when it opened the window successfully, so its status is not a usable
-        // signal. Only a spawn failure is treated as an error here.
-        launcher_command("explorer")?
-            .arg(&parsed)
-            .status()
-            .map_err(|e| format!("Failed to open local path: {}", e))?;
-        return Ok(());
-    }
+        #[cfg(windows)]
+        {
+            // `explorer.exe` is widely observed to return a non-zero exit code even
+            // when it opened the window successfully, so its status is not a usable
+            // signal. Only a spawn failure is treated as an error here.
+            launcher_command("explorer")?
+                .arg(&parsed)
+                .status()
+                .map_err(|e| format!("Failed to open local path: {}", e))?;
+            Ok(())
+        }
 
-    // On macOS a bundle (e.g. `Foo.app`) is a directory, and `open` launches
-    // it instead of showing it. Refuse bundles so this cannot run code.
-    if cfg!(target_os = "macos") && is_macos_bundle(&parsed) {
-        return Err(format!(
-            "Refusing to open an application or bundle: {}",
-            parsed.display()
-        ));
-    }
-
-    let status = if cfg!(target_os = "macos") {
-        launcher_command("open")?.arg(&parsed).status()
-    } else {
-        launcher_command("xdg-open")?.arg(&parsed).status()
-    }
-    .map_err(|e| format!("Failed to open local path: {}", e))?;
-
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("Local path launcher exited with status {}", status))
-    }
+        #[cfg(unix)]
+        {
+            // On macOS a bundle (e.g. `Foo.app`) is a directory, and `open`
+            // launches it instead of showing it. Refuse bundles so this cannot run
+            // code.
+            if cfg!(target_os = "macos") && is_macos_bundle(&parsed) {
+                return Err(format!(
+                    "Refusing to open an application or bundle: {}",
+                    parsed.display()
+                ));
+            }
+            let program = if cfg!(target_os = "macos") {
+                "open"
+            } else {
+                "xdg-open"
+            };
+            let mut command = launcher_command(program)?;
+            command.arg(&parsed);
+            launch_and_reap(command, LAUNCHER_GRACE, "open local path")
+        }
+    })
+    .await
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -331,9 +462,15 @@ enum RevealPlatform {
 }
 
 #[derive(Debug, PartialEq)]
+enum RevealArgs {
+    Standard(Vec<std::ffi::OsString>),
+    WindowsRaw(String),
+}
+
+#[derive(Debug, PartialEq)]
 struct RevealPlan {
     program: &'static str,
-    args: Vec<std::ffi::OsString>,
+    args: RevealArgs,
 }
 
 fn host_reveal_platform() -> RevealPlatform {
@@ -346,34 +483,36 @@ fn host_reveal_platform() -> RevealPlatform {
     }
 }
 
-fn is_symlink(path: &std::path::Path) -> bool {
-    path.symlink_metadata()
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false)
-}
-
-/// Build the opener command that shows `raw` in the file manager, without
-/// running it. Kept apart from the spawn so tests can check the argv on any
-/// host. Every platform refuses relative, missing, and symlink targets first.
-fn reveal_plan(platform: RevealPlatform, raw: &str) -> Result<RevealPlan, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("Path is required".to_string());
+fn windows_reveal_arg(target: &std::path::Path) -> Result<String, String> {
+    let target_text = target
+        .to_str()
+        .ok_or_else(|| "Path cannot be represented as UTF-8 for Windows Explorer.".to_string())?;
+    if target_text.contains('"') || target_text.contains('\0') {
+        return Err("Refusing to reveal a path containing quotes or NUL bytes.".to_string());
     }
-    let target = PathBuf::from(trimmed);
-    if !target.is_absolute() {
-        return Err(format!("Path must be absolute: {}", trimmed));
-    }
-    if !target.exists() {
-        return Err(format!("Path does not exist: {}", target.display()));
-    }
-    if is_symlink(&target) {
+    if target.parent().is_none() || target_text.ends_with('\\') || target_text.ends_with('/') {
         return Err(format!(
-            "Refusing to reveal a symbolic link: {}",
+            "Refusing to reveal a root or trailing-separator path in Windows Explorer: {}",
             target.display()
         ));
     }
-    let target = resolve_launch_target(&target)?;
+    // Quote only the target path so `explorer.exe` parses paths with
+    // spaces cleanly without wrapping the `/select,` switch itself.
+    Ok(format!("/select,\"{}\"", target_text))
+}
+
+/// Build the opener command that shows the granted path in the file manager,
+/// without running it. Kept apart from the spawn so tests can check the argv
+/// on any host. Every platform refuses relative, missing, and link targets
+/// first, through the same verified-grant checks the launch uses.
+fn reveal_plan(platform: RevealPlatform, granted: &GrantedPath) -> Result<RevealPlan, String> {
+    if !granted.path.is_absolute() {
+        return Err(format!("Path must be absolute: {}", granted.path.display()));
+    }
+    if !granted.path.exists() {
+        return Err(format!("Path does not exist: {}", granted.path.display()));
+    }
+    let target = resolve_launch_target(granted)?;
 
     match platform {
         RevealPlatform::MacOs => {
@@ -387,17 +526,16 @@ fn reveal_plan(platform: RevealPlatform, raw: &str) -> Result<RevealPlan, String
             }
             Ok(RevealPlan {
                 program: "open",
-                args: vec![std::ffi::OsString::from("-R"), target.into_os_string()],
+                args: RevealArgs::Standard(vec![
+                    std::ffi::OsString::from("-R"),
+                    target.into_os_string(),
+                ]),
             })
         }
-        RevealPlatform::Windows => {
-            let mut select = std::ffi::OsString::from("/select,");
-            select.push(target.as_os_str());
-            Ok(RevealPlan {
-                program: "explorer",
-                args: vec![select],
-            })
-        }
+        RevealPlatform::Windows => Ok(RevealPlan {
+            program: "explorer",
+            args: RevealArgs::WindowsRaw(windows_reveal_arg(&target)?),
+        }),
         RevealPlatform::Linux => {
             // Linux file managers can only open folders, so pass the parent
             // folder. The file itself never reaches xdg-open.
@@ -407,15 +545,17 @@ fn reveal_plan(platform: RevealPlatform, raw: &str) -> Result<RevealPlan, String
             if !parent.is_dir() {
                 return Err(format!("Parent is not a folder: {}", parent.display()));
             }
-            if is_symlink(parent) {
+            // The target is already canonical, so its parent is too. Checked
+            // anyway: an unreadable or link parent refuses (fail closed).
+            if crate::path_is_link_or_reparse(parent)? {
                 return Err(format!(
-                    "Refusing to open a symbolic link: {}",
+                    "Refusing to open a symbolic link or reparse point: {}",
                     parent.display()
                 ));
             }
             Ok(RevealPlan {
                 program: "xdg-open",
-                args: vec![parent.as_os_str().to_os_string()],
+                args: RevealArgs::Standard(vec![parent.as_os_str().to_os_string()]),
             })
         }
     }
@@ -424,29 +564,49 @@ fn reveal_plan(platform: RevealPlatform, raw: &str) -> Result<RevealPlan, String
 /// Show a completed download in the system file manager, selecting the file
 /// where the platform supports it. The file is never run.
 #[tauri::command]
-pub(crate) fn reveal_local_path(token: String, name: Option<String>) -> Result<(), String> {
-    let granted = crate::path_authority::resolve(
-        &token,
-        crate::path_authority::GrantUse::Reveal,
-        name.as_deref(),
-    )?;
-    let platform = host_reveal_platform();
-    let plan = reveal_plan(platform, &granted.path.to_string_lossy())?;
-    let status = launcher_command(plan.program)?
-        .args(&plan.args)
-        .status()
-        .map_err(|e| format!("Failed to reveal local path: {}", e))?;
+pub(crate) async fn reveal_local_path(token: String, name: Option<String>) -> Result<(), String> {
+    crate::security::run_blocking(move || {
+        let granted = crate::path_authority::resolve(
+            &token,
+            crate::path_authority::GrantUse::Reveal,
+            name.as_deref(),
+        )?;
+        let platform = host_reveal_platform();
+        let plan = reveal_plan(platform, &granted)?;
+        let mut command = launcher_command(plan.program)?;
+        match plan.args {
+            RevealArgs::Standard(ref args) => {
+                command.args(args);
+            }
+            RevealArgs::WindowsRaw(ref raw) => {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    command.raw_arg(raw);
+                }
+                #[cfg(not(windows))]
+                {
+                    command.arg(raw);
+                }
+            }
+        }
 
-    // Same as open_local_path: explorer.exe can exit non-zero after it has
-    // opened the window, so only a spawn failure is an error on Windows.
-    if platform == RevealPlatform::Windows {
-        return Ok(());
-    }
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("Local path reveal exited with status {}", status))
-    }
+        #[cfg(windows)]
+        {
+            // Same as open_local_path: explorer.exe can exit non-zero after it
+            // has opened the window, so only a spawn failure is an error.
+            command
+                .status()
+                .map_err(|e| format!("Failed to reveal local path: {}", e))?;
+            Ok(())
+        }
+
+        #[cfg(unix)]
+        {
+            launch_and_reap(command, LAUNCHER_GRACE, "reveal local path")
+        }
+    })
+    .await
 }
 
 /// Polls of `kill -0` on the old PID before the helper gives up (600 x 0.1 s).
@@ -579,36 +739,36 @@ mod tests {
         );
     }
 
-    #[test]
-    fn open_external_url_rejects_non_https() {
-        let result = open_external_url("http://example.com".to_string());
+    #[tokio::test]
+    async fn open_external_url_rejects_non_https() {
+        let result = open_external_url("http://example.com".to_string()).await;
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("https://"));
     }
 
-    #[test]
-    fn open_local_path_rejects_a_raw_path_without_a_grant() {
+    #[tokio::test]
+    async fn open_local_path_rejects_a_raw_path_without_a_grant() {
         // The pre-authority signature was `open_local_path(path)`. That form
         // must now fail even when the path exists and is a folder.
-        let result = open_local_path("relative/path".to_string());
+        let result = open_local_path("relative/path".to_string()).await;
         let err = result.expect_err("a bare path must not authorize an open");
         assert!(err.contains("grant"), "unexpected error: {}", err);
     }
 
-    #[test]
-    fn open_external_url_rejects_whitespace_and_control_chars() {
+    #[tokio::test]
+    async fn open_external_url_rejects_whitespace_and_control_chars() {
         for candidate in [
             "https://example.com/a b",
             "https://example.com/\nrundll32",
             "https://example.com/\ttab",
         ] {
-            let result = open_external_url(candidate.to_string());
+            let result = open_external_url(candidate.to_string()).await;
             assert!(result.is_err(), "should reject {:?}", candidate);
         }
     }
 
-    #[test]
-    fn open_local_path_rejects_files() {
+    #[tokio::test]
+    async fn open_local_path_rejects_files() {
         // Only folders may be revealed; handing a file to the OS handler would
         // execute it.
         let mut file = std::env::temp_dir();
@@ -621,15 +781,15 @@ mod tests {
             false,
             Some(1),
         );
-        let result = open_local_path(token);
+        let result = open_local_path(token).await;
         let _ = std::fs::remove_file(&file);
 
         let err = result.expect_err("a file must be rejected");
         assert!(err.contains("Only folders"), "unexpected error: {}", err);
     }
 
-    #[test]
-    fn open_local_path_rejects_nonexistent() {
+    #[tokio::test]
+    async fn open_local_path_rejects_nonexistent() {
         let mut missing = std::env::temp_dir();
         missing.push(format!("s3-sidekick-absent-{}", std::process::id()));
         let token = crate::path_authority::mint(
@@ -638,7 +798,7 @@ mod tests {
             true,
             None,
         );
-        let result = open_local_path(token);
+        let result = open_local_path(token).await;
         assert!(result.is_err());
     }
 
@@ -662,15 +822,16 @@ mod tests {
         file
     }
 
-    #[test]
-    fn reveal_local_path_rejects_a_raw_path_without_a_grant() {
+    #[tokio::test]
+    async fn reveal_local_path_rejects_a_raw_path_without_a_grant() {
         let err = reveal_local_path("downloads/report.csv".to_string(), None)
+            .await
             .expect_err("a raw path must be rejected");
         assert!(err.contains("grant"), "unexpected error: {}", err);
     }
 
-    #[test]
-    fn reveal_local_path_rejects_missing_file() {
+    #[tokio::test]
+    async fn reveal_local_path_rejects_missing_file() {
         let dir = reveal_scratch("missing");
         let missing = dir.join("never-written.csv");
         let token = crate::path_authority::mint(
@@ -679,15 +840,15 @@ mod tests {
             false,
             None,
         );
-        let result = reveal_local_path(token, None);
+        let result = reveal_local_path(token, None).await;
         let _ = std::fs::remove_dir_all(&dir);
         let err = result.expect_err("a missing file must be rejected");
         assert!(err.contains("does not exist"), "unexpected error: {}", err);
     }
 
     #[cfg(unix)]
-    #[test]
-    fn reveal_local_path_rejects_symlink() {
+    #[tokio::test]
+    async fn reveal_local_path_rejects_symlink() {
         // A link would reveal (or, on Linux, open the folder of) a target the
         // user never saw recorded, so the link itself is refused.
         let dir = reveal_scratch("symlink");
@@ -700,20 +861,39 @@ mod tests {
             false,
             None,
         );
-        let result = reveal_local_path(token, None);
+        let result = reveal_local_path(token, None).await;
         let _ = std::fs::remove_dir_all(&dir);
         let err = result.expect_err("a symlink must be rejected");
         assert!(err.contains("symbolic link"), "unexpected error: {}", err);
     }
 
+    /// A Reveal grant minted the way the native picker mints one, then spent.
+    fn reveal_grant(path: &std::path::Path, is_dir: bool) -> crate::path_authority::GrantedPath {
+        let token = crate::path_authority::mint(
+            crate::path_authority::GrantPurpose::Reveal,
+            path,
+            is_dir,
+            None,
+        );
+        crate::path_authority::authorize(&token, crate::path_authority::GrantUse::Reveal)
+            .expect("a fresh reveal grant must authorize")
+    }
+
     #[test]
     fn reveal_local_plan_rejects_relative_on_every_platform() {
+        let granted = crate::path_authority::GrantedPath {
+            path: PathBuf::from("downloads/report.csv"),
+            is_dir: false,
+            expected_len: None,
+            canonical_identity: None,
+            identity_path: PathBuf::from("downloads/report.csv"),
+        };
         for platform in [
             RevealPlatform::MacOs,
             RevealPlatform::Windows,
             RevealPlatform::Linux,
         ] {
-            let result = reveal_plan(platform, "downloads/report.csv");
+            let result = reveal_plan(platform, &granted);
             assert!(result.is_err(), "{:?} accepted a relative path", platform);
         }
     }
@@ -722,14 +902,17 @@ mod tests {
     fn reveal_local_plan_macos_selects_the_file_with_open_r() {
         let dir = reveal_scratch("macos-file");
         let file = reveal_file(&dir, "report.csv");
-        let expected = resolve_launch_target(&file).unwrap();
-        let result = reveal_plan(RevealPlatform::MacOs, &file.to_string_lossy());
+        let expected = resolve_launch_target(&reveal_grant(&file, false)).unwrap();
+        let result = reveal_plan(RevealPlatform::MacOs, &reveal_grant(&file, false));
         let _ = std::fs::remove_dir_all(&dir);
         let plan = result.expect("a file is revealable on macOS");
         assert_eq!(plan.program, "open");
         assert_eq!(
             plan.args,
-            vec![std::ffi::OsString::from("-R"), expected.into_os_string()]
+            RevealArgs::Standard(vec![
+                std::ffi::OsString::from("-R"),
+                expected.into_os_string()
+            ])
         );
     }
 
@@ -738,7 +921,7 @@ mod tests {
         let dir = reveal_scratch("macos-bundle");
         let bundle = dir.join("Demo.app");
         std::fs::create_dir_all(bundle.join("Contents")).expect("create bundle");
-        let result = reveal_plan(RevealPlatform::MacOs, &bundle.to_string_lossy());
+        let result = reveal_plan(RevealPlatform::MacOs, &reveal_grant(&bundle, true));
         let _ = std::fs::remove_dir_all(&dir);
         let err = result.expect_err("a bundle directory must be refused");
         assert!(err.contains("Refusing"), "unexpected error: {}", err);
@@ -747,31 +930,40 @@ mod tests {
     #[test]
     fn reveal_local_plan_windows_uses_explorer_select() {
         let dir = reveal_scratch("windows-file");
-        let file = reveal_file(&dir, "report.csv");
-        let expected = resolve_launch_target(&file).unwrap();
-        let result = reveal_plan(RevealPlatform::Windows, &file.to_string_lossy());
+        let file = reveal_file(&dir, "my report.csv");
+        let expected = resolve_launch_target(&reveal_grant(&file, false)).unwrap();
+        let result = reveal_plan(RevealPlatform::Windows, &reveal_grant(&file, false));
         let _ = std::fs::remove_dir_all(&dir);
         let plan = result.expect("a file is revealable on Windows");
         assert_eq!(plan.program, "explorer");
         assert_eq!(
             plan.args,
-            vec![std::ffi::OsString::from(format!(
-                "/select,{}",
-                expected.display()
-            ))]
+            RevealArgs::WindowsRaw(format!("/select,\"{}\"", expected.display()))
         );
+    }
+
+    #[test]
+    fn reveal_local_plan_windows_rejects_embedded_quotes() {
+        let dir = reveal_scratch("windows-quote");
+        let file = reveal_file(&dir, "bad\"quote.csv");
+        let result = reveal_plan(RevealPlatform::Windows, &reveal_grant(&file, false));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(result.is_err());
     }
 
     #[test]
     fn reveal_local_plan_linux_opens_the_parent_folder_never_the_file() {
         let dir = reveal_scratch("linux-parent");
         let file = reveal_file(&dir, "report.csv");
-        let expected = resolve_launch_target(&dir).unwrap();
-        let result = reveal_plan(RevealPlatform::Linux, &file.to_string_lossy());
+        let expected = resolve_launch_target(&reveal_grant(&dir, true)).unwrap();
+        let result = reveal_plan(RevealPlatform::Linux, &reveal_grant(&file, false));
         let _ = std::fs::remove_dir_all(&dir);
         let plan = result.expect("a file's parent folder is revealable on Linux");
         assert_eq!(plan.program, "xdg-open");
-        assert_eq!(plan.args, vec![expected.into_os_string()]);
+        assert_eq!(
+            plan.args,
+            RevealArgs::Standard(vec![expected.into_os_string()])
+        );
     }
 
     #[cfg(unix)]
@@ -786,15 +978,183 @@ mod tests {
         reveal_file(&real, "report.csv");
         let link = dir.join("link");
         std::os::unix::fs::symlink(&real, &link).expect("create folder symlink");
-        let expected = resolve_launch_target(&real).unwrap();
+        let expected = resolve_launch_target(&reveal_grant(&real, true)).unwrap();
         let plan = reveal_plan(
             RevealPlatform::Linux,
-            &link.join("report.csv").to_string_lossy(),
+            &reveal_grant(&link.join("report.csv"), false),
         )
         .expect("a symlinked ancestor resolves to the real folder");
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(plan.program, "xdg-open");
-        assert_eq!(plan.args, vec![expected.into_os_string()]);
+        assert_eq!(
+            plan.args,
+            RevealArgs::Standard(vec![expected.into_os_string()])
+        );
+    }
+
+    // ---- Launch target must be the granted location (M-02) ----
+
+    fn expected_canonical(path: &std::path::Path) -> PathBuf {
+        let canonical = std::fs::canonicalize(path).expect("canonicalize fixture");
+        #[cfg(windows)]
+        {
+            PathBuf::from(crate::strip_extended_windows_prefix(
+                &canonical.to_string_lossy(),
+            ))
+        }
+        #[cfg(not(windows))]
+        {
+            canonical
+        }
+    }
+
+    #[test]
+    fn resolve_launch_target_returns_the_canonical_form_of_a_granted_file() {
+        let dir = reveal_scratch("resolve-canonical");
+        let file = reveal_file(&dir, "report.csv");
+        let expected = expected_canonical(&file);
+        let resolved = resolve_launch_target(&reveal_grant(&file, false));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(resolved.expect("a granted file resolves"), expected);
+    }
+
+    #[test]
+    fn resolve_launch_target_refuses_a_child_under_a_different_verified_folder() {
+        let base = reveal_scratch("resolve-parent-mismatch");
+        let dir = base.join("picked");
+        let other = base.join("other");
+        std::fs::create_dir_all(&dir).expect("create picked folder");
+        std::fs::create_dir_all(&other).expect("create other folder");
+        reveal_file(&dir, "report.csv");
+        let granted = crate::path_authority::GrantedPath {
+            path: dir.join("report.csv"),
+            is_dir: false,
+            expected_len: None,
+            canonical_identity: None,
+            identity_path: other,
+        };
+        let result = resolve_launch_target(&granted);
+        let _ = std::fs::remove_dir_all(&base);
+        let err = result.expect_err("a child must launch only under its verified folder");
+        assert!(err.contains("granted") || err.contains("verified"), "{err}");
+    }
+
+    #[test]
+    fn resolve_launch_target_refuses_a_folder_grant_whose_identity_moved() {
+        let base = reveal_scratch("resolve-identity-moved");
+        let dir_a = base.join("a");
+        let dir_b = base.join("b");
+        std::fs::create_dir_all(&dir_a).expect("create a");
+        std::fs::create_dir_all(&dir_b).expect("create b");
+        let granted = crate::path_authority::GrantedPath {
+            path: dir_a.clone(),
+            is_dir: true,
+            expected_len: None,
+            canonical_identity: std::fs::canonicalize(&dir_b).ok(),
+            identity_path: dir_a.clone(),
+        };
+        let result = resolve_launch_target(&granted);
+        let _ = std::fs::remove_dir_all(&base);
+        let err = result.expect_err("a folder that no longer matches its grant must not launch");
+        assert!(err.contains("resolves elsewhere"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_launch_target_refuses_a_final_symlink_grant() {
+        let dir = reveal_scratch("resolve-symlink");
+        let file = reveal_file(&dir, "real.csv");
+        let link = dir.join("link.csv");
+        std::os::unix::fs::symlink(&file, &link).expect("create symlink");
+        let granted = crate::path_authority::GrantedPath {
+            path: link.clone(),
+            is_dir: false,
+            expected_len: None,
+            canonical_identity: None,
+            identity_path: link.clone(),
+        };
+        let result = resolve_launch_target(&granted);
+        let _ = std::fs::remove_dir_all(&dir);
+        let err = result.expect_err("a final symlink must never be launched");
+        assert!(err.contains("symbolic link"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_local_path_refuses_a_symlinked_folder() {
+        let dir = reveal_scratch("open-symlink-folder");
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).expect("create real folder");
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("create folder symlink");
+        let token = crate::path_authority::mint(
+            crate::path_authority::GrantPurpose::Reveal,
+            &link,
+            true,
+            None,
+        );
+        let result = open_local_path(token).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        let err = result.expect_err("a symlinked folder must not be opened");
+        assert!(err.contains("symbolic link"), "{err}");
+    }
+
+    // ---- External URLs: strict RFC 3986 allowlist (L-03) ----
+
+    #[test]
+    fn open_external_url_rejects_characters_outside_rfc_3986() {
+        for candidate in [
+            "https://example.com/a\"b",
+            "https://example.com/<tag>",
+            "https://example.com/a|b",
+            "https://example.com/a\\b",
+            "https://example.com/a`b",
+            "https://example.com/{x}",
+            "https://example.com/a^b",
+            "https://example.com/caf\u{e9}",
+        ] {
+            let err = match validate_external_url(candidate) {
+                Ok(()) => panic!("should reject {candidate:?}"),
+                Err(err) => err,
+            };
+            assert!(err.contains("RFC 3986"), "{err}");
+        }
+    }
+
+    #[test]
+    fn external_url_allowlist_accepts_rfc_3986_urls() {
+        for candidate in [
+            "https://example.com/",
+            "https://example.com/a-b_c.d~e/f?q=1&r=%20x#frag",
+            "https://user@example.com:8443/path;p=1,2?x=(y)*+!$'@:/[v6]",
+        ] {
+            assert!(
+                validate_external_url(candidate).is_ok(),
+                "should accept {candidate:?}"
+            );
+        }
+    }
+
+    // ---- Launcher stdio and reaping (L-01) ----
+
+    #[cfg(unix)]
+    #[test]
+    fn launcher_runs_with_stdin_stdout_and_stderr_on_null() {
+        let dir = reveal_scratch("launcher-null-stdio");
+        let marker = dir.join("stdio-null.marker");
+        let body = format!(
+            "[ /dev/null -ef /dev/fd/0 ] && [ /dev/null -ef /dev/fd/1 ] && [ /dev/null -ef /dev/fd/2 ] && : > '{}'",
+            marker.display()
+        );
+        let result = launch_and_reap(
+            stub_launcher(&body),
+            std::time::Duration::from_secs(5),
+            "open",
+        );
+        let marked = marker.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(result.is_ok(), "{result:?}");
+        assert!(marked, "the launcher inherited a non-null stdio stream");
     }
 
     // ---- Relaunch helper: restart without a second Dock tile (macOS) ----
@@ -848,12 +1208,88 @@ mod tests {
         }
     }
 
+    // ---- Launchers must not hold the command until the opened app exits ----
+
+    /// Launcher stub run through `/bin/sh -c` rather than written to disk and
+    /// executed: on Linux, exec'ing a freshly written file races with other
+    /// test threads forking while its write fd is open (`ETXTBSY`).
+    #[cfg(unix)]
+    fn stub_launcher(body: &str) -> Command {
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg(body);
+        command
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launcher_that_stays_in_the_foreground_does_not_block_the_command() {
+        // `xdg-open` in generic mode runs the handler in the foreground and
+        // exits only when the browser or file manager exits.
+        let started = std::time::Instant::now();
+        let result = launch_and_reap(
+            stub_launcher("exec /bin/sleep 10"),
+            std::time::Duration::from_millis(300),
+            "open",
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "launcher blocked for {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launcher_that_fails_at_once_still_reports_its_status() {
+        let err = launch_and_reap(
+            stub_launcher("exit 3"),
+            std::time::Duration::from_secs(5),
+            "open",
+        )
+        .expect_err("an immediate failure must be reported");
+        assert!(err.contains("exited with status"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launcher_that_succeeds_at_once_is_ok() {
+        assert!(launch_and_reap(
+            stub_launcher("exit 0"),
+            std::time::Duration::from_secs(5),
+            "open",
+        )
+        .is_ok());
+    }
+
     #[test]
     fn relaunch_script_takes_pid_bundle_launcher_and_limit_positionally() {
         assert!(RELAUNCH_HELPER_SCRIPT.contains("kill -0 \"$1\""));
         assert!(RELAUNCH_HELPER_SCRIPT.contains("-gt \"$4\""));
         assert!(RELAUNCH_HELPER_SCRIPT.contains("exec \"$3\" \"$2\""));
         assert!(!RELAUNCH_HELPER_SCRIPT.contains("/usr/bin/open"));
+    }
+
+    #[test]
+    fn windows_reveal_arg_rejects_trailing_separators_quotes_and_nul() {
+        assert_eq!(
+            windows_reveal_arg(std::path::Path::new(
+                r"C:\Users\demo\My Folder\report 1.txt"
+            )),
+            Ok(r#"/select,"C:\Users\demo\My Folder\report 1.txt""#.to_string())
+        );
+        for bad in [
+            r"C:\",
+            r"C:\Users\demo\",
+            "C:/Users/demo/",
+            r#"C:\bad"name.txt"#,
+            "C:\\bad\0name.txt",
+        ] {
+            assert!(
+                windows_reveal_arg(std::path::Path::new(bad)).is_err(),
+                "{bad} must be rejected"
+            );
+        }
     }
 
     #[test]

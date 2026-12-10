@@ -1,8 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// Tests may unwrap, expect and panic; production code may not (Cargo.toml
+// `[lints.clippy]`).
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 mod biometric;
 #[cfg(test)]
 mod e2e_minio;
+#[cfg(test)]
+mod e2e_sftp;
 mod files;
 #[cfg(test)]
 mod ipc_acl;
@@ -13,6 +18,7 @@ mod path_authority;
 mod platform;
 mod s3;
 mod security;
+mod sftp;
 
 use aws_sdk_s3::Client;
 use rand::RngCore;
@@ -292,6 +298,9 @@ pub(crate) struct S3State {
     pub connection_id: Option<String>,
     pub connection_identity: Option<String>,
     pub storage_provider: StorageProviderKind,
+    /// Live SFTP session. Set only by an SFTP connect, and always empty on an
+    /// S3 session, so each protocol's commands fail closed on the other.
+    pub sftp: Option<std::sync::Arc<crate::sftp::SftpHandle>>,
 }
 
 /// Detected S3-compatible backend for provider-specific API behavior.
@@ -413,9 +422,9 @@ pub(crate) fn resolved_app_data_dir<R: tauri::Runtime, M: tauri::Manager<R>>(
     app: &M,
 ) -> Result<std::path::PathBuf, String> {
     // Test-only app-data override. Unit tests use it directly; the Windows
-    // startup E2E runs a release exe, so honour it only when the E2E trace flag
-    // is also set. Both variables are process-local environment values, and a
-    // local process that can set them can already write as this user.
+    // startup E2E runs a release exe built with the `e2e-hooks` feature, so a
+    // non-test build honours it only with that feature and the trace flag.
+    // Shipped builds never have the feature.
     let test_app_data = {
         let configured = std::env::var_os("S3_SIDEKICK_TEST_APP_DATA");
         #[cfg(test)]
@@ -424,11 +433,12 @@ pub(crate) fn resolved_app_data_dir<R: tauri::Runtime, M: tauri::Manager<R>>(
         }
         #[cfg(not(test))]
         {
-            if std::env::var("S3_SIDEKICK_E2E_STARTUP_TRACE").as_deref() == Ok("1") {
-                configured
-            } else {
-                None
-            }
+            release_app_data_override(
+                configured,
+                std::env::var("S3_SIDEKICK_E2E_STARTUP_TRACE")
+                    .ok()
+                    .as_deref(),
+            )
         }
     };
     if let Some(dir) = test_app_data {
@@ -1222,19 +1232,24 @@ pub(crate) fn validate_destination_path_allow_overwrite_parsed(
 /// bind one validated component; every other grant answers for its exact path
 /// only. This keeps an upload-folder or reveal grant from becoming an
 /// existence oracle for sibling names.
-#[tauri::command(async)]
-fn path_exists(token: String, name: Option<String>) -> Result<bool, String> {
-    let child = name
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    let granted = match child {
-        Some(child) => {
-            path_authority::resolve(&token, path_authority::GrantUse::WriteDownload, Some(child))?
-        }
-        None => path_authority::authorize(&token, path_authority::GrantUse::QueryPath)?,
-    };
-    Ok(granted.path.exists())
+#[tauri::command]
+async fn path_exists(token: String, name: Option<String>) -> Result<bool, String> {
+    security::run_blocking(move || {
+        let child = name
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let granted = match child {
+            Some(child) => path_authority::resolve(
+                &token,
+                path_authority::GrantUse::WriteDownload,
+                Some(child),
+            )?,
+            None => path_authority::authorize(&token, path_authority::GrantUse::QueryPath)?,
+        };
+        Ok(granted.path.exists())
+    })
+    .await
 }
 
 /// Resolve a download destination grant into the exact file path.
@@ -1698,7 +1713,7 @@ const RESERVED_APP_FILE_NAMES: &[&str] = &[
     "settings.json",
     "settings.json.bak",
     "bookmarks.json",
-    "bookmarks-backup.json",
+    "bookmarks.json.bak",
     "connection.json",
     "security.json",
     "security.json.lock",
@@ -1805,8 +1820,8 @@ async fn pick_upload_files(
     default_path: Option<String>,
 ) -> Result<Vec<PickedPath>, String> {
     use tauri_plugin_dialog::DialogExt;
-    let default_directory = picker_default_directory(default_path);
     let paths = security::run_blocking(move || {
+        let default_directory = picker_default_directory(default_path);
         let mut dialog = app.dialog().file().set_title("Select files to upload");
         if let Some(directory) = default_directory {
             dialog = dialog.set_directory(directory);
@@ -1840,8 +1855,8 @@ async fn pick_upload_folder(
     default_path: Option<String>,
 ) -> Result<Vec<PickedPath>, String> {
     use tauri_plugin_dialog::DialogExt;
-    let default_directory = picker_default_directory(default_path);
     let paths = security::run_blocking(move || {
+        let default_directory = picker_default_directory(default_path);
         let mut dialog = app.dialog().file().set_title("Select folder(s) to upload");
         if let Some(directory) = default_directory {
             dialog = dialog.set_directory(directory);
@@ -1890,8 +1905,8 @@ async fn pick_download_file(
     let title = title
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "Save download".to_string());
-    let default_directory = picker_default_directory(default_directory);
     let path = security::run_blocking(move || {
+        let default_directory = picker_default_directory(default_directory);
         let mut dialog = app.dialog().file().set_title(title);
         if let Some(directory) = default_directory {
             dialog = dialog.set_directory(directory);
@@ -1931,8 +1946,8 @@ async fn pick_download_directory(
     let title = title
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "Select destination folder".to_string());
-    let default_directory = picker_default_directory(default_directory);
     let path = security::run_blocking(move || {
+        let default_directory = picker_default_directory(default_directory);
         let mut dialog = app.dialog().file().set_title(title);
         if let Some(directory) = default_directory {
             dialog = dialog.set_directory(directory);
@@ -1985,9 +2000,9 @@ async fn pick_text_export(
     let title = title
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "Export text".to_string());
-    let default_directory = picker_default_directory(default_directory);
     let dialog_app = app.clone();
     let path = security::run_blocking(move || {
+        let default_directory = picker_default_directory(default_directory);
         let mut dialog = dialog_app
             .dialog()
             .file()
@@ -2007,8 +2022,8 @@ async fn pick_text_export(
             // Validate the extension and final path while the picker context
             // is still fresh; never mint a grant the export command will
             // reject after the user has already dismissed the dialog.
-            let app_data = resolved_app_data_dir(&app).ok();
-            validate_export_target(&path, app_data.as_deref())?;
+            let app_data = resolved_app_data_dir(&app)?;
+            validate_export_target(&path, Some(app_data.as_path()))?;
             Ok(Some(pick_view(
                 path_authority::GrantPurpose::ExportText,
                 &path,
@@ -2039,12 +2054,11 @@ pub(crate) fn validate_user_write_target<R: tauri::Runtime, M: tauri::Manager<R>
     app: &M,
     path: &Path,
 ) -> Result<(), String> {
-    if let Ok(app_data) = resolved_app_data_dir(app) {
-        if path_is_within_app_data(path, &app_data) {
-            return Err(
-                "Refusing to write into the application's private data directory.".to_string(),
-            );
-        }
+    // Fail closed: without the app data location the private-directory guard
+    // cannot run, so the write is refused rather than allowed.
+    let app_data = resolved_app_data_dir(app)?;
+    if path_is_within_app_data(path, &app_data) {
+        return Err("Refusing to write into the application's private data directory.".to_string());
     }
     Ok(())
 }
@@ -2090,36 +2104,20 @@ fn validate_export_target(path: &Path, app_data: Option<&Path>) -> Result<(), St
                 parent.display()
             ));
         }
-        let parent_metadata = parent.symlink_metadata().map_err(|err| {
-            format!(
-                "Cannot inspect export folder '{}': {}",
-                parent.display(),
-                err
-            )
-        })?;
-        if parent_metadata.file_type().is_symlink() {
+        // Reparse-aware and fail closed: an unreadable parent is refused.
+        if path_is_link_or_reparse(parent)? {
             return Err(format!(
-                "Refusing to write inside a symbolic link: {}",
+                "Refusing to write inside a symbolic link or reparse point: {}",
                 parent.display()
             ));
         }
     }
-    match parsed.symlink_metadata() {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            return Err(format!(
-                "Refusing to write through a symbolic link: {}",
-                parsed.display()
-            ));
-        }
-        Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(format!(
-                "Cannot inspect export destination '{}': {}",
-                parsed.display(),
-                err
-            ));
-        }
+    // A missing destination is fine; any other inspection failure refuses.
+    if path_is_link_or_reparse(&parsed)? {
+        return Err(format!(
+            "Refusing to write through a symbolic link or reparse point: {}",
+            parsed.display()
+        ));
     }
     if parsed.exists() && !parsed.is_file() {
         return Err(format!(
@@ -2173,14 +2171,21 @@ fn write_export_text(path: &Path, text: &str, app_data: Option<&Path>) -> Result
 /// The save dialog already asked about replacing an existing file, so a grant
 /// carries that consent; the renderer cannot nominate a path or bypass the
 /// extension/reserved-name guards.
-#[tauri::command(async)]
-fn export_text_file(app: tauri::AppHandle, token: String, text: String) -> Result<(), String> {
-    let granted = path_authority::authorize(&token, path_authority::GrantUse::ExportText)?;
-    if granted.is_dir {
-        return Err("Export destination must be a file, not a folder.".to_string());
-    }
-    let app_data = resolved_app_data_dir(&app).ok();
-    write_export_text(&granted.path, &text, app_data.as_deref())
+#[tauri::command]
+async fn export_text_file(
+    app: tauri::AppHandle,
+    token: String,
+    text: String,
+) -> Result<(), String> {
+    security::run_blocking(move || {
+        let granted = path_authority::authorize(&token, path_authority::GrantUse::ExportText)?;
+        if granted.is_dir {
+            return Err("Export destination must be a file, not a folder.".to_string());
+        }
+        let app_data = resolved_app_data_dir(&app)?;
+        write_export_text(&granted.path, &text, Some(app_data.as_path()))
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -2520,31 +2525,34 @@ fn sweep_unreferenced_download_leases<R: tauri::Runtime, M: tauri::Manager<R>>(
     Ok(())
 }
 
-#[tauri::command(async)]
-fn get_available_disk_bytes(token: String) -> Result<u64, String> {
-    // Free space is only reported for a path the user already granted; the
-    // command cannot be used to probe arbitrary volumes. The grant is spent
-    // exactly as issued: there is no child-name argument here.
-    let parsed = path_authority::authorize(&token, path_authority::GrantUse::QueryPath)?.path;
-    // A file or a not-yet-created destination reports the free space of its
-    // containing directory; a directory reports its own volume.
-    let target = if parsed.is_dir() {
-        parsed
-    } else {
-        parsed
-            .parent()
-            .ok_or_else(|| format!("Path has no parent directory: {}", parsed.display()))?
-            .to_path_buf()
-    };
+#[tauri::command]
+async fn get_available_disk_bytes(token: String) -> Result<u64, String> {
+    security::run_blocking(move || {
+        // Free space is only reported for a path the user already granted; the
+        // command cannot be used to probe arbitrary volumes. The grant is spent
+        // exactly as issued: there is no child-name argument here.
+        let parsed = path_authority::authorize(&token, path_authority::GrantUse::QueryPath)?.path;
+        // A file or a not-yet-created destination reports the free space of its
+        // containing directory; a directory reports its own volume.
+        let target = if parsed.is_dir() {
+            parsed
+        } else {
+            parsed
+                .parent()
+                .ok_or_else(|| format!("Path has no parent directory: {}", parsed.display()))?
+                .to_path_buf()
+        };
 
-    if !target.exists() || !target.is_dir() {
-        return Err(format!(
-            "Directory for disk space check does not exist: {}",
-            target.display()
-        ));
-    }
+        if !target.exists() || !target.is_dir() {
+            return Err(format!(
+                "Directory for disk space check does not exist: {}",
+                target.display()
+            ));
+        }
 
-    fs2::available_space(&target).map_err(|e| e.to_string())
+        fs2::available_space(&target).map_err(|e| e.to_string())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -3511,6 +3519,17 @@ fn atomic_write_with_overwrite(
     data: &str,
     overwrite: bool,
 ) -> Result<(), String> {
+    atomic_write_with_hardening(path, data, overwrite, harden_private_file)
+}
+
+/// `atomic_write_with_overwrite` with the private-file policy injected, so a
+/// failed policy can be tested on every host.
+fn atomic_write_with_hardening(
+    path: &std::path::Path,
+    data: &str,
+    overwrite: bool,
+    harden: fn(&std::path::Path) -> Result<(), String>,
+) -> Result<(), String> {
     let tmp_path = make_temp_path(path, "atomic");
     let mut options = std::fs::OpenOptions::new();
     options.create_new(true).write(true);
@@ -3521,8 +3540,13 @@ fn atomic_write_with_overwrite(
     let mut tmp_file = options.open(&tmp_path).map_err(|e| e.to_string())?;
     // Vault, checkpoint, settings, and bookmark payloads must never inherit a
     // shared-volume DACL (M10). Fail closed: a private policy is part of the
-    // write, not an optional hardening step.
-    harden_private_file(&tmp_path)?;
+    // write, not an optional hardening step. A temp file that cannot be made
+    // private is removed rather than left behind.
+    if let Err(err) = harden(&tmp_path) {
+        drop(tmp_file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
     let write_result = tmp_file
         .write_all(data.as_bytes())
         .and_then(|()| tmp_file.sync_all());
@@ -3550,8 +3574,28 @@ fn is_owned_atomic_temp(path: &Path) -> bool {
         && parts[0] == "tmp"
 }
 
+/// Whether an E2E startup switch is on. Always false without the
+/// `e2e-hooks` Cargo feature, which shipped builds never enable.
+fn startup_trace_requested(value: Option<&str>) -> bool {
+    cfg!(feature = "e2e-hooks") && value == Some("1")
+}
+
+/// The app-data override a non-test build honours: only with the
+/// `e2e-hooks` feature and the startup trace switch.
+#[cfg_attr(test, allow(dead_code))]
+fn release_app_data_override(
+    configured: Option<std::ffi::OsString>,
+    trace: Option<&str>,
+) -> Option<std::ffi::OsString> {
+    configured.filter(|_| startup_trace_requested(trace))
+}
+
 fn e2e_startup_trace_enabled() -> bool {
-    std::env::var("S3_SIDEKICK_E2E_STARTUP_TRACE").as_deref() == Ok("1")
+    startup_trace_requested(
+        std::env::var("S3_SIDEKICK_E2E_STARTUP_TRACE")
+            .ok()
+            .as_deref(),
+    )
 }
 
 fn e2e_startup_trace(message: &str) {
@@ -3626,7 +3670,6 @@ fn main() {
 
     let builder = builder
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             e2e_startup_trace("setup-entered-configured-windows-constructed");
@@ -3709,6 +3752,7 @@ fn main() {
             connection_id: None,
             connection_identity: None,
             storage_provider: StorageProviderKind::default(),
+            sftp: None,
         })))
         .invoke_handler(tauri::generate_handler![
             s3::connect,
@@ -3739,6 +3783,22 @@ fn main() {
             s3::build_object_url,
             s3::generate_presigned_url,
             s3::preview_object,
+            sftp::sftp_connect,
+            sftp::sftp_connect_continue,
+            sftp::sftp_connect_cancel,
+            sftp::sftp_connect_cancel_pending,
+            sftp::pick_ssh_private_key,
+            sftp::sftp_list_dir,
+            sftp::sftp_stat,
+            sftp::sftp_exists,
+            sftp::sftp_create_dir,
+            sftp::sftp_rename,
+            sftp::sftp_delete,
+            sftp::sftp_delete_dir,
+            sftp::sftp_preview,
+            sftp::sftp_upload,
+            sftp::sftp_upload_bytes,
+            sftp::sftp_download,
             files::list_local_files_recursive,
             pick_upload_files,
             pick_upload_folder,
@@ -3797,6 +3857,33 @@ fn main() {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    /// Shipped builds (no `e2e-hooks` feature) must ignore the E2E switches,
+    /// so setting two environment variables cannot redirect the app data
+    /// directory or turn on startup tracing.
+    #[cfg(not(feature = "e2e-hooks"))]
+    #[test]
+    fn e2e_hooks_are_inert_without_the_feature() {
+        assert!(!startup_trace_requested(Some("1")));
+        assert_eq!(
+            release_app_data_override(Some(std::ffi::OsString::from("/tmp/x")), Some("1")),
+            None
+        );
+    }
+
+    #[cfg(feature = "e2e-hooks")]
+    #[test]
+    fn e2e_hooks_need_the_trace_switch_with_the_feature() {
+        assert!(startup_trace_requested(Some("1")));
+        assert!(!startup_trace_requested(Some("0")));
+        assert!(!startup_trace_requested(None));
+        let dir = std::ffi::OsString::from("/tmp/x");
+        assert_eq!(
+            release_app_data_override(Some(dir.clone()), Some("1")),
+            Some(dir.clone())
+        );
+        assert_eq!(release_app_data_override(Some(dir), None), None);
+    }
 
     #[test]
     fn s3_mutation_scopes_conflict_only_for_overlapping_keyspaces() {
@@ -4333,15 +4420,16 @@ mod tests {
         assert!(err.contains("grant"), "unexpected error: {}", err);
     }
 
-    #[test]
-    fn path_exists_requires_a_grant() {
+    #[tokio::test]
+    async fn path_exists_requires_a_grant() {
         let err = path_exists("C:\\tmp\\probe.txt".to_string(), None)
+            .await
             .expect_err("a raw path must not be probeable");
         assert!(err.contains("grant"), "unexpected error: {}", err);
     }
 
-    #[test]
-    fn path_exists_child_queries_bind_only_to_a_download_destination() {
+    #[tokio::test]
+    async fn path_exists_child_queries_bind_only_to_a_download_destination() {
         let dir = scratch_dir("query-child");
         let child = dir.join("probe.txt");
         std::fs::write(&child, b"x").unwrap();
@@ -4350,9 +4438,11 @@ mod tests {
             path_authority::mint(path_authority::GrantPurpose::UploadRoot, &dir, true, None);
         // An upload grant is not a free-space or child-existence oracle (M8).
         let err = path_exists(upload_root.clone(), None)
+            .await
             .expect_err("an upload-root grant must not answer a path query");
         assert!(err.contains("cannot be used"), "unexpected error: {}", err);
         let err = path_exists(upload_root, Some("probe.txt".to_string()))
+            .await
             .expect_err("an upload-root grant must not become a child oracle");
         assert!(err.contains("cannot be used"), "unexpected error: {}", err);
 
@@ -4362,10 +4452,20 @@ mod tests {
             true,
             None,
         );
-        assert!(path_exists(download_dir.clone(), Some("probe.txt".to_string())).unwrap());
-        assert!(!path_exists(download_dir.clone(), Some("missing.txt".to_string())).unwrap());
         assert!(
-            path_exists(download_dir, Some("../escape".to_string())).is_err(),
+            path_exists(download_dir.clone(), Some("probe.txt".to_string()))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !path_exists(download_dir.clone(), Some("missing.txt".to_string()))
+                .await
+                .unwrap()
+        );
+        assert!(
+            path_exists(download_dir, Some("../escape".to_string()))
+                .await
+                .is_err(),
             "a download destination must still reject path traversal"
         );
 
@@ -4444,6 +4544,65 @@ mod tests {
         )
         .expect_err("normalization-equivalent names must collide");
         assert!(err.contains("collision"), "unexpected error: {}", err);
+    }
+
+    #[test]
+    fn reserved_app_file_names_list_the_real_bookmarks_backup() {
+        // The backup is written as `bookmarks.json.bak`; the old
+        // `bookmarks-backup.json` entry named a file that never exists.
+        assert!(RESERVED_APP_FILE_NAMES.contains(&"bookmarks.json.bak"));
+        assert!(!RESERVED_APP_FILE_NAMES.contains(&"bookmarks-backup.json"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_export_text_refuses_a_symlink_destination() {
+        use std::os::unix::fs::symlink;
+
+        let dir = scratch_dir("write-export-symlink-destination");
+        let target = dir.join("target.txt");
+        std::fs::write(&target, b"keep").unwrap();
+        let link = dir.join("export.txt");
+        symlink(&target, &link).unwrap();
+
+        let err = write_export_text(&link, "new", None)
+            .expect_err("an export through a symlink must be refused");
+        assert!(err.contains("symbolic link"), "{err}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_export_text_refuses_a_symlinked_parent_folder() {
+        use std::os::unix::fs::symlink;
+
+        let dir = scratch_dir("write-export-symlink-parent");
+        let real = dir.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = dir.join("linked");
+        symlink(&real, &link).unwrap();
+
+        let err = write_export_text(&link.join("export.txt"), "new", None)
+            .expect_err("an export into a symlinked folder must be refused");
+        assert!(err.contains("symbolic link"), "{err}");
+        assert!(!real.join("export.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_removes_its_temp_file_when_hardening_fails() {
+        let dir = scratch_dir("atomic-harden-fail");
+        let target = dir.join("state.json");
+        let err = atomic_write_with_hardening(&target, "{}", true, |_| {
+            Err("private policy refused".to_string())
+        })
+        .expect_err("a write whose private policy failed must not succeed");
+        assert_eq!(err, "private policy refused");
+        assert!(!target.exists());
+        let leftovers: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+        assert!(leftovers.is_empty(), "temp file left behind: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

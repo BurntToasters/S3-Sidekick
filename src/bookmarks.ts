@@ -1,6 +1,17 @@
 import { invoke } from "./ipc.ts";
+import {
+  isSftpSettings,
+  isValidSftpEndpoint,
+  looksLikeSftpEndpoint,
+  type SftpSettings,
+} from "./sftp.ts";
 import { escapeHtml, getIconHtml, parseJsonArray } from "./utils.ts";
 
+/**
+ * A saved connection. An S3 bookmark has no protocol. An SFTP bookmark sets
+ * `protocol: "sftp"` and `sftp`; there `access_key` is the username and
+ * `secret_key` is the password or the key passphrase.
+ */
 export interface Bookmark {
   name: string;
   endpoint: string;
@@ -8,6 +19,8 @@ export interface Bookmark {
   access_key: string;
   secret_key: string;
   session_token?: string;
+  protocol?: "sftp";
+  sftp?: SftpSettings;
 }
 
 let bookmarks: Bookmark[] = [];
@@ -87,9 +100,28 @@ export function isEndpointBookmarked(
   return bookmarks.some((b) => b.endpoint === endpoint);
 }
 
+/**
+ * The protocol and its settings must agree with the endpoint. An S3 bookmark
+ * (no protocol) carries no SFTP settings and no sftp:// endpoint. An SFTP
+ * bookmark needs a parseable SFTP endpoint and valid settings. Any other
+ * protocol value is refused.
+ */
+function hasConsistentProtocol(
+  row: Bookmark & Record<string, unknown>,
+): boolean {
+  if (row.protocol === undefined) {
+    return row.sftp === undefined && !looksLikeSftpEndpoint(row.endpoint);
+  }
+  return (
+    row.protocol === "sftp" &&
+    isValidSftpEndpoint(row.endpoint) &&
+    isSftpSettings(row.sftp)
+  );
+}
+
 function isBookmark(value: unknown): value is Bookmark {
   if (typeof value !== "object" || value === null) return false;
-  const row = value as Bookmark;
+  const row = value as Bookmark & Record<string, unknown>;
   return (
     typeof row.name === "string" &&
     row.name.length > 0 &&
@@ -106,7 +138,8 @@ function isBookmark(value: unknown): value is Bookmark {
     row.secret_key.length <= MAX_BOOKMARK_SECRET_KEY_LENGTH &&
     (row.session_token === undefined ||
       (typeof row.session_token === "string" &&
-        row.session_token.length <= MAX_BOOKMARK_SESSION_TOKEN_LENGTH))
+        row.session_token.length <= MAX_BOOKMARK_SESSION_TOKEN_LENGTH)) &&
+    hasConsistentProtocol(row)
   );
 }
 
@@ -292,6 +325,17 @@ export function suggestBookmarkName(
   return parts.join(" · ");
 }
 
+/**
+ * SFTP settings a patch may change. `null` clears the pinned host key or the
+ * private key. The auth method, key, and secret are replaced together by the
+ * caller, which must keep them consistent.
+ */
+export interface SftpBookmarkPatch {
+  host_key?: string | null;
+  auth?: SftpSettings["auth"];
+  private_key?: string | null;
+}
+
 export type BookmarkPatch = Partial<
   Pick<
     Bookmark,
@@ -302,7 +346,32 @@ export type BookmarkPatch = Partial<
     | "secret_key"
     | "session_token"
   >
->;
+> & { sftp?: SftpBookmarkPatch };
+
+function applyBookmarkPatch(
+  bookmark: Bookmark,
+  patch: BookmarkPatch,
+): Bookmark {
+  const { sftp: sftpPatch, ...fields } = patch;
+  const next: Bookmark = { ...bookmark, ...fields };
+  if (sftpPatch === undefined) return next;
+  if (bookmark.sftp === undefined) {
+    throw new Error("Only SFTP connections have a host key.");
+  }
+  const sftp: SftpSettings = { ...bookmark.sftp };
+  if (sftpPatch.auth !== undefined) sftp.auth = sftpPatch.auth;
+  if (sftpPatch.private_key === null) {
+    delete sftp.private_key;
+  } else if (sftpPatch.private_key !== undefined) {
+    sftp.private_key = sftpPatch.private_key;
+  }
+  if (sftpPatch.host_key === null) {
+    delete sftp.host_key;
+  } else if (sftpPatch.host_key !== undefined) {
+    sftp.host_key = sftpPatch.host_key;
+  }
+  return { ...next, sftp };
+}
 
 /**
  * Edit a saved connection in place, matched by identity like removeBookmark.
@@ -319,7 +388,7 @@ export async function updateBookmark(
     if (!bookmarks.some((b) => sameBookmark(b, target))) return false;
     const edited = bookmarks
       .filter((b) => sameBookmark(b, target))
-      .map((b) => ({ ...b, ...patch }));
+      .map((b) => applyBookmarkPatch(b, patch));
     if (!edited.every(isBookmark)) {
       throw new Error(
         "Those details are not valid for a saved connection. Check the name, endpoint, and access key.",
@@ -336,7 +405,7 @@ export async function updateBookmark(
       }
     }
     const next = bookmarks.map((b) =>
-      sameBookmark(b, target) ? { ...b, ...patch } : b,
+      sameBookmark(b, target) ? applyBookmarkPatch(b, patch) : b,
     );
     await persistBookmarksSnapshot(next);
     bookmarks = next;
@@ -348,7 +417,7 @@ export async function updateBookmark(
 export function exportBookmarksJson(includeSecrets = false): string {
   if (loadError !== null) {
     throw new Error(
-      `Saved connections could not be loaded (${loadError}) Export is disabled so an incomplete list is never mistaken for the stored one.`,
+      `Saved connections could not be loaded (${loadError}). Export is disabled so an incomplete list is never mistaken for the stored one.`,
     );
   }
   // Explicit field whitelist: a future bookmark field must be added here (and
@@ -363,6 +432,20 @@ export function exportBookmarksJson(includeSecrets = false): string {
     };
     if (includeSecrets && bookmark.session_token !== undefined) {
       row.session_token = bookmark.session_token;
+    }
+    if (bookmark.protocol !== undefined) {
+      row.protocol = bookmark.protocol;
+    }
+    if (bookmark.sftp !== undefined) {
+      // The private key is secret material; the host key is public.
+      const sftp: SftpSettings = { auth: bookmark.sftp.auth };
+      if (bookmark.sftp.host_key !== undefined) {
+        sftp.host_key = bookmark.sftp.host_key;
+      }
+      if (includeSecrets && bookmark.sftp.private_key !== undefined) {
+        sftp.private_key = bookmark.sftp.private_key;
+      }
+      row.sftp = sftp;
     }
     return row;
   });
@@ -454,6 +537,7 @@ export async function importBookmarksJson(
 export function deriveProviderLabelFromEndpoint(endpoint: string): string {
   const trimmed = endpoint.trim();
   if (!trimmed) return "Custom";
+  if (looksLikeSftpEndpoint(trimmed)) return "SFTP";
   try {
     const url = new URL(
       trimmed.includes("://") ? trimmed : `https://${trimmed}`,
@@ -486,6 +570,12 @@ export function renderBookmarkList(
     filterText?: string;
     /** Ready-made last-used marker text for a row, or null to hide it. */
     lastUsedLabel?: (bookmark: Bookmark) => string | null;
+    /**
+     * True while the owner is busy (a connect or test owns the form). Selecting
+     * a row or its connect button then does nothing; edit, rename, and delete
+     * are unaffected.
+     */
+    isBusy?: () => boolean;
   } = {},
 ): void {
   const layout = options.layout ?? "default";
@@ -505,7 +595,7 @@ export function renderBookmarkList(
     const emptyDueToFilter = filter && all.length > 0;
     const message = emptyDueToFilter
       ? "No saved connections match that filter."
-      : (options.emptyMessage ?? "No bookmarks saved");
+      : (options.emptyMessage ?? "No saved connections");
     if (layout === "connection") {
       const title = options.emptyTitle ?? "No saved connections";
       listEl.innerHTML =
@@ -550,6 +640,7 @@ export function renderBookmarkList(
         const rawProvider = deriveProviderLabelFromEndpoint(b.endpoint);
         const isNamedProvider =
           rawProvider === "AWS" ||
+          rawProvider === "SFTP" ||
           rawProvider === "Spaces" ||
           rawProvider === "B2" ||
           rawProvider === "R2" ||
@@ -577,11 +668,13 @@ export function renderBookmarkList(
           ${rowMenu(b, i)}
         </li>`;
       }
-      return `<li class="bookmark-item" data-index="${i}" role="button" tabindex="0" title="${escapeHtml(b.endpoint)}${regionPart}">
-          <div style="flex:1;min-width:0">
-            <div class="bookmark__name">${escapeHtml(b.name)}</div>
-            <div class="bookmark__endpoint">${escapeHtml(b.endpoint)}${regionPart}</div>
-          </div>
+      // The row carries no role of its own: the activatable part is a real
+      // button, so Edit and Delete are not nested inside a button role.
+      return `<li class="bookmark-item" data-index="${i}" title="${escapeHtml(b.endpoint)}${regionPart}">
+          <button type="button" class="bookmark-item__select">
+            <span class="bookmark__name">${escapeHtml(b.name)}</span>
+            <span class="bookmark__endpoint">${escapeHtml(b.endpoint)}${regionPart}</span>
+          </button>
           ${options.onEdit ? editButton(b, i) : ""}
           ${deleteButton(b, i)}
         </li>`;
@@ -672,13 +765,18 @@ export function renderBookmarkList(
     const connectBtn = target.closest<HTMLElement>("[data-connect]");
     if (connectBtn) {
       const idx = parseInt(connectBtn.dataset.connect!, 10);
-      if (Number.isInteger(idx) && idx >= 0 && idx < rendered.length) {
+      if (
+        !options.isBusy?.() &&
+        Number.isInteger(idx) &&
+        idx >= 0 &&
+        idx < rendered.length
+      ) {
         onSelect(rendered[idx]);
       }
       return;
     }
     const item = target.closest<HTMLElement>(".bookmark-item");
-    if (item && layout !== "connection") {
+    if (item && layout !== "connection" && !options.isBusy?.()) {
       highlightBookmarkListItem(listEl, item);
       const idx = parseInt(item.dataset.index!, 10);
       if (Number.isInteger(idx) && idx >= 0 && idx < rendered.length) {
@@ -697,9 +795,17 @@ export function renderBookmarkList(
       )
     ) {
       if (e.key === "Escape") {
+        // Escape closes an open row menu only. Stopping it here keeps the
+        // same keypress from also closing the modal or panel around the list.
+        const menuOpen =
+          listEl.querySelector(".bookmark-row-menu:not([hidden])") !== null;
         closeRowMenus();
         const menuBtn = target.closest<HTMLElement>(".bookmark-item");
         menuBtn?.querySelector<HTMLElement>(".bookmark__menu")?.focus();
+        if (menuOpen) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
       }
       return;
     }
@@ -708,19 +814,27 @@ export function renderBookmarkList(
       return;
     }
     if (e.key !== "Enter" && e.key !== " ") return;
+    // A native button turns Enter and Space into a click, which the click
+    // handler routes to onSelect. Handling the key here as well would select twice.
+    if (target.closest(".bookmark-item__select")) return;
     const connectButton = target.closest<HTMLElement>(
       ".bookmark-item__connect",
     );
     if (connectButton) {
       e.preventDefault();
       const idx = parseInt(connectButton.dataset.connect!, 10);
-      if (Number.isInteger(idx) && idx >= 0 && idx < rendered.length) {
+      if (
+        !options.isBusy?.() &&
+        Number.isInteger(idx) &&
+        idx >= 0 &&
+        idx < rendered.length
+      ) {
         onSelect(rendered[idx]);
       }
       return;
     }
     const item = target.closest<HTMLElement>(".bookmark-item");
-    if (item && layout !== "connection") {
+    if (item && layout !== "connection" && !options.isBusy?.()) {
       e.preventDefault();
       highlightBookmarkListItem(listEl, item);
       const idx = parseInt(item.dataset.index!, 10);

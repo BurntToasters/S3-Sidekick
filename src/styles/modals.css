@@ -178,6 +178,7 @@ body.titlebar-custom #context-menu {
   display: flex;
   flex-direction: column;
   gap: var(--space-1);
+  margin-bottom: var(--space-2);
 }
 
 .bookmark-item {
@@ -194,6 +195,30 @@ body.titlebar-custom #context-menu {
 
 .bookmark-item:hover {
   background: var(--bg-hover);
+}
+
+/* Settings rows: the activatable part is a real button that fills the row. */
+.bookmark-item__select {
+  flex: 1;
+  min-width: 0;
+  display: block;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.bookmark-item__select .bookmark__name,
+.bookmark-item__select .bookmark__endpoint {
+  display: block;
+}
+
+.bookmark-item__select:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: 1px;
 }
 
 .bookmark__name {
@@ -235,8 +260,7 @@ body.titlebar-custom #context-menu {
   background: var(--bg-hover);
 }
 
-.bookmark__delete:focus-visible,
-.bookmark-item:focus-visible {
+.bookmark__delete:focus-visible {
   outline: var(--focus-ring-width) solid var(--focus-ring-color);
   outline-offset: 1px;
 }
@@ -294,6 +318,46 @@ body.titlebar-custom #context-menu {
   display: flex;
   justify-content: flex-end;
   gap: var(--space-2);
+}
+
+/* SFTP details read as a label/value grid. Each field's label and value
+   become grid items, so the labels share one column and the values another. */
+.bookmark-edit__sftp {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: var(--space-1-5) var(--space-3);
+  font-size: var(--text-sm);
+}
+
+.bookmark-edit__sftp[hidden] {
+  display: none;
+}
+
+.bookmark-edit__sftp > .bookmark-edit__field {
+  display: contents;
+}
+
+.bookmark-edit__label {
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.bookmark-edit__sftp > .bookmark-edit__field > span:last-child {
+  min-width: 0;
+  font-weight: 400;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.bookmark-edit__sftp > .setting-note {
+  grid-column: 1 / -1;
+  margin: var(--space-1) 0 0;
+}
+
+.bookmark-edit__sftp > .bookmark-edit__actions {
+  grid-column: 1 / -1;
+  justify-content: flex-start;
+  padding-top: var(--space-1);
 }
 
 .bookmark-empty {

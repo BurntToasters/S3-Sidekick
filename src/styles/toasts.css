@@ -28,6 +28,11 @@ body.modal-open .toast-region {
   bottom: auto;
 }
 
+/* Toasts are kept, not dropped, and show again after unlock. */
+body:has(#lock-view:not([hidden])) .toast-region {
+  visibility: hidden;
+}
+
 .toast {
   display: flex;
   align-items: flex-start;

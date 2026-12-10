@@ -139,7 +139,7 @@
 .transfer-item--selected,
 .transfer-item--selected:hover {
   background: var(--bg-active);
-  box-shadow: inset 0 0 0 1px var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent-fg);
 }
 
 .transfer-status {

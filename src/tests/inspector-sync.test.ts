@@ -428,3 +428,121 @@ describe("syncInspectorFromSelection", () => {
     }
   });
 });
+
+describe("syncInspectorFromSelection on SFTP", () => {
+  beforeEach(() => {
+    vi.resetModules();
+    mockInvoke.mockReset();
+    delete document.documentElement.dataset.inspectorChromeWired;
+    Object.defineProperty(window, "matchMedia", {
+      writable: true,
+      value: vi.fn().mockImplementation(() => ({
+        matches: false,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      })),
+    });
+    inspectorFixture();
+    appendInfoFixture();
+  });
+
+  it("does not auto-preview a file whose SFTP name is not valid UTF-8", async () => {
+    const { state } = await import("../state.ts");
+    state.protocol = "sftp";
+    state.connectionId = "test-connection";
+    state.connectionIdentity = "test-identity";
+    state.selectedKeys.clear();
+    state.selectedKeys.add("bad�name.txt");
+
+    const inspector = await import("../inspector.ts");
+    const selection = await import("../app-selection.ts");
+    inspector.setInspectorOpen(true);
+    await inspector.syncInspectorFromSelection(
+      selection.getSelectionEntries(),
+      { reason: "selection" },
+    );
+
+    // The backend always rejects a lossy name, so no preview request is made
+    // and the selection lands on Details, which explains the refusal.
+    expect(mockInvoke.mock.calls.map((call) => call[0])).not.toContain(
+      "sftp_preview",
+    );
+    expect(inspector.getInspectorTab()).toBe("details");
+  });
+
+  it("still auto-previews a valid UTF-8 SFTP file", async () => {
+    const { state } = await import("../state.ts");
+    state.protocol = "sftp";
+    state.connectionId = "test-connection";
+    state.connectionIdentity = "test-identity";
+    state.selectedKeys.clear();
+    state.selectedKeys.add("notes.txt");
+
+    const inspector = await import("../inspector.ts");
+    const selection = await import("../app-selection.ts");
+    inspector.setInspectorOpen(true);
+    await inspector.syncInspectorFromSelection(
+      selection.getSelectionEntries(),
+      { reason: "selection" },
+    );
+
+    expect(mockInvoke.mock.calls.map((call) => call[0])).toContain(
+      "sftp_preview",
+    );
+    expect(inspector.getInspectorTab()).toBe("preview");
+  });
+
+  it("never reopens an S3-only Permissions or Metadata tab after switching to SFTP", async () => {
+    mockInvoke.mockImplementation(async (command) =>
+      command === "head_object"
+        ? {
+            content_type: "text/plain",
+            content_length: 1,
+            last_modified: "2025-01-01T00:00:00Z",
+            etag: '"e"',
+            storage_class: "STANDARD",
+            cache_control: "",
+            content_disposition: "",
+            content_encoding: "",
+            server_side_encryption: "",
+            metadata: {},
+          }
+        : undefined,
+    );
+
+    const { state } = await import("../state.ts");
+    const inspector = await import("../inspector.ts");
+    const selection = await import("../app-selection.ts");
+    state.protocol = "s3";
+    state.currentBucket = "bucket-a";
+    state.connectionId = "s3-connection";
+    state.connectionIdentity = "s3-identity";
+    state.selectedKeys.clear();
+    state.selectedKeys.add("docs/a.txt");
+    inspector.setInspectorOpen(true);
+    inspector.setInspectorTab("metadata");
+    await inspector.syncInspectorFromSelection(
+      selection.getSelectionEntries(),
+      { reason: "tab" },
+    );
+    expect(inspector.getInspectorTab()).toBe("metadata");
+
+    // Switch to SFTP with the same selection shape. The remembered S3-only
+    // tab must not come back as the active pane.
+    state.protocol = "sftp";
+    state.currentBucket = "";
+    state.connectionId = "sftp-connection";
+    state.connectionIdentity = "sftp-identity";
+    state.selectedKeys.clear();
+    state.selectedKeys.add("docs/a.txt");
+    await inspector.syncInspectorFromSelection(
+      selection.getSelectionEntries(),
+      { reason: "selection" },
+    );
+
+    expect(inspector.getInspectorTab()).toBe("details");
+    expect(
+      (document.getElementById("inspector-pane-info") as HTMLElement).hidden,
+    ).toBe(false);
+  });
+});

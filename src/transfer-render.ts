@@ -1,6 +1,7 @@
 import { escapeHtml, friendlyError, getIconHtml, plural } from "./utils.ts";
 import { MULTIPART_UPLOAD_THRESHOLD_BYTES } from "./create-only-capabilities.ts";
 import type { TransferItem } from "./transfers.ts";
+import { displayLocation } from "./protocol-labels.ts";
 
 const STALLED_AFTER_MS = 15_000;
 
@@ -183,7 +184,7 @@ export function updateQueueSummary(
   if (status.queuePaused) {
     parts.push(
       aggregates.running > 0
-        ? `${TRANSFER_TEXT.queuePaused} — ${plural(aggregates.running, "upload")} finishing`
+        ? `${TRANSFER_TEXT.queuePaused} — ${plural(aggregates.running, "transfer")} finishing`
         : TRANSFER_TEXT.queuePaused,
     );
   } else if (status.waiting && status.heldForDisconnect) {
@@ -240,12 +241,15 @@ export function updateTransferBadges(aggregates: QueueAggregates): void {
     );
   }
   const toggle = document.getElementById("transfer-toggle");
-  if (toggle && (aggregates.active > 0 || aggregates.attention > 0)) {
+  if (toggle && aggregates.active > 0) {
     const speedLabel =
       aggregates.totalSpeed > 0 ? formatSpeedBps(aggregates.totalSpeed) : "";
     toggle.title = speedLabel
       ? `Transfers (${aggregates.active} active, ${speedLabel})`
       : `Transfers (${aggregates.active} active)`;
+  } else if (toggle && aggregates.attention > 0) {
+    // Nothing is active, so do not report "0 active" next to failures.
+    toggle.title = `Transfers (${plural(aggregates.attention, "item")} needing attention)`;
   } else if (toggle) {
     toggle.title = "Transfers";
   }
@@ -271,7 +275,10 @@ export function syncTransferVisibility(hasQueue: boolean): void {
   if (toggle) {
     toggle.hidden = false;
     toggle.classList.toggle("statusbar__transfer--idle", !hasQueue);
-    if (!hasQueue) {
+    // While the drawer is open, bottom-drawer owns aria-expanded.
+    const drawerOpen =
+      document.getElementById("bottom-drawer")?.hidden === false;
+    if (!hasQueue && !drawerOpen) {
       toggle.setAttribute("aria-expanded", "false");
     }
   }
@@ -282,6 +289,8 @@ export interface TransferRenderOptions {
   now?: number;
   /** Why a queued row is not moving, e.g. "Queue paused". */
   holdLabel?: string | null;
+  /** Why a paused row cannot resume in the active session. */
+  resumeBlockedReason?: string | null;
 }
 
 /** Single-request uploads report only 0% and 100%; no interim progress is due. */
@@ -326,6 +335,42 @@ function rowControl(
     `${getIconHtml(iconName, { className: "lucide-icon transfer-control-icon", decorative: true })}` +
     `</button>`
   );
+}
+
+/**
+ * The source and target text a row shows. An SFTP row shows the absolute
+ * remote path (`/home/demo/x`); an S3 row keeps `bucket/key` and the bare key
+ * of an upload. The protocol is the row's own, not the session's. Display
+ * only: the bucket, key and path values the row carries are never changed.
+ */
+export function transferRowLocations(t: TransferItem): {
+  source: string;
+  target: string;
+} {
+  const sftp = t.protocol === "sftp";
+  const remote = (bucket: string, key: string): string =>
+    sftp ? displayLocation("sftp", bucket, key) : `${bucket}/${key}`;
+  const target =
+    t.operation === "download"
+      ? (t.destination ?? "")
+      : t.operation === "copy" || t.operation === "move"
+        ? remote(
+            t.destinationBucket ?? t.bucket,
+            t.destinationKey ?? t.destinationPrefix ?? "",
+          )
+        : sftp
+          ? displayLocation("sftp", t.bucket, t.key)
+          : t.key;
+  const source =
+    t.operation === "copy" || t.operation === "move"
+      ? remote(
+          t.sourceBucket ?? t.bucket,
+          t.sourceKey ?? t.sourcePrefix ?? t.key,
+        )
+      : t.operation === "download"
+        ? remote(t.bucket, t.key)
+        : t.filePath || t.fileName;
+  return { source, target };
 }
 
 export function renderTransferRow(
@@ -416,18 +461,7 @@ export function renderTransferRow(
         : t.operation === "move"
           ? "Move"
           : "Upload";
-  const target =
-    t.operation === "download"
-      ? (t.destination ?? "")
-      : t.operation === "copy" || t.operation === "move"
-        ? `${t.destinationBucket ?? t.bucket}/${t.destinationKey ?? t.destinationPrefix ?? ""}`
-        : t.key;
-  const source =
-    t.operation === "copy" || t.operation === "move"
-      ? `${t.sourceBucket ?? t.bucket}/${t.sourceKey ?? t.sourcePrefix ?? t.key}`
-      : t.operation === "download"
-        ? `${t.bucket}/${t.key}`
-        : t.filePath || t.fileName;
+  const { source, target } = transferRowLocations(t);
   const arrow =
     t.operation === "download"
       ? getIconHtml("arrow-left", {
@@ -507,17 +541,24 @@ export function renderTransferRow(
     !t.paused &&
     t.phase !== "paused" &&
     !cancelling;
+  const resumeBlockedReason = t.paused
+    ? (options.resumeBlockedReason ?? null)
+    : null;
   const canPause =
     !(t.operation === "upload" && t.status === "uploading" && !t.paused) &&
     (t.status === "queued" || t.status === "uploading" || t.paused);
-  const pauseLabel = `${t.paused ? TRANSFER_TEXT.resume : TRANSFER_TEXT.pause} ${t.fileName}`;
+  const pauseLabel = resumeBlockedReason
+    ? `${TRANSFER_TEXT.resume} ${t.fileName} (${resumeBlockedReason})`
+    : `${t.paused ? TRANSFER_TEXT.resume : TRANSFER_TEXT.pause} ${t.fileName}`;
   const pauseButton = canPause
     ? rowControl(
         "pause",
         pauseLabel,
         t.paused ? "play" : "pause",
-        "transfer-pause",
-        cancelling,
+        resumeBlockedReason
+          ? "transfer-pause transfer-pause--unavailable"
+          : "transfer-pause",
+        cancelling || resumeBlockedReason !== null,
       )
     : pauseBlocked
       ? rowControl(
@@ -611,10 +652,10 @@ export function renderTransferRow(
     `<div class="transfer-main">` +
     `<div class="transfer-main__row">` +
     `<span class="transfer-op">${escapeHtml(opLabel)}</span>` +
-    `<span class="transfer-name" title="${escapeHtml(source)}" aria-label="${escapeHtml(source)}">${escapeHtml(t.fileName)}</span>` +
+    `<span class="transfer-name" title="${escapeHtml(source)}">${escapeHtml(t.fileName)}</span>` +
     (target
       ? `<span class="transfer-arrow">${arrow}</span>` +
-        `<span class="transfer-key" title="${escapeHtml(target)}" aria-label="${escapeHtml(target)}">${escapeHtml(target)}</span>`
+        `<span class="transfer-key" title="${escapeHtml(target)}">${escapeHtml(target)}</span>`
       : "") +
     `</div>` +
     (attemptLabel ||

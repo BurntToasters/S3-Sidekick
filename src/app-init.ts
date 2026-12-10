@@ -19,7 +19,11 @@ import {
 } from "./bookmarks.ts";
 import { initUpdater, autoCheckUpdates } from "./updater.ts";
 import { logActivity } from "./activity-log.ts";
-import { ensureSecurityReady, startAutoLockWatcher } from "./security.ts";
+import {
+  ensureSecurityReady,
+  SECURITY_LOCKED_EVENT,
+  startAutoLockWatcher,
+} from "./security.ts";
 import { showAlert, isDialogActive } from "./dialogs.ts";
 import { isPaletteOpen } from "./command-palette.ts";
 import {
@@ -35,15 +39,23 @@ import {
 } from "./app-layout.ts";
 import {
   setConnectionInputs,
+  loadSftpSavedConnectionIntoForm,
   refreshBookmarkBar,
   setConnectionUI,
   setSavedConnectionsLocked,
   setUnlockSavedConnectionsHandler,
+  setLockNowHandler,
   cancelPendingConnect,
   cancelPendingTestConnection,
+  isSavedConnectionsLocked,
 } from "./app-connection.ts";
-import { clearSessionAfterAutoLock, wireEvents } from "./app-events.ts";
 import {
+  clearSessionAfterAutoLock,
+  runManualLockNow,
+  wireEvents,
+} from "./app-events.ts";
+import {
+  autoLockActivityTransferCount,
   prepareTransferRecovery,
   recoverPendingTransfers,
 } from "./transfers.ts";
@@ -64,7 +76,13 @@ async function checkSupportPrompt(retry = false): Promise<void> {
     }
 
     setTimeout(() => {
-      if (isDialogActive() || getActiveModalOverlay() || isPaletteOpen()) {
+      // A locked vault is a lock-time surface: the prompt waits for unlock.
+      if (
+        isDialogActive() ||
+        getActiveModalOverlay() ||
+        isPaletteOpen() ||
+        isSavedConnectionsLocked()
+      ) {
         setTimeout(() => void checkSupportPrompt(true), 2000);
         return;
       }
@@ -90,10 +108,14 @@ async function checkSupportPrompt(retry = false): Promise<void> {
         closed = true;
         overlay.setAttribute("hidden", "");
         document.removeEventListener("keydown", onEsc, true);
+        window.removeEventListener(SECURITY_LOCKED_EVENT, onVaultLocked);
         overlay.removeEventListener("click", onOverlayClick);
         dismissButton.removeEventListener("click", onDismiss);
         confirmButton.removeEventListener("click", onConfirm);
       };
+
+      // Dismissed without persisting: a lock is not the user's answer.
+      const onVaultLocked = () => close();
 
       const onDismiss = () => {
         close();
@@ -129,6 +151,7 @@ async function checkSupportPrompt(retry = false): Promise<void> {
       confirmButton.addEventListener("click", onConfirm);
       overlay.addEventListener("click", onOverlayClick);
       document.addEventListener("keydown", onEsc, true);
+      window.addEventListener(SECURITY_LOCKED_EVENT, onVaultLocked);
     }, 1500);
   } catch (err) {
     console.warn("Support prompt unavailable:", err);
@@ -210,19 +233,26 @@ async function unlockSavedConnections(): Promise<boolean> {
 }
 
 function startAutoLock(): void {
-  startAutoLockWatcher(async () => {
-    const retired = await clearSessionAfterAutoLock();
-    if (!retired) {
-      setStatus(
-        "Encrypted storage is locked. Waiting to close the S3 session.",
-      );
-      return false;
-    }
-    setStatus("Encrypted storage locked after inactivity.");
-    logActivity("Encrypted storage locked after inactivity.", "info");
-    await unlockSavedConnections();
-    return true;
-  });
+  startAutoLockWatcher(
+    async () => {
+      const retired = await clearSessionAfterAutoLock();
+      if (!retired) {
+        setStatus(
+          "Encrypted storage is locked. Waiting to close the S3 session.",
+        );
+        return false;
+      }
+      setStatus("Encrypted storage locked after inactivity.");
+      logActivity("Encrypted storage locked after inactivity.", "info");
+      await unlockSavedConnections();
+      return true;
+    },
+    // Saved connections still unlocked in memory need cleanup even when the
+    // watcher has no session and never saw the unlock.
+    () => !isSavedConnectionsLocked(),
+    // Transfers parked on a user prompt do not hold the vault open (M-21).
+    () => autoLockActivityTransferCount(),
+  );
 }
 
 async function loadBookmarksIntoBar(): Promise<void> {
@@ -247,13 +277,18 @@ async function loadSavedConnectionIntoInputs(): Promise<void> {
   try {
     const saved = await loadConnection();
     if (saved) {
-      setConnectionInputs(
-        saved.endpoint,
-        saved.region,
-        saved.access_key,
-        saved.secret_key,
-        saved.session_token ?? "",
-      );
+      // An SFTP record never goes through the S3 input setter.
+      if (saved.protocol === "sftp") {
+        loadSftpSavedConnectionIntoForm(saved);
+      } else {
+        setConnectionInputs(
+          saved.endpoint,
+          saved.region,
+          saved.access_key,
+          saved.secret_key,
+          saved.session_token ?? "",
+        );
+      }
       return;
     }
     const loadError = getConnectionLoadError();
@@ -271,6 +306,7 @@ async function loadSavedConnectionIntoInputs(): Promise<void> {
 export async function init(): Promise<void> {
   initializeIcons();
   setUnlockSavedConnectionsHandler(unlockSavedConnections);
+  setLockNowHandler(runManualLockNow);
   setConnectionUI(false);
 
   try {

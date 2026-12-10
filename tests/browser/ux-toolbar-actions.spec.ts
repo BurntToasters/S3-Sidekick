@@ -373,4 +373,32 @@ test.describe("P4 toolbar and unified actions", () => {
     const calls = await readMockCallLog(page);
     await saveArtifact(page, testInfo, ARTIFACT_SUITE, "delete-docked", calls);
   });
+
+  test("narrow viewport exposes hidden selection bar actions in the More menu", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 920, height: 700 });
+    await openMockListing(page, { objectCount: 12 });
+    const containerWidth = await page
+      .locator(".content-main")
+      .evaluate((element) => element.getBoundingClientRect().width);
+    expect(containerWidth).toBeLessThan(760);
+
+    await selectRows(page, 1);
+    await expect(page.locator("#batch-copy-move")).toBeHidden();
+    await expect(page.locator("#batch-delete")).toBeHidden();
+
+    await page.locator("#batch-more").click();
+    const menu = page.locator(".context-menu");
+    await expect(menu).toBeVisible();
+    await expect(
+      menu.locator('[role="menuitem"]', { hasText: "Copy / move\u2026" }),
+    ).toBeVisible();
+    await expect(
+      menu.locator('[role="menuitem"]', { hasText: "Rename" }),
+    ).toBeVisible();
+    await expect(
+      menu.locator('[role="menuitem"]', { hasText: "Delete" }),
+    ).toBeVisible();
+  });
 });

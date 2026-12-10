@@ -114,7 +114,7 @@
 
 .inspector-tab--active {
   color: var(--accent-fg);
-  border-bottom-color: var(--accent);
+  border-bottom-color: var(--accent-fg);
 }
 
 /* An unavailable Preview tab is truly inert: dimmed, unfocusable and closed

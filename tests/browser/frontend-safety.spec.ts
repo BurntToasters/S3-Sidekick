@@ -450,7 +450,7 @@ test.describe("frontend mutation and recovery safety", () => {
     await page.locator("#settings-btn").click();
     await page.locator("#settings-tab-bookmarks").click();
     await expect(page.locator("#bookmark-list .bookmark-empty")).toHaveText(
-      "No bookmarks saved",
+      "No saved connections",
     );
     await page.locator("#bookmarks-import-input").setInputFiles({
       name: "bookmark.json",
@@ -504,7 +504,7 @@ test.describe("frontend mutation and recovery safety", () => {
     );
     await page.locator("#dialog-ok").click();
     await expect(page.locator("#bookmark-list .bookmark-empty")).toHaveText(
-      "No bookmarks saved",
+      "No saved connections",
     );
 
     const calls = await readMockCallLog(page);

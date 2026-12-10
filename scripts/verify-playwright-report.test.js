@@ -52,6 +52,19 @@ test("Playwright gate rejects a report from a different commit", () => {
   );
 });
 
+test("Playwright gate rejects a report missing commit metadata when expectedCommit is set", () => {
+  const report = fixtureReport();
+  const problems = verifyPlaywrightReport(report, {
+    ...manifest,
+    commit: "expected-commit",
+  });
+  assert.ok(
+    problems.some((problem) =>
+      /missing config\.metadata\.commit/.test(problem),
+    ),
+  );
+});
+
 test("Playwright gate binds the exact suite titles", () => {
   const report = fixtureReport();
   const digest = playwrightTitlesDigest(report);

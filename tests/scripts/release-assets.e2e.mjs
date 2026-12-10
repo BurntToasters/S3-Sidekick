@@ -83,6 +83,11 @@ function sign(file, key = environment.GPG_KEY_ID) {
     file,
   ]);
 }
+// Tauri's Minisign trusted comment is tab-delimited. requireSignedVersion makes
+// the updater reject a comment whose version field is missing or different.
+function trustedComment(name, signedVersion) {
+  return `timestamp:1\tfile:${name}\tversion:${signedVersion}`;
+}
 function makeKey(name, usage = "sign") {
   run("gpg", [
     "--batch",
@@ -346,7 +351,7 @@ try {
       .update(fs.readFileSync(path.join(baseline, name)))
       .digest();
     const signature = crypto.sign(null, hash, privateKey);
-    const comment = `timestamp:1 file:${name}`;
+    const comment = trustedComment(name, pkg.version);
     const global = crypto.sign(
       null,
       Buffer.concat([signature, Buffer.from(comment)]),
@@ -613,6 +618,21 @@ else { const release = {id:1,name:${JSON.stringify(pkg.version)},tag_name:${JSON
   await cliCase("missing-approved-key", () => {}, /GPG_KEY_ID|approved/i, {
     GPG_KEY_ID: "",
   });
+  // Stable releases must fail closed on non-canonical GitHub targets and on
+  // beta-only override flags, in the standalone verifiers as well as the
+  // release writers.
+  await cliCase(
+    "stable-non-canonical-owner",
+    () => {},
+    /non-canonical|GitHub targets/i,
+    { GH_REPO_OWNER: "not-the-release-owner" },
+  );
+  await cliCase(
+    "stable-forbidden-override-flag",
+    () => {},
+    /refuses|beta recovery/i,
+    { FORCE_UPLOAD: "1" },
+  );
 
   await liveCase("valid-minisign");
   await liveCase(
@@ -629,7 +649,10 @@ else { const release = {id:1,name:${JSON.stringify(pkg.version)},tag_name:${JSON
         .update(fs.readFileSync(artifactPath))
         .digest();
       const signature = crypto.sign(null, hash, wrongKeyPair.privateKey);
-      const comment = "timestamp:1 file:S3-Sidekick-Windows-x64.exe";
+      const comment = trustedComment(
+        "S3-Sidekick-Windows-x64.exe",
+        pkg.version,
+      );
       const global = crypto.sign(
         null,
         Buffer.concat([signature, Buffer.from(comment)]),
@@ -652,6 +675,55 @@ else { const release = {id:1,name:${JSON.stringify(pkg.version)},tag_name:${JSON
       ),
     /signature|verification failed/i,
   );
+  // Re-sign the Windows updater envelope with the approved Minisign key but a
+  // different trusted comment, so only the signed version field varies.
+  const rewriteWindowsTrustedComment = (directory, comment) => {
+    const artifactPath = path.join(directory, "S3-Sidekick-Windows-x64.exe");
+    const hash = crypto
+      .createHash("blake2b512")
+      .update(fs.readFileSync(artifactPath))
+      .digest();
+    const signature = crypto.sign(null, hash, privateKey);
+    const global = crypto.sign(
+      null,
+      Buffer.concat([signature, Buffer.from(comment)]),
+      privateKey,
+    );
+    const envelope = `untrusted comment: fixture\n${Buffer.concat([Buffer.from("ED"), keyId, signature]).toString("base64")}\ntrusted comment: ${comment}\n${global.toString("base64")}\n`;
+    for (const name of requiredDraftManifestNames()) {
+      const manifestPath = path.join(directory, name);
+      const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+      for (const entry of Object.values(manifest.platforms)) {
+        if (entry.url.endsWith("/S3-Sidekick-Windows-x64.exe"))
+          entry.signature = Buffer.from(envelope).toString("base64");
+      }
+      fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+    }
+  };
+  await liveCase(
+    "rejects-missing-signed-version",
+    (directory) =>
+      rewriteWindowsTrustedComment(
+        directory,
+        "timestamp:1\tfile:S3-Sidekick-Windows-x64.exe",
+      ),
+    /version/i,
+  );
+  await liveCase(
+    "rejects-stale-signed-version",
+    (directory) =>
+      rewriteWindowsTrustedComment(
+        directory,
+        trustedComment("S3-Sidekick-Windows-x64.exe", "0.13.0-beta.2"),
+      ),
+    /version/i,
+  );
+  await liveCase("accepts-v-prefixed-signed-version", (directory) =>
+    rewriteWindowsTrustedComment(
+      directory,
+      trustedComment("S3-Sidekick-Windows-x64.exe", `v${pkg.version}`),
+    ),
+  );
 } catch (err) {
   error = err instanceof Error ? err.message : String(err);
   record("fixture completes", false, error);
@@ -664,7 +736,7 @@ else { const release = {id:1,name:${JSON.stringify(pkg.version)},tag_name:${JSON
   fs.rmSync(scratch, { recursive: true, force: true });
   fs.mkdirSync(out, { recursive: true });
   const passed =
-    !error && checks.length === 41 && checks.every((check) => check.passed);
+    !error && checks.length === 48 && checks.every((check) => check.passed);
   fs.writeFileSync(
     path.join(out, "report.json"),
     `${JSON.stringify(
@@ -676,7 +748,7 @@ else { const release = {id:1,name:${JSON.stringify(pkg.version)},tag_name:${JSON
         fixture:
           "copied production CLIs; real GPG signing-subkey and Minisign verification; fake GitHub transport; local HTTP live-feed fixture",
         checkCount: checks.length,
-        expectedCheckCount: 41,
+        expectedCheckCount: 48,
         error,
         checks,
       },

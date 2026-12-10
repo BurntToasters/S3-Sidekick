@@ -6,10 +6,13 @@ import path from "node:path";
 import test from "node:test";
 import { assertSkipCheckAllowed, parseReleaseArgs } from "./run-release.js";
 import {
+  assertDraftReleaseShape,
   requiredDraftAssetNames,
   requiredDraftInstallerNames,
   requiredDraftManifestNames,
 } from "./verify-release-draft.js";
+import { collectManifestArtifactRefs } from "./validate-updater-live.js";
+import { commandRequiresShell } from "./npm-safe-update.mjs";
 import {
   assertStableReleaseOverridesAllowed,
   isStableReleaseVersion,
@@ -20,7 +23,10 @@ import {
 } from "./release-draft-metadata.cjs";
 import { getCleanTargets } from "./dist-tools.js";
 import { shouldStage } from "./flatpak-bundle.js";
-import { isMirrorableReleaseEntry } from "./post-release-assets.js";
+import {
+  finalizeReleaseAssets,
+  isMirrorableReleaseEntry,
+} from "./post-release-assets.js";
 import { assertNoSignatureSkips } from "./release-signature-gate.cjs";
 import {
   assertLiveAssetsMatchReceipt,
@@ -31,7 +37,12 @@ import {
   verifyBetaManifestAssets,
   verifyBetaManifestChecksums,
 } from "./gpg-sign.js";
-import { readAppVersion, signerArgs } from "./updater-sign.js";
+import {
+  artifactMatchesVersion,
+  collectUpdaterArtifacts,
+  readAppVersion,
+  signerArgs,
+} from "./updater-sign.js";
 import { hasMinisignEnvelope } from "./validate-updater-manifest.js";
 import {
   bundleConfig,
@@ -39,7 +50,13 @@ import {
   runWindowsBuild,
   windowsBuildCommand,
 } from "./tauri-windows-build.js";
-import { stripLicensePaths } from "./generate-cargo-licenses.js";
+import { spawnSync } from "node:child_process";
+import { commandLine } from "./with-source-date-epoch.mjs";
+import {
+  OWN_PACKAGE_LICENSE,
+  applyOwnPackageLicense,
+  stripLicensePaths,
+} from "./generate-cargo-licenses.js";
 
 const packageJson = JSON.parse(
   fs.readFileSync(path.join(process.cwd(), "package.json"), "utf8"),
@@ -326,29 +343,16 @@ test("Flatpak npm 12 install overrides sandbox offline mode", () => {
   assert.match(yaml, /CARGO_NET_OFFLINE:\s*"true"/);
 });
 
-test("--skip-check is explicit and never allowed for stable releases", () => {
+// --skip-check failure modes: a stable release accepts it; a beta demands an
+// extra confirmation variable instead of the flag alone (Zinnia's contract).
+test("--skip-check needs only the flag on beta and is refused on stable", () => {
   assert.equal(assertSkipCheckAllowed(false), false);
   assert.throws(
-    () =>
-      assertSkipCheckAllowed(true, {
-        environment: { ALLOW_RELEASE_SKIP_CHECK: "1" },
-        version: "0.12.0",
-      }),
+    () => assertSkipCheckAllowed(true, { version: "0.12.0" }),
     /stable release/,
   );
-  assert.throws(
-    () =>
-      assertSkipCheckAllowed(true, {
-        environment: {},
-        version: "0.12.0-beta.1",
-      }),
-    /ALLOW_RELEASE_SKIP_CHECK=1/,
-  );
   assert.equal(
-    assertSkipCheckAllowed(true, {
-      environment: { ALLOW_RELEASE_SKIP_CHECK: "1" },
-      version: "0.12.0-beta.1",
-    }),
+    assertSkipCheckAllowed(true, { environment: {}, version: "0.12.0-beta.1" }),
     true,
   );
 });
@@ -574,7 +578,7 @@ test("updater signing binds signatures to the package version", () => {
   assert.throws(() => signerArgs("/tmp/app.tar.gz", ""), /app version/);
 
   const directory = fs.mkdtempSync(
-    path.join(process.cwd(), ".tmp-updater-version-"),
+    path.join(os.tmpdir(), "s3sk-updater-version-"),
   );
   try {
     const packageJsonFile = path.join(directory, "package.json");
@@ -671,6 +675,163 @@ test("license feeds omit build-host path and licenseFile", () => {
   );
 });
 
+test("npm license feed keeps the app's own entry with the app license", () => {
+  const licenses = {
+    "s3-sidekick@0.13.0": { licenses: "UNLICENSED", private: true },
+    "left-pad@1.0.0": { licenses: "MIT" },
+  };
+  const rewritten = applyOwnPackageLicense(licenses, {
+    ownPackagePrefix: "s3-sidekick@",
+  });
+  assert.deepEqual(rewritten, {
+    "s3-sidekick@0.13.0": { licenses: OWN_PACKAGE_LICENSE, private: true },
+    "left-pad@1.0.0": { licenses: "MIT" },
+  });
+  const cargoToml = fs.readFileSync(
+    path.join(process.cwd(), "src-tauri", "Cargo.toml"),
+    "utf8",
+  );
+  assert.equal(
+    cargoToml.match(/^license\s*=\s*"([^"]+)"/m)?.[1],
+    OWN_PACKAGE_LICENSE,
+  );
+});
+
+test("desktop and AppStream metadata advertise SFTP", () => {
+  const root = process.cwd();
+  const desktop = fs.readFileSync(
+    path.join(root, "run.rosie.s3-sidekick.desktop"),
+    "utf8",
+  );
+  const keywords = desktop.match(/^Keywords=(.*)$/m)?.[1] ?? "";
+  assert.ok(
+    keywords.split(";").includes("SFTP"),
+    "desktop Keywords lists SFTP",
+  );
+  assert.match(desktop, /^Comment=.*SFTP/m);
+  const metainfo = fs.readFileSync(
+    path.join(root, "run.rosie.s3-sidekick.metainfo.xml"),
+    "utf8",
+  );
+  assert.match(metainfo, /<component type="desktop-application">/);
+  assert.match(metainfo, /<summary>[^<]*SFTP[^<]*<\/summary>/);
+  assert.match(metainfo, /<description>\s*<p>[^<]*SFTP[^<]*<\/p>/);
+});
+
+test("source-date-epoch wrapper reports spawn failures and quotes Windows command lines", () => {
+  const wrapper = path.join(
+    process.cwd(),
+    "scripts",
+    "with-source-date-epoch.mjs",
+  );
+  const missing = spawnSync(
+    process.execPath,
+    [wrapper, "s3-sidekick-no-such-command"],
+    {
+      cwd: process.cwd(),
+      encoding: "utf8",
+      env: { ...process.env, SOURCE_DATE_EPOCH: "1700000000" },
+    },
+  );
+  assert.notEqual(missing.status, 0);
+  assert.match(missing.stderr, /s3-sidekick-no-such-command/);
+
+  assert.equal(
+    commandLine("dotenv", [
+      "-e",
+      ".env",
+      "--",
+      "node",
+      "scripts/flatpak-bundle.js",
+    ]),
+    "dotenv -e .env -- node scripts/flatpak-bundle.js",
+  );
+  assert.equal(
+    commandLine("C:\\Program Files\\nodejs\\npx.cmd", ["--no-install", "a b"]),
+    '"C:\\Program Files\\nodejs\\npx.cmd" --no-install "a b"',
+  );
+  assert.throws(() => commandLine("dotenv", ["a&calc"]), /metacharacter/);
+});
+
+test("vi setup refuses to reset a checkout with local changes", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "s3-sidekick-vi-"));
+  try {
+    fs.mkdirSync(path.join(directory, "scripts"));
+    fs.writeFileSync(
+      path.join(directory, "package.json"),
+      '{"type":"module"}\n',
+    );
+    for (const file of ["vi.js", "require-clean-tree.mjs"]) {
+      fs.copyFileSync(
+        path.join(process.cwd(), "scripts", file),
+        path.join(directory, "scripts", file),
+      );
+    }
+    assert.equal(
+      spawnSync("git", ["init", "--quiet"], { cwd: directory }).status,
+      0,
+    );
+    fs.writeFileSync(path.join(directory, "work.txt"), "uncommitted\n");
+
+    const run = spawnSync(process.execPath, ["scripts/vi.js"], {
+      cwd: directory,
+      encoding: "utf8",
+      env: { ...process.env, ALLOW_DISCARD_LOCAL_CHANGES: "" },
+    });
+    assert.notEqual(run.status, 0);
+    assert.match(run.stderr, /require-clean-tree/);
+    assert.equal(
+      fs.readFileSync(path.join(directory, "work.txt"), "utf8"),
+      "uncommitted\n",
+    );
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("release warning describes cleanup as stash-and-fast-forward, not destructive", () => {
+  const warning = spawnSync(
+    process.execPath,
+    [path.join(process.cwd(), "scripts", "release-warning.js")],
+    { encoding: "utf8" },
+  );
+  assert.equal(warning.status, 0);
+  assert.doesNotMatch(warning.stderr, /DESTRUCTIVE|will be lost/);
+  assert.match(warning.stderr, /stash/);
+  assert.match(warning.stderr, /ALLOW_RELEASE_CLEANUP_STASH=1/);
+});
+
+test("CI workflow coverage job, cache, branches, and SDK comment stay accurate", () => {
+  const root = process.cwd();
+  const ci = fs.readFileSync(
+    path.join(root, ".github", "workflows", "ci.yml"),
+    "utf8",
+  );
+  const jobBody = (name) =>
+    ci.match(
+      new RegExp(`^  ${name}:\\n([\\s\\S]*?)(?=^  \\S|(?![\\s\\S]))`, "m"),
+    )?.[0] ?? "";
+
+  const coverage = jobBody("rust-coverage");
+  assert.ok(coverage, "rust-coverage job exists");
+  assert.doesNotMatch(coverage, /name: Rust coverage \(report only\)/);
+  assert.match(coverage, /--fail-under-lines 40/);
+  assert.match(coverage, /Swatinem\/rust-cache@/);
+
+  assert.match(ci, /^  pull_request:[\s\S]*?branches: \[[^\]]*"next-\*"/m);
+
+  const manifest = fs.readFileSync(
+    path.join(root, "run.rosie.s3-sidekick.yml"),
+    "utf8",
+  );
+  const sdk = manifest.match(/^runtime-version: "(\d+)"/m)?.[1];
+  assert.ok(sdk, "Flatpak manifest pins runtime-version");
+  const cited = jobBody("flatpak-smoke").match(
+    /\b(\d+)\s+(?:#\s*)?SDK no longer ships/,
+  )?.[1];
+  assert.equal(cited, sdk, "flatpak-smoke comment cites the pinned SDK");
+});
+
 test("development config cannot use the production updater feed", () => {
   const root = process.cwd();
   const base = JSON.parse(
@@ -686,4 +847,191 @@ test("development config cannot use the production updater feed", () => {
   assert.deepEqual(dev.plugins.updater.endpoints, []);
   assert.equal(dev.bundle.createUpdaterArtifacts, false);
   assert.equal(dev.identifier, "run.rosie.dev.s3-sidekick");
+});
+
+test("release:mirror preserves .build-session.json without mirroring it", () => {
+  const tempRoot = fs.mkdtempSync(
+    path.join(os.tmpdir(), "s3sk-mirror-session-"),
+  );
+  const releaseDir = path.join(tempRoot, "release");
+  const mirrorDir = path.join(tempRoot, "mirror");
+  try {
+    fs.mkdirSync(releaseDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(releaseDir, ".build-session.json"),
+      '{"version":"0.13.0"}\n',
+    );
+    fs.writeFileSync(
+      path.join(releaseDir, "builder-debug.yml"),
+      "debug: true\n",
+    );
+    fs.writeFileSync(
+      path.join(releaseDir, "S3-Sidekick-macOS.dmg"),
+      "dmg-bytes",
+    );
+
+    const result = finalizeReleaseAssets({
+      releaseDir,
+      environment: { AFTER_PACK_LOC: mirrorDir },
+      logger: { error: () => {} },
+      version: "0.13.0",
+    });
+
+    assert.equal(result.mirrored, true);
+    assert.equal(
+      fs.existsSync(path.join(releaseDir, ".build-session.json")),
+      true,
+    );
+    assert.equal(
+      fs.existsSync(path.join(releaseDir, "builder-debug.yml")),
+      false,
+    );
+    assert.equal(
+      fs.existsSync(path.join(mirrorDir, ".build-session.json")),
+      false,
+    );
+    assert.equal(
+      fs.existsSync(path.join(mirrorDir, "S3-Sidekick-macOS.dmg")),
+      true,
+    );
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("vi.js avoids shell wrapping for Node and git paths with spaces", () => {
+  assert.equal(
+    commandRequiresShell("C:\\Program Files\\nodejs\\node.exe", "win32"),
+    false,
+  );
+  assert.equal(commandRequiresShell("git", "win32"), false);
+  assert.equal(commandRequiresShell("npm.cmd", "win32"), true);
+  assert.equal(commandRequiresShell("npm.cmd", "darwin"), false);
+  const viSource = fs.readFileSync(
+    path.join(process.cwd(), "scripts", "vi.js"),
+    "utf8",
+  );
+  assert.match(viSource, /commandRequiresShell\(cmd\)/);
+  assert.doesNotMatch(viSource, /shell:\s*process\.platform\s*===\s*"win32"/);
+});
+
+test("draft shape rejects unexpected extra assets and live updater rejects signature conflicts", () => {
+  const required = requiredDraftAssetNames();
+  assert.throws(
+    () =>
+      assertDraftReleaseShape({
+        release: { draft: true, prerelease: false },
+        assetNames: [...required, "S3-Sidekick-Linux-x64.deb"],
+        version: "0.13.0",
+      }),
+    /unexpected assets.*S3-Sidekick-Linux-x64\.deb/,
+  );
+
+  assert.throws(
+    () =>
+      assertDraftReleaseShape({
+        release: { draft: true, prerelease: false },
+        assetNames: [...required, required[0]],
+        version: "0.13.0",
+      }),
+    /duplicate assets/,
+  );
+
+  const manifestA = JSON.stringify({
+    version: "0.13.0",
+    platforms: {
+      "darwin-x86_64": {
+        url: "https://github.com/BurntToasters/S3-Sidekick/releases/download/v0.13.0/S3-Sidekick-macOS.app.tar.gz",
+        signature: "sig-one",
+      },
+    },
+  });
+  const manifestB = JSON.stringify({
+    version: "0.13.0",
+    platforms: {
+      "darwin-aarch64": {
+        url: "https://github.com/BurntToasters/S3-Sidekick/releases/download/v0.13.0/S3-Sidekick-macOS.app.tar.gz",
+        signature: "sig-two",
+      },
+    },
+  });
+  assert.throws(
+    () => collectManifestArtifactRefs([manifestA, manifestB]),
+    /conflicting signatures/,
+  );
+});
+
+test("Flatpak staging excludes test-results and report artifacts", () => {
+  const root = process.cwd();
+  for (const name of ["test-results", "playwright-report", "blob-report"]) {
+    assert.equal(shouldStage(path.join(root, name)), false, name);
+  }
+});
+
+test("updater-sign matches hyphenated installers and rejects conflicting duplicate bundles", () => {
+  assert.equal(
+    artifactMatchesVersion("S3 Sidekick_0.13.0_x64-setup.exe", "0.13.0"),
+    true,
+  );
+  assert.equal(
+    artifactMatchesVersion("S3-Sidekick-0.13.0-setup.exe", "0.13.0"),
+    true,
+  );
+  assert.equal(
+    artifactMatchesVersion("S3-Sidekick-0.13.0-beta.2-setup.exe", "0.13.0"),
+    false,
+  );
+  assert.equal(
+    artifactMatchesVersion(
+      "S3-Sidekick-0.13.0-beta.2-setup.exe",
+      "0.13.0-beta.2",
+    ),
+    true,
+  );
+  assert.equal(
+    artifactMatchesVersion("S3 Sidekick.app.tar.gz", "0.13.0"),
+    true,
+  );
+  for (const name of [
+    "S3-Sidekick-0.13.0-nightly.1-setup.exe",
+    "S3-Sidekick-0.13.0-preview-setup.exe",
+    "S3-Sidekick-0.13.0-canary.3-setup.exe",
+    "S3-Sidekick-0.13.0-snapshot-setup.exe",
+    "S3-Sidekick-0.13.0-next.1-setup.exe",
+  ]) {
+    assert.equal(artifactMatchesVersion(name, "0.13.0"), false, name);
+  }
+  for (const name of [
+    "S3-Sidekick-0.13.0-x64-setup.exe",
+    "S3-Sidekick-0.13.0-aarch64.dmg",
+  ]) {
+    assert.equal(artifactMatchesVersion(name, "0.13.0"), true, name);
+  }
+
+  const tempTarget = fs.mkdtempSync(
+    path.join(os.tmpdir(), "s3sk-updater-dups-"),
+  );
+  try {
+    const staleDir = path.join(tempTarget, "release", "bundle", "macos");
+    const universalDir = path.join(
+      tempTarget,
+      "universal-apple-darwin",
+      "release",
+      "bundle",
+      "macos",
+    );
+    fs.mkdirSync(staleDir, { recursive: true });
+    fs.mkdirSync(universalDir, { recursive: true });
+    fs.writeFileSync(path.join(staleDir, "S3 Sidekick.app.tar.gz"), "stale");
+    fs.writeFileSync(
+      path.join(universalDir, "S3 Sidekick.app.tar.gz"),
+      "universal",
+    );
+    assert.throws(
+      () => collectUpdaterArtifacts(tempTarget, "0.13.0"),
+      /Conflicting updater artifacts.*S3 Sidekick\.app\.tar\.gz/,
+    );
+  } finally {
+    fs.rmSync(tempTarget, { recursive: true, force: true });
+  }
 });

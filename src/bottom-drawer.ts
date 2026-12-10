@@ -1,5 +1,5 @@
 import { $ } from "./utils.ts";
-import { markActivitySeen } from "./activity-log.ts";
+import { markActivitySeen, revealActivityTail } from "./activity-log.ts";
 import { handleTabListArrowKey } from "./app-layout.ts";
 import { TRANSFER_TEXT } from "./transfer-render.ts";
 
@@ -275,6 +275,7 @@ function setMinimized(next: boolean): void {
   } else {
     if (handle) handle.hidden = false;
     applyExpandedHeight(drawer);
+    revealActivityTail();
   }
   syncMinimizeButton();
   persistDrawerState();
@@ -303,6 +304,7 @@ export function switchDrawerTab(tab: DrawerTab): void {
 
   activityPanel.hidden = !isActivity;
   transfersPanel.hidden = isActivity;
+  if (isActivity) revealActivityTail();
 
   updateClearButton();
   syncToggleButtons(isDrawerOpen());

@@ -90,9 +90,7 @@ if (fs.existsSync(cargoLockPath)) {
 try {
   const metainfo = updateMetainfo();
   if (metainfo.updated) {
-    console.log(
-      `AppStream metadata → ${metainfo.version} (${metainfo.date})`,
-    );
+    console.log(`AppStream metadata → ${metainfo.version} (${metainfo.date})`);
   }
 } catch (error) {
   const message =
@@ -110,7 +108,9 @@ if (syncedReadme !== readme) {
 
 if (syncedChangelog !== changelog) {
   fs.writeFileSync(changelogPath, syncedChangelog);
-  console.log(`CHANGELOG.md    → v${version} (download URLs + section + beta banner)`);
+  console.log(
+    `CHANGELOG.md    → v${version} (download URLs + section + beta banner)`,
+  );
 }
 
 if (syncedNpmLock !== npmLock) {

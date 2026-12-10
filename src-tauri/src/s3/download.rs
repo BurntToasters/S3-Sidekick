@@ -2,6 +2,96 @@
 
 use super::*;
 
+const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Read one chunk from a streaming S3 body with cancellation and idle-stall bounds.
+async fn read_response_chunk_bounded<R>(
+    reader: &mut R,
+    buf: &mut [u8],
+    cancel: &CancelToken,
+    read_error_prefix: &str,
+    idle_timeout: Duration,
+) -> Result<usize, String>
+where
+    R: tokio::io::AsyncRead + Unpin + Send,
+{
+    use tokio::io::AsyncReadExt;
+
+    tokio::select! {
+        _ = cancel.cancelled() => Err(cancelled_error()),
+        result = tokio::time::timeout(idle_timeout, reader.read(buf)) => match result {
+            Ok(read_result) => read_result
+                .map_err(|e| format!("{}: {}", read_error_prefix, e)),
+            Err(_) => Err(encode_transfer_error(
+                "stalled",
+                true,
+                None,
+                format!(
+                    "Download stalled: no data received for {} seconds.",
+                    idle_timeout.as_secs()
+                ),
+            )),
+        },
+    }
+}
+
+/// How a download pins the generation its HEAD observed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DownloadPin<'a> {
+    /// An immutable version ID pins the bytes on its own.
+    Version(&'a str),
+    /// A conditional read on the observed ETag (unversioned or mutable objects).
+    Etag(&'a str),
+}
+
+impl<'a> DownloadPin<'a> {
+    /// The immutable version a request must name, if any.
+    fn version(self) -> Option<&'a str> {
+        match self {
+            DownloadPin::Version(version_id) => Some(version_id),
+            DownloadPin::Etag(_) => None,
+        }
+    }
+}
+
+/// The pin for a download, or `None` when no immutable generation is known.
+/// A literal `null` version is mutable on a versioning-suspended bucket, so it
+/// never pins on its own: the ETag must (M-01).
+fn download_pin<'a>(etag: &'a str, version_id: Option<&'a str>) -> Option<DownloadPin<'a>> {
+    if let Some(version_id) = immutable_version_id(version_id) {
+        Some(DownloadPin::Version(version_id))
+    } else if !etag.is_empty() {
+        Some(DownloadPin::Etag(etag))
+    } else {
+        None
+    }
+}
+
+/// Resolve and validate the user-granted destination. Grant lookup, path checks
+/// and the write-target check touch disk and shared state, so they run off the
+/// Tokio workers (M-14).
+async fn prepare_download_destination(
+    app: &tauri::AppHandle,
+    destination_token: &str,
+    destination_name: Option<&str>,
+    overwrite: bool,
+) -> Result<PathBuf, String> {
+    let app = app.clone();
+    let token = destination_token.to_owned();
+    let name = destination_name.map(str::to_owned);
+    crate::security::run_blocking(move || {
+        let destination_path = crate::resolve_download_destination(&token, name.as_deref())?;
+        if overwrite {
+            validate_destination_path_allow_overwrite_parsed(&destination_path)?;
+        } else {
+            validate_destination_path_parsed(&destination_path)?;
+        }
+        crate::validate_user_write_target(&app, &destination_path)?;
+        Ok(destination_path)
+    })
+    .await
+}
+
 #[tauri::command]
 pub(crate) async fn download_object(
     app: tauri::AppHandle,
@@ -25,14 +115,13 @@ pub(crate) async fn download_object(
     // The destination is the file the user picked in a native save dialog, or
     // one backend-validated file name inside the folder they picked. The
     // webview never supplies an absolute destination path.
-    let destination_path =
-        crate::resolve_download_destination(&destination_token, destination_name.as_deref())?;
-    if overwrite {
-        validate_destination_path_allow_overwrite_parsed(&destination_path)?;
-    } else {
-        validate_destination_path_parsed(&destination_path)?;
-    }
-    crate::validate_user_write_target(&app, &destination_path)?;
+    let destination_path = prepare_download_destination(
+        &app,
+        &destination_token,
+        destination_name.as_deref(),
+        overwrite,
+    )
+    .await?;
     // The scratch path is derived here rather than accepted from the caller.
     // Accepting it meant any script in the webview could name an arbitrary
     // existing file and have the backend truncate and overwrite it.
@@ -45,6 +134,9 @@ pub(crate) async fn download_object(
     let parent_identity = _temp_guard.parent_identity();
     let download_lease_nonce =
         issue_download_lease_async(&app, &destination_path, &temp_path).await?;
+    // Every exit after the lease is issued runs through this block, so the
+    // lease is released once on success and on every early return (L-07b).
+    let outcome: Result<u64, String> = async {
     if tokio::fs::try_exists(&temp_path).await.unwrap_or(false) {
         clear_download_scratch_async(&temp_path).await?;
     }
@@ -83,16 +175,17 @@ pub(crate) async fn download_object(
         .map(str::to_string);
     // An immutable version ID pins the bytes even when a provider omits ETag
     // (some S3-compatible gateways do). Without either, a sequential read has
-    // no generation identity to verify before publication (M6).
-    if object_etag.is_empty() && object_version_id.is_none() {
+    // no generation identity to verify before publication (M6). A mutable
+    // `null` version does not count as a pin (M-01).
+    let Some(pin) = download_pin(&object_etag, object_version_id.as_deref()) else {
         return Err(encode_transfer_error(
             "generation_unavailable",
             false,
             None,
-            "Sequential download is unsafe because the provider returned neither an ETag nor a version ID."
+            "Sequential download is unsafe because the provider returned neither an ETag nor an immutable version ID."
                 .to_string(),
         ));
-    }
+    };
     let expected_checksum = if checksum_enabled {
         Some(expected_download_checksum(&client, &bucket, &key, &generation_head, &cancel).await?)
     } else {
@@ -100,12 +193,11 @@ pub(crate) async fn download_object(
     };
     let expected_object_bytes = sanitized_content_length(generation_head.content_length());
 
-    let mut download_request = client.get_object().bucket(&bucket).key(&key);
-    if let Some(version_id) = object_version_id.as_deref() {
-        download_request = download_request.version_id(version_id);
-    } else {
-        download_request = download_request.if_match(&object_etag);
-    }
+    let download_request = client.get_object().bucket(&bucket).key(&key);
+    let download_request = match pin {
+        DownloadPin::Version(version_id) => download_request.version_id(version_id),
+        DownloadPin::Etag(etag) => download_request.if_match(etag),
+    };
     let download_request = download_request
         .customize()
         .config_override(body_attempt_timeout_override(expected_object_bytes))
@@ -151,8 +243,8 @@ pub(crate) async fn download_object(
     )
     .await;
 
-    let written = match stream_result {
-        Ok(written) => written,
+    let (written, scratch_identity) = match stream_result {
+        Ok(result) => result,
         Err(err) => {
             remove_download_scratch(&temp_path).await;
             return Err(err);
@@ -168,13 +260,15 @@ pub(crate) async fn download_object(
     }
 
     if let Some(expected) = expected_checksum.as_ref() {
-        if let Err(err) = verify_file_checksum(&temp_path, expected, &cancel).await {
+        if let Err(err) =
+            verify_download_scratch_checksum(&temp_path, &scratch_identity, expected, &cancel).await
+        {
             remove_download_scratch(&temp_path).await;
             return Err(err);
         }
     }
 
-    if let Err(err) = sync_completed_download_file(&temp_path).await {
+    if let Err(err) = sync_verified_download_scratch_file(&temp_path, &scratch_identity).await {
         remove_download_scratch(&temp_path).await;
         return Err(err);
     }
@@ -184,7 +278,7 @@ pub(crate) async fn download_object(
         &key,
         &object_etag,
         None,
-        object_version_id.as_deref(),
+        pin.version(),
         None,
         &cancel,
     )
@@ -210,14 +304,6 @@ pub(crate) async fn download_object(
         ));
     }
 
-    let scratch_identity = match open_download_scratch_async(&temp_path, false, None).await {
-        Ok((_, identity)) => identity,
-        Err(err) => {
-            remove_download_scratch(&temp_path).await;
-            release_download_lease_async(&app, &destination_path, &download_lease_nonce).await;
-            return Err(err);
-        }
-    };
     if let Err(err) = publish_verified_download_file(
         &temp_path,
         &scratch_identity,
@@ -232,10 +318,8 @@ pub(crate) async fn download_object(
         // failed publication must not strand a full-size scratch file or its
         // lease beside the destination.
         remove_download_scratch(&temp_path).await;
-        release_download_lease_async(&app, &destination_path, &download_lease_nonce).await;
         return Err(err);
     }
-    release_download_lease_async(&app, &destination_path, &download_lease_nonce).await;
 
     emit_transfer_progress(
         &app,
@@ -253,13 +337,17 @@ pub(crate) async fn download_object(
     );
 
     Ok(written)
+    }
+    .await;
+    release_download_lease_async(&app, &destination_path, &download_lease_nonce).await;
+    outcome
 }
 
-/// Copy a response body into `temp_path`, returning the byte count.
+/// Copy a response body into `temp_path`, returning the byte count and pinned scratch identity.
 ///
-/// Owns the file handle for its whole lifetime so the handle is always closed by
-/// the time this returns, whether it succeeds or fails.
-pub(super) async fn stream_body_to_temp(
+/// Creates the scratch without following symlinks and hardens its ACL before returning
+/// the pinned inode identity alongside the written byte count.
+async fn stream_body_to_temp(
     app: &tauri::AppHandle,
     output: aws_sdk_s3::operation::get_object::GetObjectOutput,
     temp_path: &Path,
@@ -268,18 +356,11 @@ pub(super) async fn stream_body_to_temp(
     total_bytes: u64,
     started_at: Instant,
     cancel: &CancelToken,
-) -> Result<u64, String> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+) -> Result<(u64, DownloadScratchIdentity), String> {
+    use tokio::io::AsyncWriteExt;
 
     let mut reader = output.body.into_async_read();
-    let mut options = tokio::fs::OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let mut file = options
-        .open(temp_path)
-        .await
-        .map_err(|e| format!("Failed to create temp file: {}", e))?;
+    let (mut file, scratch_identity) = open_download_scratch_async(temp_path, true, None).await?;
 
     let mut written = 0u64;
     let mut last_emitted = 0u64;
@@ -290,35 +371,20 @@ pub(super) async fn stream_body_to_temp(
     // keep byte granularity but never emit more than ten times a second. The
     // caller emits the terminal update after this returns.
     const PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(100);
-    // A body read that yields nothing for this long is a stalled endpoint, not
-    // a slow transfer: fail retryably instead of hanging the transfer forever.
-    const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
     loop {
         if cancel.is_cancelled() {
             return Err(cancelled_error());
         }
 
-        let count = tokio::select! {
-            _ = cancel.cancelled() => return Err(cancelled_error()),
-            result = tokio::time::timeout(BODY_IDLE_TIMEOUT, reader.read(&mut buf)) => {
-                match result {
-                    Ok(read_result) => read_result
-                        .map_err(|e| format!("Failed to read body: {}", e))?,
-                    Err(_) => {
-                        return Err(encode_transfer_error(
-                            "stalled",
-                            true,
-                            None,
-                            format!(
-                                "Download stalled: no data received for {} seconds.",
-                                BODY_IDLE_TIMEOUT.as_secs()
-                            ),
-                        ));
-                    }
-                }
-            }
-        };
+        let count = read_response_chunk_bounded(
+            &mut reader,
+            &mut buf,
+            cancel,
+            "Failed to read body",
+            BODY_IDLE_TIMEOUT,
+        )
+        .await?;
         if count == 0 {
             break;
         }
@@ -360,7 +426,7 @@ pub(super) async fn stream_body_to_temp(
         .await
         .map_err(|e| format!("Failed to sync temp file: {}", e))?;
 
-    Ok(written)
+    Ok((written, scratch_identity))
 }
 
 /// Publish a completed download over its destination.
@@ -374,6 +440,7 @@ pub(super) async fn stream_body_to_temp(
 /// process in between left the user with no file at the destination and an
 /// opaque `.download-backup.<pid>.<n>.tmp` beside it that nothing would ever
 /// clean up (the startup sweep only covers the app data directory).
+#[cfg(test)]
 pub(super) async fn sync_completed_download_file(temp_path: &Path) -> Result<(), String> {
     // Async open + sync: the scratch file can be gigabytes and sync_all
     // flushes real bytes, so this must never park a Tokio worker thread.
@@ -554,45 +621,8 @@ fn open_download_scratch_file(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // Rust's portable OpenOptionsExt API accepts raw flags. These values are
-        // O_NOFOLLOW on the supported Unix desktop targets; unknown targets fail
-        // closed below instead of opening a link.
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        const O_NOFOLLOW: i32 = 0x0002_0000;
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "freebsd",
-            target_os = "dragonfly",
-            target_os = "openbsd",
-            target_os = "netbsd"
-        ))]
-        const O_NOFOLLOW: i32 = 0x0000_0100;
-        #[cfg(not(any(
-            target_os = "linux",
-            target_os = "android",
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "freebsd",
-            target_os = "dragonfly",
-            target_os = "openbsd",
-            target_os = "netbsd"
-        )))]
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "no-follow download scratch opens are unsupported on this Unix platform",
-        ));
-        #[cfg(any(
-            target_os = "linux",
-            target_os = "android",
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "freebsd",
-            target_os = "dragonfly",
-            target_os = "openbsd",
-            target_os = "netbsd"
-        ))]
-        options.custom_flags(O_NOFOLLOW);
+        // libc supplies the O_NOFOLLOW value for this exact Unix target.
+        options.custom_flags(crate::path_authority::no_follow_open_flag());
         options.mode(0o600);
     }
 
@@ -617,6 +647,16 @@ fn open_download_scratch_file(
         // older build or created under a laxer umask as well.
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
+    // Reject a reparse point or non-regular file before anything path-based
+    // runs. `harden_private_file` rewrites the DACL by path, so on Windows it
+    // must never see a reparse target the open was supposed to refuse (M-09).
+    let identity = download_scratch_identity(&file)?;
+    if expected_identity.is_some_and(|expected| expected != &identity) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "download scratch file identity changed",
+        ));
+    }
     // Scratch may contain object bytes and can live on a shared volume. Set an
     // owner-only DACL where the filesystem supports one, but keep downloads
     // working on FAT/exFAT where ACLs are unavailable (best-effort, unlike the
@@ -627,13 +667,6 @@ fn open_download_scratch_file(
             path.display(),
             err
         );
-    }
-    let identity = download_scratch_identity(&file)?;
-    if expected_identity.is_some_and(|expected| expected != &identity) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "download scratch file identity changed",
-        ));
     }
     Ok((file, identity))
 }
@@ -664,55 +697,9 @@ async fn verify_download_scratch_checksum(
     expected: &ExpectedChecksum,
     cancel: &CancelToken,
 ) -> Result<(), String> {
-    use tokio::io::AsyncReadExt;
-
     let (mut file, _) = open_download_scratch_async(path, false, Some(identity.clone())).await?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 256 * 1024];
-    loop {
-        if cancel.is_cancelled() {
-            return Err(cancelled_error());
-        }
-        let count = tokio::select! {
-            _ = cancel.cancelled() => return Err(cancelled_error()),
-            result = file.read(&mut buffer) => {
-                result.map_err(|error| format!("Failed to read verified download scratch: {}", error))?
-            }
-        };
-        if count == 0 {
-            break;
-        }
-        hasher.update(&buffer[..count]);
-    }
-    let digest = hasher.finalize();
-    match expected {
-        ExpectedChecksum::Hex(hex) => {
-            let actual = digest_to_hex(&digest);
-            if actual != *hex {
-                return Err(encode_transfer_error(
-                    "checksum_mismatch",
-                    false,
-                    None,
-                    format!(
-                        "Checksum verification failed: expected {}, got {}.",
-                        hex, actual
-                    ),
-                ));
-            }
-        }
-        ExpectedChecksum::Base64(base64) => {
-            let actual = digest_to_base64(&digest);
-            if actual != *base64 {
-                return Err(encode_transfer_error(
-                    "checksum_mismatch",
-                    false,
-                    None,
-                    "Checksum verification failed.".to_string(),
-                ));
-            }
-        }
-    }
-    Ok(())
+    let digest = sha256_opened_file(&mut file, cancel).await?;
+    verify_sha256_digest(&digest, expected)
 }
 
 async fn sync_verified_download_scratch_file(
@@ -909,7 +896,7 @@ async fn download_parallel_part(
     etag: String,
     cancel: CancelToken,
 ) -> Result<(u64, String), String> {
-    use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+    use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
     if cancel.is_cancelled() {
         return Err(cancelled_error());
@@ -958,12 +945,14 @@ async fn download_parallel_part(
         if cancel.is_cancelled() {
             return Err(cancelled_error());
         }
-        let count = tokio::select! {
-            _ = cancel.cancelled() => return Err(cancelled_error()),
-            result = reader.read(&mut buf) => {
-                result.map_err(|e| format!("Failed to read ranged body: {}", e))?
-            }
-        };
+        let count = read_response_chunk_bounded(
+            &mut reader,
+            &mut buf,
+            &cancel,
+            "Failed to read ranged body",
+            BODY_IDLE_TIMEOUT,
+        )
+        .await?;
         if count == 0 {
             break;
         }
@@ -1037,7 +1026,12 @@ pub(crate) async fn download_object_parallel(
             .map(|id| !id.trim().is_empty())
             .unwrap_or(false);
     if checkpoint_enabled {
-        validate_transfer_recovery_session(&app, &recovery_session)?;
+        let session_app = app.clone();
+        let session = recovery_session.clone();
+        crate::security::run_blocking(move || {
+            validate_transfer_recovery_session(&session_app, &session)
+        })
+        .await?;
     }
     // Same dot-tolerant read validation as `download_object`: the key never
     // becomes a local path (the destination is caller-chosen and validated
@@ -1046,14 +1040,13 @@ pub(crate) async fn download_object_parallel(
     // The destination is the file the user picked in a native save dialog, or
     // one backend-validated file name inside the folder they picked. The
     // webview never supplies an absolute destination path.
-    let destination_path =
-        crate::resolve_download_destination(&destination_token, destination_name.as_deref())?;
-    if overwrite {
-        validate_destination_path_allow_overwrite_parsed(&destination_path)?;
-    } else {
-        validate_destination_path_parsed(&destination_path)?;
-    }
-    crate::validate_user_write_target(&app, &destination_path)?;
+    let destination_path = prepare_download_destination(
+        &app,
+        &destination_token,
+        destination_name.as_deref(),
+        overwrite,
+    )
+    .await?;
     // Derived, not caller-supplied: see `download_object`.
     let temp_path = crate::download_temp_path(&destination_path);
     if temp_path == destination_path {
@@ -1064,6 +1057,9 @@ pub(crate) async fn download_object_parallel(
     let parent_identity = _temp_guard.parent_identity();
     let download_lease_nonce =
         issue_download_lease_async(&app, &destination_path, &temp_path).await?;
+    // Same single release point as `download_object` (L-07b). The sequential
+    // hand-off below runs inside this block, so it receives clones.
+    let outcome: Result<u64, String> = async {
     let attempt = normalize_attempt(attempt);
     let started_at = Instant::now();
     let threshold_mb = parallel_threshold_mb
@@ -1110,8 +1106,8 @@ pub(crate) async fn download_object_parallel(
         drop(_storage_guard);
         drop(_temp_guard);
         return download_object(
-            app,
-            state,
+            app.clone(),
+            state.clone(),
             connection_id,
             bucket,
             key,
@@ -1142,8 +1138,8 @@ pub(crate) async fn download_object_parallel(
         drop(_storage_guard);
         drop(_temp_guard);
         return download_object(
-            app,
-            state,
+            app.clone(),
+            state.clone(),
             connection_id,
             bucket,
             key,
@@ -1167,25 +1163,24 @@ pub(crate) async fn download_object_parallel(
 
     // Preflight: confirm the endpoint really implements ranged reads and pin
     // the probe to the same immutable generation every worker will request.
-    if object_version_id.is_none() && object_etag.is_empty() {
+    let Some(pin) = download_pin(&object_etag, object_version_id.as_deref()) else {
         return Err(encode_transfer_error(
             "generation_unavailable",
             false,
             None,
-            "Parallel download is unsafe because the provider returned neither a version ID nor an ETag."
+            "Parallel download is unsafe because the provider returned neither an immutable version ID nor an ETag."
                 .to_string(),
         ));
-    }
-    let mut probe_request = client
+    };
+    let probe_request = client
         .get_object()
         .bucket(&bucket)
         .key(&key)
         .range("bytes=0-0");
-    if let Some(version_id) = object_version_id.as_deref() {
-        probe_request = probe_request.version_id(version_id);
-    } else {
-        probe_request = probe_request.if_match(&object_etag);
-    }
+    let probe_request = match pin {
+        DownloadPin::Version(version_id) => probe_request.version_id(version_id),
+        DownloadPin::Etag(etag) => probe_request.if_match(etag),
+    };
     let probe_request = probe_request.send();
     let probe_result = tokio::select! {
         _ = cancel.cancelled() => return Err(cancelled_error()),
@@ -1222,8 +1217,14 @@ pub(crate) async fn download_object_parallel(
 
     if checkpoint_enabled {
         if let Some(id) = checkpoint_id.as_deref() {
-            let checkpoint_json = load_transfer_checkpoint_json(&app, id, &recovery_session)
-                .map_err(|err| {
+            let load_app = app.clone();
+            let load_id = id.to_string();
+            let load_session = recovery_session.clone();
+            let checkpoint_json = crate::security::run_blocking(move || {
+                load_transfer_checkpoint_json(&load_app, &load_id, &load_session)
+            })
+            .await
+            .map_err(|err| {
                 format!(
                     "Failed to load resumable download checkpoint '{}'; checkpoint and scratch data were retained: {}",
                     id, err
@@ -1376,7 +1377,7 @@ pub(crate) async fn download_object_parallel(
             let path_clone = temp_path.clone();
             let identity_clone = temp_identity.clone();
             let client_clone = client.clone();
-            let version_id_clone = object_version_id.clone();
+            let version_id_clone = pin.version().map(str::to_string);
             let etag_clone = object_etag.clone();
             let part_cancel = Arc::clone(&cancel);
             join_set.spawn(async move {
@@ -1609,7 +1610,7 @@ pub(crate) async fn download_object_parallel(
         &key,
         &object_etag,
         None,
-        object_version_id.as_deref(),
+        pin.version(),
         None,
         &cancel,
     )
@@ -1660,7 +1661,6 @@ pub(crate) async fn download_object_parallel(
         parent_identity,
     )
     .await?;
-    release_download_lease_async(&app, &destination_path, &download_lease_nonce).await;
 
     emit_transfer_progress(
         &app,
@@ -1683,7 +1683,14 @@ pub(crate) async fn download_object_parallel(
             // failure must not turn a successful create-only download into a
             // failed transfer that retries against the completed destination.
             // The retained unreferenced checkpoint remains eligible for GC.
-            if let Err(err) = remove_transfer_checkpoint(&app, id, &recovery_session) {
+            let remove_app = app.clone();
+            let remove_id = id.to_string();
+            let remove_session = recovery_session.clone();
+            let removed = crate::security::run_blocking(move || {
+                remove_transfer_checkpoint(&remove_app, &remove_id, &remove_session)
+            })
+            .await;
+            if let Err(err) = removed {
                 eprintln!(
                     "Download completed, but checkpoint '{}' cleanup was deferred: {}",
                     id, err
@@ -1693,6 +1700,10 @@ pub(crate) async fn download_object_parallel(
     }
 
     Ok(total_bytes)
+    }
+    .await;
+    release_download_lease_async(&app, &destination_path, &download_lease_nonce).await;
+    outcome
 }
 
 #[cfg(all(test, unix))]
@@ -1799,5 +1810,102 @@ mod file_safety_tests {
             "the symlink target must remain unchanged"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_download_scratch_file_refuses_a_symlink_to_an_existing_file() {
+        use std::os::unix::fs::symlink;
+
+        let dir = scratch_test_dir();
+        let target = dir.join("important.bin");
+        std::fs::write(&target, b"SAFE").unwrap();
+        let link = dir.join("download.tmp");
+        symlink(&target, &link).unwrap();
+
+        assert!(
+            open_download_scratch_file(&link, false, None).is_err(),
+            "a read-write scratch open must refuse a final symlink"
+        );
+        assert!(
+            open_download_scratch_file(&link, true, None).is_err(),
+            "a creating scratch open must refuse a final symlink"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"SAFE");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod generation_pin_tests {
+    use super::*;
+
+    #[test]
+    fn download_pin_uses_only_immutable_versions() {
+        // An immutable version pins the bytes on its own.
+        assert_eq!(
+            download_pin("etag", Some("v1")),
+            Some(DownloadPin::Version("v1"))
+        );
+        assert_eq!(
+            download_pin("", Some("v1")),
+            Some(DownloadPin::Version("v1"))
+        );
+        // The literal `null` version is mutable (versioning suspended): the
+        // ETag must pin it, and without one the generation is unpinned (M-01).
+        assert_eq!(
+            download_pin("etag", Some("null")),
+            Some(DownloadPin::Etag("etag"))
+        );
+        assert_eq!(
+            download_pin("etag", Some("NULL")),
+            Some(DownloadPin::Etag("etag"))
+        );
+        assert_eq!(download_pin("", Some("null")), None);
+        assert_eq!(download_pin("", Some("NULL")), None);
+        // No version: the ETag is the pin, and an empty ETag is unpinned.
+        assert_eq!(download_pin("etag", None), Some(DownloadPin::Etag("etag")));
+        assert_eq!(
+            download_pin("etag", Some("  ")),
+            Some(DownloadPin::Etag("etag"))
+        );
+        assert_eq!(download_pin("", None), None);
+    }
+
+    #[test]
+    fn download_pin_exposes_only_an_immutable_version() {
+        let version =
+            |etag, version_id| download_pin(etag, version_id).and_then(|pin| pin.version());
+        assert_eq!(version("etag", Some("v1")), Some("v1"));
+        assert_eq!(version("etag", Some("null")), None);
+        assert_eq!(version("etag", None), None);
+        assert_eq!(version("", None), None);
+    }
+
+    #[tokio::test]
+    async fn stalled_body_chunk_read_times_out_as_retryable_stalled_error() {
+        struct StalledReader;
+        impl tokio::io::AsyncRead for StalledReader {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Pending
+            }
+        }
+        let mut reader = StalledReader;
+        let mut buf = [0u8; 64];
+        let cancel: CancelToken = Arc::new(CancelFlag::default());
+        let err = read_response_chunk_bounded(
+            &mut reader,
+            &mut buf,
+            &cancel,
+            "Failed to read body",
+            Duration::from_millis(20),
+        )
+        .await
+        .expect_err("a stalled body reader must fail closed with stalled error");
+        assert!(err.contains("stalled"), "{err}");
     }
 }

@@ -2,7 +2,7 @@
 
 use super::*;
 
-pub(super) fn normalize_attempt(attempt: Option<u32>) -> u32 {
+pub(crate) fn normalize_attempt(attempt: Option<u32>) -> u32 {
     attempt.unwrap_or(1).max(1)
 }
 
@@ -99,7 +99,7 @@ pub(super) fn clamp_concurrency_for_budget(
     requested.clamp(1, cap)
 }
 
-pub(super) fn clamp_bandwidth_limit_bps(value: Option<u32>) -> u64 {
+pub(crate) fn clamp_bandwidth_limit_bps(value: Option<u32>) -> u64 {
     let mbps = value.unwrap_or(0);
     if mbps == 0 {
         return 0;
@@ -116,7 +116,7 @@ pub(super) struct TransferErrorEnvelope {
     pub(super) message: String,
 }
 
-pub(super) fn encode_transfer_error(
+pub(crate) fn encode_transfer_error(
     code: &str,
     retryable: bool,
     http_status: Option<u16>,
@@ -162,14 +162,14 @@ pub(super) fn choose_upload_part_size_bytes(
     Ok(part_size as usize)
 }
 
-pub(super) fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
 }
 
-pub(super) fn compute_speed_eta(
+pub(crate) fn compute_speed_eta(
     bytes_sent: u64,
     total_bytes: u64,
     started_at: Instant,
@@ -220,7 +220,7 @@ impl Drop for ProgressBaseline {
     }
 }
 
-pub(super) fn emit_transfer_progress<R: tauri::Runtime>(
+pub(crate) fn emit_transfer_progress<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     event: &str,
     transfer_id: u32,
@@ -395,13 +395,6 @@ pub(super) async fn sha256_opened_file(
     Ok(hasher.finalize().to_vec())
 }
 
-pub(super) async fn sha256_file(path: &Path, cancel: &CancelToken) -> Result<Vec<u8>, String> {
-    let mut file = tokio::fs::File::open(path)
-        .await
-        .map_err(|e| format!("Failed to open file for checksum: {}", e))?;
-    sha256_opened_file(&mut file, cancel).await
-}
-
 pub(super) fn expected_checksum_from_head(
     head: &aws_sdk_s3::operation::head_object::HeadObjectOutput,
 ) -> Option<ExpectedChecksum> {
@@ -450,11 +443,7 @@ pub(super) async fn expected_download_checksum(
         .filter(|value| !value.is_empty())
     {
         request = request.if_match(etag);
-    } else if let Some(version_id) = initial_head
-        .version_id()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
+    } else if let Some(version_id) = immutable_version_id(initial_head.version_id()) {
         // Version-pinned provider without an ETag (M6): read the checksum for
         // the same immutable generation instead of an unpinned current object.
         request = request.version_id(version_id);
@@ -485,15 +474,13 @@ pub(super) async fn expected_download_checksum(
     })
 }
 
-pub(super) async fn verify_file_checksum(
-    path: &Path,
+pub(super) fn verify_sha256_digest(
+    digest: &[u8],
     expected: &ExpectedChecksum,
-    cancel: &CancelToken,
 ) -> Result<(), String> {
-    let digest = sha256_file(path, cancel).await?;
     match expected {
         ExpectedChecksum::Hex(hex) => {
-            let actual = digest_to_hex(&digest);
+            let actual = digest_to_hex(digest);
             if actual != *hex {
                 return Err(encode_transfer_error(
                     "checksum_mismatch",
@@ -508,7 +495,7 @@ pub(super) async fn verify_file_checksum(
             Ok(())
         }
         ExpectedChecksum::Base64(b64) => {
-            let actual = digest_to_base64(&digest);
+            let actual = digest_to_base64(digest);
             if actual != *b64 {
                 return Err(encode_transfer_error(
                     "checksum_mismatch",

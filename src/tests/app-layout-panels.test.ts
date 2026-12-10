@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 function rect(width: number): DOMRect {
   return {
@@ -255,5 +255,222 @@ describe("desktop panel width preferences", () => {
     expect(
       document.documentElement.style.getPropertyValue("--inspector-width"),
     ).toBe("296px");
+  });
+
+  describe("when layout storage throws", () => {
+    let spies: Array<{ mockRestore: () => void }> = [];
+
+    beforeEach(() => {
+      // Earlier tests leave fitted widths on <html>; start from the defaults.
+      document.documentElement.style.removeProperty("--sidebar-width");
+      document.documentElement.style.removeProperty("--inspector-width");
+      // Disabled storage and quota errors both surface as thrown exceptions.
+      const denied = (): never => {
+        throw new Error("denied");
+      };
+      spies = [
+        vi.spyOn(Storage.prototype, "getItem").mockImplementation(denied),
+        vi.spyOn(Storage.prototype, "setItem").mockImplementation(denied),
+        vi.spyOn(Storage.prototype, "removeItem").mockImplementation(denied),
+      ];
+    });
+
+    afterEach(() => {
+      for (const spy of spies) spy.mockRestore();
+    });
+
+    it("finishes layout setup on default widths without throwing", async () => {
+      const layout = await import("../app-layout.ts");
+
+      expect(() => {
+        layout.wireLayoutControls();
+        layout.wireInspectorControls();
+        document.getElementById("inspector-panel")!.removeAttribute("hidden");
+        document.getElementById("inspector-resizer")!.removeAttribute("hidden");
+        layout.syncPanelWidths();
+      }).not.toThrow();
+
+      expect(
+        document.documentElement.style.getPropertyValue("--sidebar-width"),
+      ).toBe("240px");
+      expect(
+        document.documentElement.style.getPropertyValue("--inspector-width"),
+      ).toBe("360px");
+    });
+
+    it("keeps keyboard resizing and double-click reset working without throwing", async () => {
+      const errors: ErrorEvent[] = [];
+      const onError = (event: ErrorEvent) => errors.push(event);
+      window.addEventListener("error", onError);
+      try {
+        const layout = await import("../app-layout.ts");
+        layout.wireLayoutControls();
+        layout.wireInspectorControls();
+        document.getElementById("inspector-panel")!.removeAttribute("hidden");
+        document.getElementById("inspector-resizer")!.removeAttribute("hidden");
+        layout.syncPanelWidths();
+
+        const sidebarResizer = document.getElementById("sidebar-resizer")!;
+        const inspectorResizer = document.getElementById("inspector-resizer")!;
+
+        // Each ArrowLeft step is 16px. Both writes to storage are denied.
+        sidebarResizer.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "ArrowLeft",
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+        expect(
+          document.documentElement.style.getPropertyValue("--sidebar-width"),
+        ).toBe("224px");
+
+        inspectorResizer.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "ArrowLeft",
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+        expect(
+          document.documentElement.style.getPropertyValue("--inspector-width"),
+        ).toBe("376px");
+
+        // Double-click reset removes the stored width, which is denied too.
+        sidebarResizer.dispatchEvent(
+          new MouseEvent("dblclick", { bubbles: true, cancelable: true }),
+        );
+        expect(
+          document.documentElement.style.getPropertyValue("--sidebar-width"),
+        ).toBe("240px");
+        expect(errors).toEqual([]);
+      } finally {
+        window.removeEventListener("error", onError);
+      }
+    });
+  });
+});
+
+// jsdom has no `inert` support, so the fixture gives each page element a
+// writable property. The module under test then sets and reads it as it would
+// in the webview.
+function withInertProperty(root: Element): void {
+  for (const element of [root, ...Array.from(root.querySelectorAll("*"))]) {
+    Object.defineProperty(element, "inert", {
+      configurable: true,
+      writable: true,
+      value: false,
+    });
+  }
+}
+
+describe("lock view in the modal layer (H-10)", () => {
+  beforeEach(() => {
+    vi.resetModules();
+    document.body.innerHTML = `
+      <div id="app">
+        <header>
+          <button id="header-action">Settings</button>
+          <div id="titlebar-win-controls">
+            <button id="titlebar-close">Close</button>
+          </div>
+        </header>
+        <div id="main-layout">
+          <button id="page-control">Open</button>
+        </div>
+      </div>
+      <div id="lock-view" role="dialog" aria-modal="true" hidden>
+        <button id="lock-unlock">Unlock</button>
+      </div>
+    `;
+    withInertProperty(document.body);
+  });
+
+  afterEach(async () => {
+    const layout = await import("../app-layout.ts");
+    layout.disposeModalLayerObserver();
+  });
+
+  async function flushObservers(): Promise<void> {
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  }
+
+  it("makes the lock view the active modal and inerts the page behind it", async () => {
+    const layout = await import("../app-layout.ts");
+    layout.initModalLayerObserver();
+    const app = document.getElementById("app")!;
+    const lockView = document.getElementById("lock-view")!;
+    const opener = document.getElementById("page-control")!;
+    opener.focus();
+
+    expect(layout.getActiveModalOverlay()).toBeNull();
+    lockView.hidden = false;
+    await flushObservers();
+
+    expect(layout.getActiveModalOverlay()).toBe(lockView);
+    expect(document.body.classList.contains("modal-open")).toBe(true);
+    expect((app as HTMLElement & { inert: boolean }).inert).toBe(false);
+    expect(
+      (
+        document.getElementById("main-layout") as HTMLElement & {
+          inert: boolean;
+        }
+      ).inert,
+    ).toBe(true);
+    expect(
+      (
+        document.getElementById("header-action") as HTMLElement & {
+          inert: boolean;
+        }
+      ).inert,
+    ).toBe(true);
+    // The window caption buttons stay operable above the lock view.
+    expect(
+      (
+        document.getElementById("titlebar-close") as HTMLElement & {
+          inert: boolean;
+        }
+      ).inert,
+    ).toBe(false);
+    // Focus moves into the lock view (jsdom has no layout, so the overlay
+    // itself takes it rather than the button).
+    expect(lockView.contains(document.activeElement)).toBe(true);
+
+    lockView.hidden = true;
+    await flushObservers();
+
+    expect(layout.getActiveModalOverlay()).toBeNull();
+    expect(document.body.classList.contains("modal-open")).toBe(false);
+    expect(
+      (
+        document.getElementById("main-layout") as HTMLElement & {
+          inert: boolean;
+        }
+      ).inert,
+    ).toBe(false);
+    expect(document.activeElement).toBe(opener);
+  });
+
+  it("sets initial nav-back and nav-forward shortcut tooltips for macOS and non-macOS", async () => {
+    const navBack = document.createElement("button");
+    navBack.id = "nav-back";
+    navBack.title = "Back (Alt+Left)";
+    const navForward = document.createElement("button");
+    navForward.id = "nav-forward";
+    navForward.title = "Forward (Alt+Right)";
+    document.body.append(navBack, navForward);
+
+    const { state } = await import("../state.ts");
+    const layout = await import("../app-layout.ts");
+
+    state.platformName = "macos";
+    layout.updateShortcutChips();
+    expect(navBack.title).toBe("Back (\u2325\u2190)");
+    expect(navForward.title).toBe("Forward (\u2325\u2192)");
+
+    state.platformName = "windows";
+    layout.updateShortcutChips();
+    expect(navBack.title).toBe("Back (Alt+Left)");
+    expect(navForward.title).toBe("Forward (Alt+Right)");
   });
 });

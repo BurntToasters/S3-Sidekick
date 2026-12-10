@@ -2,18 +2,22 @@
 
 use super::*;
 
+/// Idle limit on each preview body read chunk so a stalled server cannot hold
+/// a preview slot indefinitely.
+const PREVIEW_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Largest text body the preview reads. Text keeps this prefix with a size
 /// hint; the rest of the object is never pulled for a preview.
-const MAX_PREVIEW: i64 = 1_048_576;
+pub(crate) const MAX_PREVIEW: i64 = 1_048_576;
 
 /// Largest image body the preview reads. A partial image cannot be drawn, so
 /// images above this are refused instead of truncated.
-const MAX_IMAGE_PREVIEW: i64 = 16_777_216;
+pub(crate) const MAX_IMAGE_PREVIEW: i64 = 16_777_216;
 
 /// What the preview does once HEAD has named the content type and size.
 /// Only `Read` fetches the body; the other plans answer from HEAD alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PreviewPlan {
+pub(crate) enum PreviewPlan {
     Read,
     TooLarge,
     Unsupported,
@@ -28,7 +32,7 @@ fn preview_media_type(content_type: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn is_previewable_image_type(content_type: &str) -> bool {
+pub(crate) fn is_previewable_image_type(content_type: &str) -> bool {
     matches!(
         preview_media_type(content_type).as_str(),
         "image/png"
@@ -44,7 +48,7 @@ fn is_previewable_image_type(content_type: &str) -> bool {
 
 /// The read cap for a previewable type: the image cap for images, the text
 /// cap for text, and `None` when the type is not previewable at all.
-fn preview_read_cap(content_type: &str) -> Option<i64> {
+pub(crate) fn preview_read_cap(content_type: &str) -> Option<i64> {
     if is_previewable_image_type(content_type) {
         Some(MAX_IMAGE_PREVIEW)
     } else if is_text_content_type(content_type) {
@@ -56,7 +60,7 @@ fn preview_read_cap(content_type: &str) -> Option<i64> {
 
 /// How a readable body is cut to its cap. Text is truncated to its prefix;
 /// images are never truncated, so they have no truncation cap.
-fn preview_truncation_cap(content_type: &str) -> Option<i64> {
+pub(crate) fn preview_truncation_cap(content_type: &str) -> Option<i64> {
     if is_previewable_image_type(content_type) {
         None
     } else if is_text_content_type(content_type) {
@@ -66,7 +70,7 @@ fn preview_truncation_cap(content_type: &str) -> Option<i64> {
     }
 }
 
-fn plan_preview(content_type: &str, total_size: i64) -> PreviewPlan {
+pub(crate) fn plan_preview(content_type: &str, total_size: i64) -> PreviewPlan {
     match preview_read_cap(content_type) {
         None => PreviewPlan::Unsupported,
         // Images must arrive whole: anything above the image cap is refused
@@ -107,7 +111,12 @@ pub(super) async fn preview_object_inner(
         _ = cancel.cancelled() => return Err(cancelled_error()),
         result = head_request => result,
     }
-    .map_err(|e| format!("Failed to get object info: {}", e))?;
+    .map_err(|e| {
+        format!(
+            "Failed to get object info: {}",
+            redact_sensitive(&e.to_string())
+        )
+    })?;
 
     let total_size = head.content_length().unwrap_or(0);
     let content_type = head
@@ -129,11 +138,7 @@ pub(super) async fn preview_object_inner(
     // the image cap and must arrive whole.
     let is_image = is_previewable_image_type(&content_type);
     let head_truncated = !is_image && total_size > MAX_PREVIEW;
-    let version_id = head
-        .version_id()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string);
+    let version_id = immutable_version_id(head.version_id()).map(str::to_string);
     let etag = head
         .e_tag()
         .map(str::trim)
@@ -162,7 +167,12 @@ pub(super) async fn preview_object_inner(
         _ = cancel.cancelled() => return Err(cancelled_error()),
         result = request => result,
     }
-    .map_err(|e| format!("Failed to download preview: {}", e))?;
+    .map_err(|e| {
+        format!(
+            "Failed to download preview: {}",
+            redact_sensitive(&e.to_string())
+        )
+    })?;
 
     if head_truncated {
         ensure_range_honoured(
@@ -195,18 +205,30 @@ pub(super) async fn preview_object_inner(
 
 /// A preview body after the per-type read policy has been applied.
 #[derive(Debug, PartialEq, Eq)]
-struct PreviewBody {
-    bytes: Vec<u8>,
-    truncated: bool,
+pub(crate) struct PreviewBody {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) truncated: bool,
 }
 
 /// Streams a preview body from `reader` up to the type's read cap, reading one
 /// byte past it so an exact fit is distinguishable from an overflow. Text
 /// overflow is cut to its prefix; an image overflow is refused, never cut.
-async fn read_preview_body<R>(
+pub(crate) async fn read_preview_body<R>(
     reader: &mut R,
     content_type: &str,
     cancel: &CancelFlag,
+) -> Result<PreviewBody, String>
+where
+    R: tokio::io::AsyncRead + Unpin + Send,
+{
+    read_preview_body_with_timeout(reader, content_type, cancel, PREVIEW_BODY_IDLE_TIMEOUT).await
+}
+
+async fn read_preview_body_with_timeout<R>(
+    reader: &mut R,
+    content_type: &str,
+    cancel: &CancelFlag,
+    idle_timeout: Duration,
 ) -> Result<PreviewBody, String>
 where
     R: tokio::io::AsyncRead + Unpin + Send,
@@ -218,12 +240,17 @@ where
     let mut raw_bytes = Vec::new();
     let mut buffer = vec![0u8; 64 * 1024];
     while raw_bytes.len() <= cap {
-        let read = reader.read(&mut buffer);
         let count = tokio::select! {
             _ = cancel.cancelled() => return Err(cancelled_error()),
-            result = read => result,
-        }
-        .map_err(|e| format!("Failed to read preview body: {}", e))?;
+            result = tokio::time::timeout(idle_timeout, reader.read(&mut buffer)) => match result {
+                Ok(read_result) => read_result
+                    .map_err(|e| format!("Failed to read preview body: {}", e))?,
+                Err(_) => return Err(format!(
+                    "Preview timed out: no data received for {} seconds.",
+                    idle_timeout.as_secs()
+                )),
+            },
+        };
         if count == 0 {
             break;
         }
@@ -469,5 +496,18 @@ mod tests {
             .await
             .expect_err("a failed body read must not return bytes");
         assert!(err.contains("Failed to read preview body"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn stalled_preview_body_times_out_without_hanging() {
+        let err = read_preview_body_with_timeout(
+            &mut PendingReader,
+            "text/plain",
+            &CancelFlag::default(),
+            Duration::from_millis(20),
+        )
+        .await
+        .expect_err("a stalled preview reader must time out");
+        assert!(err.contains("Preview timed out"), "{err}");
     }
 }

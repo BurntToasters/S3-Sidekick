@@ -455,7 +455,6 @@ export function showSetupWizard(): Promise<SetupResult | null> {
                 encPasswordError,
                 "Password must be at least 12 characters.",
               );
-              showEncError("Password must be at least 12 characters.");
               return;
             }
             if (pw !== confirm) {
@@ -464,7 +463,6 @@ export function showSetupWizard(): Promise<SetupResult | null> {
                 encConfirmError,
                 "Passwords do not match.",
               );
-              showEncError("Passwords do not match.");
               return;
             }
             if (vault.initialized) {
@@ -552,6 +550,14 @@ export function showSetupWizard(): Promise<SetupResult | null> {
     listen(encBack, "click", onEncBack);
     listen(encSkip, "click", () => void onEncSkip());
     listen(encNext, "click", () => void onEncNext());
+    for (const field of [encPassword, encConfirm]) {
+      listen(field, "keydown", (event) => {
+        if ((event as KeyboardEvent).key === "Enter" && !encNext.disabled) {
+          event.preventDefault();
+          void onEncNext();
+        }
+      });
+    }
     listen(updatesBack, "click", onUpdatesBack);
     listen(updatesNext, "click", onUpdatesNext);
     listen(doneBtn, "click", onDone);

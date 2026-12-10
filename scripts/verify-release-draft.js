@@ -23,6 +23,7 @@ const {
   assertNoMisnamedVersionDrafts,
   isExpectedRelease,
 } = require("./release-draft-metadata.cjs");
+const { assertStableReleaseOverridesAllowed } = require("./release-policy.cjs");
 const { releaseTargetMatchesCommit } = require("./release-draft-target.cjs");
 const {
   verifyReleaseAssetIntegrity,
@@ -127,13 +128,31 @@ export function assertDraftReleaseShape({
   ) {
     throw new Error(`Release ${tag} does not target HEAD ${headCommit}.`);
   }
-  const present = new Set(assetNames);
-  const missing = requiredDraftAssetNames().filter(
-    (name) => !present.has(name),
-  );
+  const required = requiredDraftAssetNames();
+  const requiredSet = new Set(required);
+  const duplicates = [];
+  const present = new Set();
+  for (const name of assetNames) {
+    if (present.has(name) && !duplicates.includes(name)) {
+      duplicates.push(name);
+    }
+    present.add(name);
+  }
+  if (duplicates.length > 0) {
+    throw new Error(
+      `Draft ${tag} contains duplicate assets: ${duplicates.join(", ")}.`,
+    );
+  }
+  const missing = required.filter((name) => !present.has(name));
   if (missing.length > 0) {
     throw new Error(
       `Draft ${tag} is missing required assets: ${missing.join(", ")}.`,
+    );
+  }
+  const unexpected = assetNames.filter((name) => !requiredSet.has(name));
+  if (unexpected.length > 0) {
+    throw new Error(
+      `Draft ${tag} contains unexpected assets: ${unexpected.join(", ")}.`,
     );
   }
   return true;
@@ -291,7 +310,7 @@ async function verifyUpdaterArtifacts(release, assets, manifests) {
           `Draft asset ${name}.sig does not match updater signature in its manifest.`,
         );
       }
-      verifyUpdaterSignature(artifactPath, signaturePath);
+      verifyUpdaterSignature(artifactPath, signaturePath, VERSION);
     }
   } finally {
     fs.rmSync(temp, { force: true, recursive: true });
@@ -346,6 +365,7 @@ function writeVerificationReceipt(receiptPath, release, assets, fingerprint) {
 async function main() {
   assertProductionSignatureEnvironment(process.env);
   assertNoSignatureSkips(process.env);
+  assertStableReleaseOverridesAllowed(process.env, VERSION);
   assertGitHubCliAuthenticated();
   const release = loadDraft();
   const assets = [];

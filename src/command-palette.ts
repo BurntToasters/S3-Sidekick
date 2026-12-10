@@ -159,7 +159,7 @@ export function closePalette(): void {
   if (overlay) overlay.hidden = true;
   if (input) {
     input.setAttribute("aria-expanded", "false");
-    input.setAttribute("aria-activedescendant", "");
+    input.removeAttribute("aria-activedescendant");
   }
   const restore = previouslyFocused;
   previouslyFocused = null;
@@ -307,8 +307,15 @@ function updateActiveOption(): void {
     }
   }
   if (input) {
-    const id = filtered[activeIndex] ? `palette-option-${activeIndex}` : "";
-    input.setAttribute("aria-activedescendant", id);
+    // Advertise an option id only while an option is actually active.
+    if (filtered[activeIndex]) {
+      input.setAttribute(
+        "aria-activedescendant",
+        `palette-option-${activeIndex}`,
+      );
+    } else {
+      input.removeAttribute("aria-activedescendant");
+    }
   }
   scrollActiveIntoView();
 }

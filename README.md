@@ -1,8 +1,8 @@
 # S3-Sidekick
 
-S3 Sidekick is your buddy for quick GUI S3-compatible storage management! I made this app because I couldn't find any S3 GUI clients for Linux that I preferred so I decided to make my own!
+S3 Sidekick is your buddy for quick GUI S3-compatible storage and SFTP management! I made this app because I couldn't find any S3 GUI clients for Linux that I preferred so I decided to make my own!
 
-> **Package version in this checkout: 0.12.0.** See [GitHub Releases](https://github.com/BurntToasters/S3-Sidekick/releases) for currently available installers and release status, and [CHANGELOG.md](CHANGELOG.md) for the changes in this checkout.
+> **Package version in this checkout: 0.13.0.** See [GitHub Releases](https://github.com/BurntToasters/S3-Sidekick/releases) for currently available installers and release status, and [CHANGELOG.md](CHANGELOG.md) for the changes in this checkout.
 
 ## ⬇️ Downloads
 
@@ -16,9 +16,15 @@ Download the installers for Windows, macOS, and Linux from [GitHub Releases](htt
 
 See [architecture and security notes](docs/ARCHITECTURE.md), [release runbook](docs/RELEASE.md), [settings glossary](docs/SETTINGS_GLOSSARY.md), and [support channels](docs/SUPPORT.md).
 
+## Features
+
+S3 Sidekick browses S3-compatible storage and SFTP servers.
+
+- **SFTP:** connect with a password, a private key, or keyboard-interactive sign-in. Browse, upload, download with resume, rename and move, delete, and preview files. The limits, such as RSA keys and host-key handling, are listed under **Settings > Security > SFTP**.
+
 ## Quickstart (development)
 
-Requirements: Node 24+ (26.13.0 is the tested CI line), the Rust version
+Requirements: Node `^24.22.1` or `>=26.13.0` (26.13.0 is the tested CI line), the Rust version
 pinned in `rust-toolchain.toml`, and the platform Tauri prerequisites. On
 Linux, `npm run setup:linux` installs the GTK/WebKit and Flatpak toolchain.
 

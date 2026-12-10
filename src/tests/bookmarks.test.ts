@@ -406,7 +406,70 @@ describe("bookmark import/export/list rendering", () => {
       () => {},
       () => {},
     );
-    expect(emptyList.textContent).toContain("No bookmarks saved");
+    expect(emptyList.textContent).toContain("No saved connections");
+  });
+
+  it("makes each Settings row a real button for activation, not an ARIA button", async () => {
+    standardMock([alphaBookmark]);
+    const bookmarks = await loadBookmarksModule();
+    await bookmarks.loadBookmarks();
+
+    const list = document.createElement("ul");
+    const onSelect = vi.fn();
+    bookmarks.renderBookmarkList(list, onSelect, vi.fn());
+
+    const row = list.querySelector(".bookmark-item") as HTMLLIElement;
+    expect(row.getAttribute("role")).toBeNull();
+    expect(row.getAttribute("tabindex")).toBeNull();
+    const select = row.querySelector(
+      "button.bookmark-item__select",
+    ) as HTMLButtonElement;
+    expect(select).not.toBeNull();
+    expect(select.getAttribute("type")).toBe("button");
+    // Button and text layout lives in the stylesheet, not in inline styles.
+    expect(select.getAttribute("style")).toBeNull();
+    expect(row.querySelector("[style]")).toBeNull();
+
+    select.click();
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    expect(onSelect).toHaveBeenCalledWith(alphaBookmark);
+  });
+
+  it("Escape on an open row menu closes only that menu", async () => {
+    standardMock([alphaBookmark]);
+    const bookmarks = await loadBookmarksModule();
+    await bookmarks.loadBookmarks();
+
+    const list = document.createElement("ul");
+    document.body.appendChild(list);
+    const onDocumentKeydown = vi.fn();
+    document.addEventListener("keydown", onDocumentKeydown);
+    try {
+      bookmarks.renderBookmarkList(list, vi.fn(), vi.fn(), {
+        layout: "connection",
+        onRename: vi.fn(),
+      });
+      const menuButton = list.querySelector(
+        ".bookmark__menu",
+      ) as HTMLButtonElement;
+      const menu = list.querySelector(".bookmark-row-menu") as HTMLElement;
+      menuButton.click();
+      expect(menu.hidden).toBe(false);
+
+      const escape = new KeyboardEvent("keydown", {
+        key: "Escape",
+        bubbles: true,
+        cancelable: true,
+      });
+      menuButton.dispatchEvent(escape);
+
+      expect(menu.hidden).toBe(true);
+      expect(escape.defaultPrevented).toBe(true);
+      expect(onDocumentKeydown).not.toHaveBeenCalled();
+    } finally {
+      document.removeEventListener("keydown", onDocumentKeydown);
+      list.remove();
+    }
   });
 
   it("ignores removeBookmark for a bookmark that is not saved", async () => {
@@ -770,5 +833,311 @@ describe("updateBookmark identity and validation", () => {
 
     expect(bookmarks.getBookmarks()).toEqual([alphaBookmark, betaBookmark]);
     expect(commandCalls("save_bookmarks")).toHaveLength(0);
+  });
+});
+
+const sftpBookmark = {
+  name: "files",
+  endpoint: "sftp://example.com:22",
+  region: "",
+  access_key: "alice",
+  secret_key: "pw",
+  protocol: "sftp",
+  sftp: {
+    auth: "key",
+    private_key: "PRIVATE-KEY-TEXT",
+    host_key: "ssh-ed25519 AAAAC3",
+  },
+};
+
+describe("SFTP bookmark shape", () => {
+  it("loads SFTP bookmarks alongside S3 bookmarks", async () => {
+    standardMock([alphaBookmark, sftpBookmark]);
+    const bookmarks = await loadBookmarksModule();
+    await bookmarks.loadBookmarks();
+
+    expect(bookmarks.getBookmarkLoadError()).toBeNull();
+    expect(bookmarks.getBookmarks()).toEqual([alphaBookmark, sftpBookmark]);
+  });
+
+  it("drops entries whose protocol or SFTP settings do not match their shape", async () => {
+    const invalid: unknown[] = [
+      { ...alphaBookmark, protocol: "ftp" },
+      { ...alphaBookmark, protocol: "s3" },
+      { ...alphaBookmark, protocol: "SFTP" },
+      { ...alphaBookmark, sftp: { auth: "password" } },
+      { ...alphaBookmark, endpoint: "sftp://example.com:22" },
+      { ...sftpBookmark, sftp: undefined },
+      { ...sftpBookmark, endpoint: "https://example.com" },
+      { ...sftpBookmark, endpoint: "sftp://example.com" },
+      { ...sftpBookmark, sftp: { auth: "agent" } },
+      { ...sftpBookmark, sftp: { auth: "password", private_key: 5 } },
+      {
+        ...sftpBookmark,
+        sftp: { auth: "key", private_key: "x".repeat(16385) },
+      },
+      {
+        ...sftpBookmark,
+        sftp: { auth: "key", host_key: "x".repeat(8193) },
+      },
+    ];
+    standardMock([alphaBookmark, ...invalid]);
+    const bookmarks = await loadBookmarksModule();
+    await bookmarks.loadBookmarks();
+
+    expect(bookmarks.getBookmarks()).toEqual([alphaBookmark]);
+  });
+
+  it("accepts key material at the stored length limits", async () => {
+    const boundary = {
+      ...sftpBookmark,
+      sftp: {
+        auth: "key",
+        private_key: "x".repeat(16384),
+        host_key: "y".repeat(8192),
+      },
+    };
+    standardMock([boundary]);
+    const bookmarks = await loadBookmarksModule();
+    await bookmarks.loadBookmarks();
+
+    expect(bookmarks.getBookmarks()).toEqual([boundary]);
+  });
+
+  it("exports SFTP bookmarks without the password or private key", async () => {
+    standardMock([sftpBookmark]);
+    const bookmarks = await loadBookmarksModule();
+    await bookmarks.loadBookmarks();
+
+    const redacted = bookmarks.exportBookmarksJson();
+    expect(redacted).not.toContain("PRIVATE-KEY-TEXT");
+    expect(redacted).not.toContain('"pw"');
+    expect(JSON.parse(redacted)).toEqual([
+      {
+        name: "files",
+        endpoint: "sftp://example.com:22",
+        region: "",
+        access_key: "alice",
+        secret_key: "",
+        protocol: "sftp",
+        sftp: { auth: "key", host_key: "ssh-ed25519 AAAAC3" },
+      },
+    ]);
+  });
+
+  it("exports the private key only when secrets are included", async () => {
+    standardMock([sftpBookmark]);
+    const bookmarks = await loadBookmarksModule();
+    await bookmarks.loadBookmarks();
+
+    expect(JSON.parse(bookmarks.exportBookmarksJson(true))).toEqual([
+      sftpBookmark,
+    ]);
+  });
+
+  it("imports SFTP bookmarks through the same validator", async () => {
+    standardMock([]);
+    const bookmarks = await loadBookmarksModule();
+    await bookmarks.loadBookmarks();
+    const redacted = { ...sftpBookmark, secret_key: "" };
+
+    await expect(
+      bookmarks.importBookmarksJson(
+        JSON.stringify([
+          redacted,
+          { ...sftpBookmark, name: "bad", sftp: { auth: "agent" } },
+        ]),
+      ),
+    ).resolves.toEqual({ imported: 1, skipped: 1, duplicates: 0, invalid: 1 });
+    expect(bookmarks.getBookmarks()).toEqual([redacted]);
+  });
+
+  it("names SFTP endpoints with the SFTP provider label", async () => {
+    const bookmarks = await loadBookmarksModule();
+
+    expect(
+      bookmarks.deriveProviderLabelFromEndpoint("sftp://example.com:22"),
+    ).toBe("SFTP");
+    expect(
+      bookmarks.deriveProviderLabelFromEndpoint("SFTP://example.com:22"),
+    ).toBe("SFTP");
+    expect(
+      bookmarks.deriveProviderLabelFromEndpoint("https://s3.amazonaws.com"),
+    ).toBe("AWS");
+  });
+
+  it("renders SFTP bookmarks in the connection layout with an SFTP badge", async () => {
+    standardMock([sftpBookmark]);
+    const bookmarks = await loadBookmarksModule();
+    await bookmarks.loadBookmarks();
+
+    const list = document.createElement("ul");
+    bookmarks.renderBookmarkList(
+      list,
+      () => {},
+      () => {},
+      { layout: "connection" },
+    );
+    expect(list.querySelector(".bookmark__provider")?.textContent).toBe("SFTP");
+  });
+});
+
+describe("SFTP host key edits", () => {
+  const sftpIdentity = {
+    endpoint: "sftp://example.com:22",
+    access_key: "alice",
+  };
+
+  it("sets and clears the pinned host key without touching other SFTP settings", async () => {
+    standardMock([sftpBookmark]);
+    const bookmarks = await loadBookmarksModule();
+    await bookmarks.loadBookmarks();
+
+    await expect(
+      bookmarks.updateBookmark(sftpIdentity, {
+        sftp: { host_key: "ssh-ed25519 NEWKEY" },
+      }),
+    ).resolves.toBe(true);
+    expect(bookmarks.getBookmarks()[0].sftp).toEqual({
+      auth: "key",
+      private_key: "PRIVATE-KEY-TEXT",
+      host_key: "ssh-ed25519 NEWKEY",
+    });
+
+    await expect(
+      bookmarks.updateBookmark(sftpIdentity, { sftp: { host_key: null } }),
+    ).resolves.toBe(true);
+    expect(bookmarks.getBookmarks()[0].sftp).toEqual({
+      auth: "key",
+      private_key: "PRIVATE-KEY-TEXT",
+    });
+    const saves = commandCalls("save_bookmarks");
+    const persisted = JSON.parse(
+      (saves.at(-1)![1] as { json: string }).json,
+    ) as Array<{ sftp?: Record<string, unknown> }>;
+    expect(persisted[0].sftp).toEqual({
+      auth: "key",
+      private_key: "PRIVATE-KEY-TEXT",
+    });
+  });
+
+  it("refuses a host key change on a bookmark that is not SFTP", async () => {
+    standardMock([alphaBookmark]);
+    const bookmarks = await loadBookmarksModule();
+    await bookmarks.loadBookmarks();
+    mockInvoke.mockClear();
+
+    await expect(
+      bookmarks.updateBookmark(
+        {
+          endpoint: alphaBookmark.endpoint,
+          access_key: alphaBookmark.access_key,
+        },
+        { sftp: { host_key: "ssh-ed25519 NEWKEY" } },
+      ),
+    ).rejects.toThrow("Only SFTP connections have a host key.");
+    expect(bookmarks.getBookmarks()).toEqual([alphaBookmark]);
+    expect(commandCalls("save_bookmarks")).toHaveLength(0);
+  });
+
+  it("refuses an oversized host key and persists nothing", async () => {
+    standardMock([sftpBookmark]);
+    const bookmarks = await loadBookmarksModule();
+    await bookmarks.loadBookmarks();
+    mockInvoke.mockClear();
+
+    await expect(
+      bookmarks.updateBookmark(sftpIdentity, {
+        sftp: { host_key: "k".repeat(8193) },
+      }),
+    ).rejects.toThrow("Those details are not valid");
+    expect(bookmarks.getBookmarks()).toEqual([sftpBookmark]);
+    expect(commandCalls("save_bookmarks")).toHaveLength(0);
+  });
+});
+
+describe("SFTP auth, key, and secret patches", () => {
+  const sftpIdentity = {
+    endpoint: "sftp://example.com:22",
+    access_key: "alice",
+  };
+
+  it("changes the auth method, the private key, and the secret together", async () => {
+    standardMock([sftpBookmark]);
+    const bookmarks = await loadBookmarksModule();
+    await bookmarks.loadBookmarks();
+
+    await expect(
+      bookmarks.updateBookmark(sftpIdentity, {
+        secret_key: "new-password",
+        sftp: { auth: "password", private_key: null },
+      }),
+    ).resolves.toBe(true);
+
+    const row = bookmarks.getBookmarks()[0];
+    expect(row.secret_key).toBe("new-password");
+    expect(row.sftp).toEqual({
+      auth: "password",
+      host_key: "ssh-ed25519 AAAAC3",
+    });
+    const saves = commandCalls("save_bookmarks");
+    const persisted = JSON.parse(
+      (saves.at(-1)![1] as { json: string }).json,
+    ) as Array<{ secret_key: string; sftp: Record<string, unknown> }>;
+    expect(persisted[0].secret_key).toBe("new-password");
+    expect(persisted[0].sftp).toEqual({
+      auth: "password",
+      host_key: "ssh-ed25519 AAAAC3",
+    });
+  });
+
+  it("replaces the private key without touching the auth method", async () => {
+    standardMock([sftpBookmark]);
+    const bookmarks = await loadBookmarksModule();
+    await bookmarks.loadBookmarks();
+
+    await expect(
+      bookmarks.updateBookmark(sftpIdentity, {
+        sftp: { private_key: "NEW-KEY-TEXT" },
+      }),
+    ).resolves.toBe(true);
+    expect(bookmarks.getBookmarks()[0].sftp).toEqual({
+      auth: "key",
+      private_key: "NEW-KEY-TEXT",
+      host_key: "ssh-ed25519 AAAAC3",
+    });
+  });
+});
+
+describe("saved-connection row clicks while the form is busy", () => {
+  it("connect buttons and rows do nothing while busy, and work once idle", async () => {
+    standardMock([alphaBookmark]);
+    const bookmarks = await loadBookmarksModule();
+    await bookmarks.loadBookmarks();
+    let busy = true;
+
+    const connectionList = document.createElement("ul");
+    const onSelect = vi.fn();
+    bookmarks.renderBookmarkList(connectionList, onSelect, () => {}, {
+      layout: "connection",
+      isBusy: () => busy,
+    });
+    (
+      connectionList.querySelector("[data-connect]") as HTMLButtonElement
+    ).click();
+    expect(onSelect).not.toHaveBeenCalled();
+
+    const defaultList = document.createElement("ul");
+    bookmarks.renderBookmarkList(defaultList, onSelect, () => {}, {
+      isBusy: () => busy,
+    });
+    (defaultList.querySelector(".bookmark-item") as HTMLLIElement).click();
+    expect(onSelect).not.toHaveBeenCalled();
+
+    busy = false;
+    (
+      connectionList.querySelector("[data-connect]") as HTMLButtonElement
+    ).click();
+    expect(onSelect).toHaveBeenCalledWith(alphaBookmark);
   });
 });

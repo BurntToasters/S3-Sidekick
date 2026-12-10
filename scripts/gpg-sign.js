@@ -277,7 +277,56 @@ function decodeSignature(value, label) {
   return decoded;
 }
 
-function verifyUpdaterSignature(filePath, signaturePath) {
+const SEMVER_PATTERN =
+  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+[0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*)?$/;
+const TRUSTED_VERSION_FIELD = "version:";
+
+// Semver precedence key: a leading "v" is ignored and build metadata does not
+// affect precedence. Returns null for anything that is not a semver version.
+function semverPrecedenceKey(value) {
+  const text = String(value ?? "")
+    .trim()
+    .replace(/^v/, "");
+  return SEMVER_PATTERN.test(text) ? text.split("+")[0] : null;
+}
+
+// The updater plugin (requireSignedVersion) rejects an update whose Minisign
+// trusted comment does not carry the manifest version, so release gates must
+// require the same signed `version:<v>` field and fail closed on anything else.
+function assertUpdaterTrustedCommentVersion(trustedComment, expectedVersion) {
+  const expected = semverPrecedenceKey(expectedVersion);
+  if (!expected) {
+    throw new Error(
+      `Expected release version is missing or malformed: ${JSON.stringify(expectedVersion ?? "")}.`,
+    );
+  }
+  const versions = String(trustedComment)
+    .split("\t")
+    .filter((field) => field.startsWith(TRUSTED_VERSION_FIELD))
+    .map((field) => field.slice(TRUSTED_VERSION_FIELD.length));
+  if (versions.length === 0) {
+    throw new Error(
+      "Updater trusted comment has no version:<version> field; requireSignedVersion would reject it.",
+    );
+  }
+  if (versions.length > 1) {
+    throw new Error("Updater trusted comment has multiple version fields.");
+  }
+  const signed = semverPrecedenceKey(versions[0]);
+  if (!signed) {
+    throw new Error(
+      `Updater trusted comment has a malformed version: ${JSON.stringify(versions[0])}.`,
+    );
+  }
+  if (signed !== expected) {
+    throw new Error(
+      `Updater trusted comment version ${versions[0]} does not match release ${expectedVersion}.`,
+    );
+  }
+  return true;
+}
+
+function verifyUpdaterSignature(filePath, signaturePath, expectedVersion) {
   const encodedSignature = normalizeUpdaterSignature(signaturePath);
   if (!UPDATER_PUBLIC_KEY) {
     throw new Error("Updater public key is missing from tauri.conf.json.");
@@ -341,13 +390,22 @@ function verifyUpdaterSignature(filePath, signaturePath) {
       `Updater signature verification failed: ${path.basename(filePath)}`,
     );
   }
+  const trustedComment = signatureLines[2].slice("trusted comment: ".length);
   const trusted = Buffer.concat([
     signed.subarray(10),
-    Buffer.from(signatureLines[2].slice("trusted comment: ".length)),
+    Buffer.from(trustedComment),
   ]);
   if (!crypto.verify(null, trusted, publicKey, global)) {
     throw new Error(
       `Updater trusted-comment verification failed: ${path.basename(filePath)}`,
+    );
+  }
+  // Checked only after the global signature proves the comment is authentic.
+  try {
+    assertUpdaterTrustedCommentVersion(trustedComment, expectedVersion);
+  } catch (error) {
+    throw new Error(
+      `${error instanceof Error ? error.message : String(error)} (${path.basename(filePath)})`,
     );
   }
   return true;
@@ -392,7 +450,7 @@ function generateUpdaterManifests(files, outputDirectory = releaseDir) {
     const signaturePath = signatures.get(name);
     if (!signaturePath)
       throw new Error(`Missing updater signature: ${name}.sig`);
-    verifyUpdaterSignature(filePath, signaturePath);
+    verifyUpdaterSignature(filePath, signaturePath, VERSION);
     for (const channel of channels) {
       for (const target of targets) {
         const targetName = `${target.os}${channel.suffix}`;
@@ -1168,6 +1226,7 @@ export {
   artifactMatchesVersion,
   assertLinuxX64PackageSet,
   assertReleaseTargetsCommit,
+  assertUpdaterTrustedCommentVersion,
   cleanArtifactName,
   collectArtifacts,
   generateChecksums,

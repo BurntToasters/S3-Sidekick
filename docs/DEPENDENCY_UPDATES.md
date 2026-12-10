@@ -31,11 +31,33 @@ The updater's default `zip` feature supports legacy Tauri v1 updater archives an
 
 RUSTSEC-2026-0387 (timing variability in `crypto-bigint` 0.5.5) reaches the graph through `aws-sigv4`'s SigV4a signer. `aws-sigv4` 1.6.4 moves to `crypto-bigint` ^0.7.10 but requires the 2026-10-27 `aws-smithy-http` 0.64.3, `aws-smithy-runtime-api` 1.19.2, `aws-smithy-runtime-api-macros` 1.2.0, and `aws-smithy-types` 1.9.1 releases, all younger than 72 hours when selected. They were installed with one-shot `--allow-young` overrides. The override is not stored anywhere: the age filter always admits versions already in `Cargo.lock`, so a plain `npm run u` keeps them and needs no exception or cleanup.
 
-No RustSec ignore list is added. The existing informational warnings for `proc-macro-error`, `zbus_names`, `zvariant`, `zvariant_derive`, and `glib` remain visible in the audit report. These come through the upstream Linux GTK/notification stack, not solely dev dependencies. Unmaintained warnings are maintenance risks; the glib unsoundness remains unresolved upstream in the selected GTK stack. They do not currently fail the audit gate and should not be described as fixed.
+No RustSec ignore list is added. The existing informational warnings for `proc-macro-error`, `zbus_names`, `zvariant`, `zvariant_derive`, and `glib` remain visible in the audit report. These come through the upstream Linux GTK/notification stack, not solely dev dependencies. Unmaintained warnings are maintenance risks; the glib unsoundness remains unresolved upstream in the selected GTK stack. They do not currently fail the audit gate and should not be described as fixed. `chrono` 0.4.45 is reported as unmaintained under RUSTSEC-2026-0543, an informational warning of the same kind; the advisory covers all chrono versions, so a lockfile update cannot clear it, and it does not fail the audit gate.
 
 Run `npm run test:e2e:cargo-security` to resolve all target dependencies with `--locked`, confirm patched TLS and removal of zip, verify updater features/artifact configuration, and run the real RustSec scanner with no ignored advisories. This executes no dependency build scripts or procedural macros. The repeatable evidence is `test-results/cargo-security/report.json`, including the lockfile SHA-256, plus full Cargo metadata and audit JSON. CI runs this on Linux, Windows, and macOS and uploads the reports. Native builds and signed updater installation still need CI/platform validation; this security check does not certify those flows.
 
 `scripts/cargo-safe-update.mjs` and `scripts/check-cargo-update-policy.mjs` are a temporary stand-in for a minimum publish age in Cargo itself. Remove both (and restore direct `cargo update` call sites) once the supported stable Cargo ships a global minimum publish age.
+
+## December 2026 security remediation
+
+Three RustSec advisories reached the 0.13.0 graph: RUSTSEC-2026-0620 in `curve25519-dalek` 5.0.0 (the Ed25519 code under `russh`), RUSTSEC-2026-0592 in `url` 2.5.8 (S3 SDK and updater), and RUSTSEC-2026-0594 in `cookie` 0.18.2 (Tauri). The lockfile selects `curve25519-dalek` 5.1.0, `url` 2.5.9 with `form_urlencoded` 1.2.3, and `cookie` 0.18.3, each published more than 72 hours before selection.
+
+These four crates were moved with a targeted `cargo update -p`, not the full `npm run u`. By 2026-12-02 the `pin-project-lite` maintainer had yanked every release from 0.2.11 to 0.2.18 (macro parsing that accepted unsound input) and published 0.2.19 that day. Once 0.2.19 cleared the 72-hour quarantine, `cargo-safe-update.mjs` resolved `pin-project-lite` to 0.2.19 alongside `rustls` 0.23.48.
+
+Following the 2026-12-06 advisories on `serde_json` (`RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`, `RUSTSEC-2026-0659`) and the yanking of `serde` 1.0.229, `src-tauri/Cargo.toml` moved `serde` to `=1.0.230` and `serde_json` to `=1.0.157` using one-shot `--allow-young` overrides (`serde@1.0.230`, `serde_core@1.0.230`, `serde_derive@1.0.230`, `serde_json@1.0.157`).
+
+The npm side went through `npm run u` and moved `cross-spawn` to 7.1.2 and `ws` to 8.23.1 (dev dependencies, critical and high), which had failed `npm audit --audit-level=high` in CI.
+
+## SFTP dependencies
+
+`russh` is pinned exactly (`=0.65.1`) with `default-features = false` and `features = ["aws-lc-rs"]`. The `rsa` feature stays off because it pulls in the `rsa` crate, which carries unpatched RUSTSEC-2023-0071. The `flate2` feature (SSH compression) also stays off. The comment beside the dependency in `src-tauri/Cargo.toml` records both reasons, so do not re-enable either feature to make an update build.
+
+`russh =0.65.1` pulls in the prerelease crate `ssh-key 0.7.0-rc.11` (see `src-tauri/Cargo.lock`). It is accepted because `russh` pins it. Re-check it whenever `russh` is updated.
+
+`russh-sftp` is pinned exactly (`=3.0.1`). Its lossy decoding of non-UTF-8 names is the basis for the non-UTF-8 name rule in [ARCHITECTURE.md](ARCHITECTURE.md#sftp-sessions), so review that behavior whenever it changes.
+
+`BSD-1-Clause` is on the license allowlist in `scripts/license-policy.mjs` for `fiat-crypto`, which reaches the graph through `curve25519-dalek` (the Ed25519 backend of `russh`). Add a license only with the crate that needs it named in the change.
+
+Updating `russh` requires re-running `npm run test:e2e:sftp`. The handshake, host-key, and authentication checks are `#[ignore]` tests that need the OpenSSH container, so `cargo test` alone does not exercise them. CI runs the same suite as the `sftp-e2e` job.
 
 ## CI tool installation
 

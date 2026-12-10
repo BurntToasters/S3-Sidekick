@@ -431,43 +431,21 @@ fn key_check_value(key: &[u8; KEY_LEN]) -> String {
     B64.encode(&verifier[..KEY_CHECK_LEN])
 }
 
-/// HMAC-SHA256 (RFC 2104) without adding another dependency.
+/// HMAC-SHA256 (RFC 2104) from the `hmac` crate.
 ///
-/// Every production caller uses a 32-byte domain-separated key, but the helper
-/// is implemented for arbitrary key lengths so test vectors from RFC 4231,
-/// including the block-size boundary and keys longer than one block, are
-/// meaningful. Long keys are hashed first; they are never folded with XOR.
-fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
-    const BLOCK: usize = 64;
-    let mut normalized = Zeroizing::new([0u8; BLOCK]);
-    if key.len() > BLOCK {
-        let digest = Sha256::digest(key);
-        normalized[..digest.len()].copy_from_slice(&digest);
-    } else {
-        normalized[..key.len()].copy_from_slice(key);
-    }
-    let mut inner_pad = [0x36u8; BLOCK];
-    let mut outer_pad = [0x5cu8; BLOCK];
-    for (pad, byte) in inner_pad.iter_mut().zip(normalized.iter()) {
-        *pad ^= byte;
-    }
-    for (pad, byte) in outer_pad.iter_mut().zip(normalized.iter()) {
-        *pad ^= byte;
-    }
-    let mut inner = Sha256::new();
-    inner.update(inner_pad);
+/// Every caller passes a 32-byte domain-separated key. The key is placed at
+/// the start of one zeroed 64-byte block, which is exactly what HMAC does with
+/// any key no longer than the SHA-256 block size, so construction goes through
+/// the infallible `KeyInit::new` and needs no error path.
+fn hmac_sha256(key: &[u8; KEY_LEN], parts: &[&[u8]]) -> [u8; 32] {
+    use hmac::Mac;
+    let mut block = Zeroizing::new([0u8; 64]);
+    block[..KEY_LEN].copy_from_slice(key);
+    let mut mac = <hmac::Hmac<Sha256> as KeyInit>::new(&(*block).into());
     for part in parts {
-        inner.update(part);
+        mac.update(part);
     }
-    let inner_digest = inner.finalize();
-    let mut outer = Sha256::new();
-    outer.update(outer_pad);
-    outer.update(inner_digest);
-    let mut tag = [0u8; 32];
-    tag.copy_from_slice(&outer.finalize()[..32]);
-    inner_pad.zeroize();
-    outer_pad.zeroize();
-    tag
+    mac.finalize().into_bytes().into()
 }
 
 fn payload_mac_key(key: &[u8; KEY_LEN]) -> Zeroizing<[u8; KEY_LEN]> {
@@ -483,7 +461,7 @@ fn payload_mac_key(key: &[u8; KEY_LEN]) -> Zeroizing<[u8; KEY_LEN]> {
 fn payload_mac(key: &[u8; KEY_LEN], v: u8, nonce: &str, ciphertext: &str, kv: &str) -> String {
     let mac_key = payload_mac_key(key);
     let mut tag = hmac_sha256(
-        mac_key.as_slice(),
+        &mac_key,
         &[
             b"s3-sidekick-payload-metadata",
             &[v],
@@ -1088,7 +1066,7 @@ fn json_object_has_field(raw: &str, field: &str) -> bool {
 /// confirmation), but a schema-1 configuration with zero predates the
 /// 15-minute default. Preserve the visible setting and warn instead of
 /// re-signing the old no-timeout behaviour as if the user had chosen it.
-fn normalize_legacy_lock_timeout(config: &mut SecurityConfig) {
+pub(crate) fn normalize_legacy_lock_timeout(config: &mut SecurityConfig) {
     if config.encryption_enabled
         && config.policy_schema < POLICY_SCHEMA_CURRENT
         && config.lock_timeout_minutes == 0
@@ -1403,7 +1381,7 @@ fn policy_mac_tag(config: &SecurityConfig, key: &[u8; KEY_LEN]) -> [u8; 32] {
             ),
         ),
     };
-    let mut tag = hmac_sha256(mac_key.as_slice(), &[domain, payload.as_bytes()]);
+    let mut tag = hmac_sha256(&mac_key, &[domain, payload.as_bytes()]);
     let out = tag;
     tag.zeroize();
     out
@@ -1940,10 +1918,7 @@ fn factory_reset_mac(journal: &FactoryResetJournal, key: &[u8; KEY_LEN]) -> Resu
     };
     let mut encoded = serde_json::to_vec(&payload)
         .map_err(|err| format!("Factory-reset journal could not be serialized: {}", err))?;
-    let mut tag = hmac_sha256(
-        mac_key.as_slice(),
-        &[b"s3-sidekick-factory-reset-journal", &encoded],
-    );
+    let mut tag = hmac_sha256(&mac_key, &[b"s3-sidekick-factory-reset-journal", &encoded]);
     let out = B64.encode(tag);
     tag.zeroize();
     encoded.zeroize();
@@ -2954,19 +2929,27 @@ fn unlock_security_inner<R: tauri::Runtime, M: tauri::Manager<R>>(
     // credential store must never turn a correct password into a failed unlock.
     // The cleanup journal is retained so the operation retries later.
     let _ = crate::biometric::recover_pending_biometric_cleanup(app);
-
-    // Must precede the rekey below: a migration reads every managed file and
-    // checkpoint, so any file an earlier version left in plaintext has to be
-    // adopted before that read happens.
-    if let Err(err) = adopt_legacy_plaintext_files(app, &mut config) {
-        let _ = set_unlocked_key(None, 0);
-        return Err(err);
+    // Re-read config immediately so flags cleared or migrated during recovery are
+    // visible before adoption and Argon2id rekey persist or inspect them.
+    if let Ok(mut recovered) = load_security_config(app) {
+        normalize_legacy_lock_timeout(&mut recovered);
+        config = recovered;
     }
 
     let mut cleanup_warning = None;
-    if config.kdf == KdfAlgorithm::Pbkdf2 {
-        cleanup_warning =
-            lazily_rekey_to_argon2id(app, &mut config, &password, &key, timeout_secs)?;
+    if config.encryption_enabled {
+        // Must precede the rekey below: a migration reads every managed file and
+        // checkpoint, so any file an earlier version left in plaintext has to be
+        // adopted before that read happens.
+        if let Err(err) = adopt_legacy_plaintext_files(app, &mut config) {
+            let _ = set_unlocked_key(None, 0);
+            return Err(err);
+        }
+
+        if config.kdf == KdfAlgorithm::Pbkdf2 {
+            cleanup_warning =
+                lazily_rekey_to_argon2id(app, &mut config, &password, &key, timeout_secs)?;
+        }
     }
     // Upgrade a configuration written before the policy tag existed, and
     // re-sign after adoption or credential cleanup changed the legacy flags.
@@ -3404,10 +3387,13 @@ fn lock_security_inner<R: tauri::Runtime, M: tauri::Manager<R>>(
 ///
 /// Any increase weakens auto-lock, and any value above the current default
 /// weakens it even when it shortens a previously longer custom value. Turning
-/// auto-lock off is the strongest weakening.
+/// auto-lock off is the strongest weakening. Turning it on from "Never" (0) is
+/// a strengthening, because "Never" is the weakest setting of all.
 fn lock_timeout_change_weakens(current: u16, requested: u16) -> bool {
-    requested != current
-        && (requested == 0 || requested > current || requested > DEFAULT_LOCK_TIMEOUT_MINUTES)
+    if requested == current || current == 0 {
+        return false;
+    }
+    requested == 0 || requested > current || requested > DEFAULT_LOCK_TIMEOUT_MINUTES
 }
 
 #[tauri::command]
@@ -3452,14 +3438,21 @@ pub(crate) async fn set_lock_timeout(
                 return Err(SECURITY_CONFIRMATION_CANCELLED.to_string());
             }
         }
-        set_lock_timeout_inner(&app, minutes)
+        set_lock_timeout_inner(&app, minutes, current)
     })
     .await
 }
 
+/// Apply a new auto-lock value that was confirmed against `observed_current`.
+///
+/// The confirmation decision was made from a value read before the native
+/// dialog, so the stored value is re-checked under the storage lock. If it moved
+/// in the meantime the confirmation no longer describes this change: refuse and
+/// let the user decide again instead of applying a weakening nobody confirmed.
 fn set_lock_timeout_inner<R: tauri::Runtime, M: tauri::Manager<R>>(
     app: &M,
     minutes: u16,
+    observed_current: u16,
 ) -> Result<SecurityStatus, String> {
     let _storage_guard = lock_storage_meta()?;
     let mut config = load_security_config(app)?;
@@ -3470,6 +3463,9 @@ fn set_lock_timeout_inner<R: tauri::Runtime, M: tauri::Manager<R>>(
         return Err(
             "Unlock encrypted storage with your password before changing auto-lock.".to_string(),
         );
+    }
+    if config.lock_timeout_minutes != observed_current {
+        return Err("Auto-lock changed while confirming. Try the change again.".to_string());
     }
     if config.encryption_enabled {
         let key = require_unlocked_key().map_err(|_| {
@@ -4196,7 +4192,11 @@ mod tests {
     fn lock_timeout_increases_and_values_above_default_require_confirmation() {
         assert!(!lock_timeout_change_weakens(15, 15));
         assert!(!lock_timeout_change_weakens(15, 5));
-        assert!(lock_timeout_change_weakens(0, 15));
+        // "Never" (0) is the weakest setting, so turning auto-lock on from it
+        // strengthens the policy and needs no weakening confirmation.
+        assert!(!lock_timeout_change_weakens(0, 0));
+        assert!(!lock_timeout_change_weakens(0, 15));
+        assert!(!lock_timeout_change_weakens(0, 30));
         assert!(lock_timeout_change_weakens(15, 0));
         assert!(lock_timeout_change_weakens(5, 15));
         assert!(lock_timeout_change_weakens(5, 30));
@@ -4212,34 +4212,62 @@ mod tests {
             .collect()
     }
 
-    /// RFC 4231 test vectors 2, 6, and 7. The long-key cases catch an
-    /// implementation that folds key bytes with XOR instead of hashing keys
-    /// larger than the SHA-256 block size.
+    /// RFC 4231 test vectors 2, 6, and 7 against the `hmac` + `sha2`
+    /// configuration `hmac_sha256` uses. The long-key cases catch a build that
+    /// folds key bytes instead of hashing keys longer than one block.
     #[test]
     fn hmac_sha256_matches_rfc_4231_vectors() {
-        let case2 = hmac_sha256(b"Jefe", &[b"what do ya want for nothing?"]);
+        use hmac::Mac;
+        let rfc = |key: &[u8], data: &[u8]| -> Vec<u8> {
+            let mut mac = <hmac::Hmac<Sha256> as Mac>::new_from_slice(key).unwrap();
+            mac.update(data);
+            mac.finalize().into_bytes().to_vec()
+        };
         assert_eq!(
-            case2.as_slice(),
+            rfc(b"Jefe", b"what do ya want for nothing?"),
             hex_bytes("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
         );
-
         let long_key = [0xaau8; 131];
-        let case6 = hmac_sha256(
-            &long_key,
-            &[b"Test Using Larger Than Block-Size Key - Hash Key First"],
-        );
         assert_eq!(
-            case6.as_slice(),
+            rfc(
+                &long_key,
+                b"Test Using Larger Than Block-Size Key - Hash Key First"
+            ),
             hex_bytes("60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54")
         );
-
-        let case7 = hmac_sha256(
-            &long_key,
-            &[b"This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm."],
-        );
         assert_eq!(
-            case7.as_slice(),
+            rfc(
+                &long_key,
+                b"This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm."
+            ),
             hex_bytes("9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2")
+        );
+    }
+
+    /// Existing vaults carry tags made by the hand-written HMAC this crate
+    /// used before 0.13.0. These outputs (cross-checked with Python's `hmac`)
+    /// must not change, or stored policy, payload and journal tags stop
+    /// verifying.
+    #[test]
+    fn hmac_sha256_keeps_the_tags_existing_vaults_were_written_with() {
+        let tag = hmac_sha256(&[7u8; KEY_LEN], &[b"a", b"bc"]);
+        assert_eq!(
+            tag.as_slice(),
+            hex_bytes("127da4ced6a839b8f6118bc244684d2663e70cb5ff0adeefca89d7e74d5a0525")
+        );
+        let mut key = [0u8; KEY_LEN];
+        for (index, byte) in key.iter_mut().enumerate() {
+            *byte = index as u8;
+        }
+        let tag = hmac_sha256(&key, &[b"s3-sidekick-factory-reset-journal", b"{\"x\":1}"]);
+        assert_eq!(
+            tag.as_slice(),
+            hex_bytes("3619d8288662cac520fa64c529b2de3463f5eece230e2cd64a56c35b854691b8")
+        );
+        // Splitting the message across parts never changes the tag.
+        assert_eq!(
+            hmac_sha256(&key, &[b"ab", b"", b"c"]),
+            hmac_sha256(&key, &[b"abc"])
         );
     }
 
@@ -5276,6 +5304,122 @@ mod tests {
         );
     }
 
+    /// A recovery that runs while a biometric unlock is in progress can change
+    /// the committed configuration. The unlock must continue from what is on
+    /// disk, not from the snapshot it read before recovery, or it writes the
+    /// stale `biometric_enrolled = true` back.
+    #[test]
+    fn biometric_unlock_does_not_resurrect_a_config_recovery_unenrolled() {
+        let _env = TestEnvGuard::new("biometric-unlock-reload");
+        let app = make_test_app();
+        let _guard = TestAppDataGuard::new(&app);
+        let handle = app.handle().clone();
+        let key = Zeroizing::new([7u8; KEY_LEN]);
+        set_unlocked_key(Some(*key), 900).unwrap();
+
+        // The snapshot the unlock read before recovery: enrolled, legacy policy.
+        let stale = enrolled_config();
+        save_security_config(&handle, &stale).unwrap();
+        crate::biometric::journal_unconditional_cleanup(&handle).unwrap();
+        crate::biometric::recover_pending_biometric_cleanup(&handle).unwrap();
+        assert!(!load_security_config(&handle).unwrap().biometric_enrolled);
+
+        crate::biometric::finish_biometric_unlock(&handle, &key, stale).unwrap();
+
+        assert!(
+            !load_security_config(&handle).unwrap().biometric_enrolled,
+            "the pre-recovery snapshot resurrected biometric enrollment"
+        );
+        set_unlocked_key(None, 0).unwrap();
+    }
+
+    /// If recovery leaves encryption disabled, a biometric unlock must not
+    /// keep the vault key unlocked as if the vault were still encrypted.
+    #[test]
+    fn biometric_unlock_stops_when_recovery_disables_encryption() {
+        let _env = TestEnvGuard::new("biometric-unlock-disabled");
+        let app = make_test_app();
+        let _guard = TestAppDataGuard::new(&app);
+        let handle = app.handle().clone();
+        let key = Zeroizing::new([7u8; KEY_LEN]);
+        set_unlocked_key(Some(*key), 900).unwrap();
+
+        let mut disabled = enrolled_config();
+        disabled.encryption_enabled = false;
+        save_security_config(&handle, &disabled).unwrap();
+
+        assert!(
+            crate::biometric::finish_biometric_unlock(&handle, &key, enrolled_config()).is_err(),
+            "an unencrypted vault must not complete a biometric unlock"
+        );
+        assert!(
+            require_unlocked_key().is_err(),
+            "the key must be dropped when the unlock is refused"
+        );
+    }
+
+    /// Disabling biometric unlock while the vault is open must not re-sign a
+    /// policy whose tag no longer matches its fields.
+    #[test]
+    fn unconditional_cleanup_refuses_to_resign_a_tampered_policy() {
+        let _env = TestEnvGuard::new("biometric-cleanup-tampered");
+        let app = make_test_app();
+        let _guard = TestAppDataGuard::new(&app);
+        let handle = app.handle().clone();
+        let key = Zeroizing::new([7u8; KEY_LEN]);
+        set_unlocked_key(Some(*key), 900).unwrap();
+
+        let mut signed = enrolled_config();
+        sign_policy(&mut signed, &key);
+        save_security_config(&handle, &signed).unwrap();
+
+        // Edit a signed field without the vault key.
+        let mut tampered = load_security_config(&handle).unwrap();
+        tampered.lock_timeout_minutes = 0;
+        save_security_config(&handle, &tampered).unwrap();
+
+        crate::biometric::journal_unconditional_cleanup(&handle).unwrap();
+        crate::biometric::recover_pending_biometric_cleanup(&handle)
+            .expect_err("a tampered policy must stop the cleanup");
+
+        let on_disk = load_security_config(&handle).unwrap();
+        assert_eq!(
+            on_disk.policy_mac, signed.policy_mac,
+            "a tampered policy must not be re-signed"
+        );
+        assert!(
+            on_disk.biometric_enrolled,
+            "the refused cleanup must not rewrite the enrollment flag"
+        );
+        assert!(
+            biometric_cleanup_journal(&handle).exists(),
+            "the refused cleanup must keep its journal for a later retry"
+        );
+        set_unlocked_key(None, 0).unwrap();
+    }
+
+    /// The same cleanup on an untampered, open vault still completes.
+    #[test]
+    fn unconditional_cleanup_completes_for_a_verified_policy_while_unlocked() {
+        let _env = TestEnvGuard::new("biometric-cleanup-verified");
+        let app = make_test_app();
+        let _guard = TestAppDataGuard::new(&app);
+        let handle = app.handle().clone();
+        let key = Zeroizing::new([7u8; KEY_LEN]);
+        set_unlocked_key(Some(*key), 900).unwrap();
+
+        let mut signed = enrolled_config();
+        sign_policy(&mut signed, &key);
+        save_security_config(&handle, &signed).unwrap();
+
+        crate::biometric::journal_unconditional_cleanup(&handle).unwrap();
+        crate::biometric::recover_pending_biometric_cleanup(&handle).unwrap();
+
+        assert!(!load_security_config(&handle).unwrap().biometric_enrolled);
+        assert!(!biometric_cleanup_journal(&handle).exists());
+        set_unlocked_key(None, 0).unwrap();
+    }
+
     /// The reset commits its configuration before deleting anything and clears
     /// both the credential and its journal on the way out.
     #[test]
@@ -5901,7 +6045,8 @@ mod tests {
         );
 
         set_unlocked_key(None, 0).unwrap();
-        let err = set_lock_timeout_inner(&handle, 30).expect_err("locked vault must not change");
+        let err = set_lock_timeout_inner(&handle, 30, DEFAULT_LOCK_TIMEOUT_MINUTES)
+            .expect_err("locked vault must not change");
         assert!(err.contains("Unlock"), "unexpected error: {err}");
         assert_eq!(
             load_security_config(&handle).unwrap().lock_timeout_minutes,
@@ -5909,10 +6054,44 @@ mod tests {
         );
 
         unlock_security_inner(&handle, "first password".to_string()).unwrap();
-        set_lock_timeout_inner(&handle, 30).unwrap();
+        set_lock_timeout_inner(&handle, 30, DEFAULT_LOCK_TIMEOUT_MINUTES).unwrap();
         assert_eq!(
             load_security_config(&handle).unwrap().lock_timeout_minutes,
             30
+        );
+        set_unlocked_key(None, 0).unwrap();
+    }
+
+    #[test]
+    fn set_lock_timeout_refuses_a_value_changed_while_confirming() {
+        let _env = TestEnvGuard::new("lock-timeout-toctou");
+        let app = make_test_app();
+        let _guard = TestAppDataGuard::new(&app);
+        let handle = app.handle().clone();
+        set_unlocked_key(None, 0).unwrap();
+        initialize_security_inner(&handle, true, Some("first password".to_string())).unwrap();
+        unlock_security_inner(&handle, "first password".to_string()).unwrap();
+
+        // The confirmation was shown for a change from 15 minutes. Another
+        // caller then moves the stored value to 5 before the change applies.
+        set_lock_timeout_inner(&handle, 5, DEFAULT_LOCK_TIMEOUT_MINUTES).unwrap();
+        let err = set_lock_timeout_inner(&handle, 0, DEFAULT_LOCK_TIMEOUT_MINUTES)
+            .expect_err("a stale confirmation must not apply");
+        assert!(
+            err.contains("changed while confirming"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            load_security_config(&handle).unwrap().lock_timeout_minutes,
+            5,
+            "a refused change must leave the stored value alone"
+        );
+
+        // Re-confirming against the value that is actually stored succeeds.
+        set_lock_timeout_inner(&handle, 0, 5).unwrap();
+        assert_eq!(
+            load_security_config(&handle).unwrap().lock_timeout_minutes,
+            0
         );
         set_unlocked_key(None, 0).unwrap();
     }
@@ -6390,5 +6569,32 @@ mod tests {
         retirement_required.store(false, std::sync::atomic::Ordering::Release);
         assert!(check_s3_access_state(true, true, &retirement_required).is_ok());
         assert!(check_s3_access_state(false, false, &retirement_required).is_ok());
+    }
+
+    #[test]
+    fn normalization_after_config_reload_preserves_zero_legacy_timeout_upgrade() {
+        let mut reloaded = SecurityConfig {
+            initialized: true,
+            encryption_enabled: true,
+            salt: String::new(),
+            verifier: String::new(),
+            lock_timeout_minutes: 0,
+            pbkdf2_iterations: PBKDF2_ITERATIONS,
+            kdf: KdfAlgorithm::Pbkdf2,
+            argon2_memory_kib: ARGON2_MEMORY_KIB,
+            argon2_iterations: ARGON2_ITERATIONS,
+            argon2_parallelism: ARGON2_PARALLELISM,
+            policy_schema: 1,
+            biometric_enrolled: false,
+            legacy_plaintext_adopted: false,
+            legacy_plaintext_adoption_proof: String::new(),
+            policy_mac: String::new(),
+        };
+        normalize_legacy_lock_timeout(&mut reloaded);
+        assert_eq!(reloaded.lock_timeout_minutes, DEFAULT_LOCK_TIMEOUT_MINUTES);
+        reloaded.encryption_enabled = false;
+        reloaded.lock_timeout_minutes = 0;
+        normalize_legacy_lock_timeout(&mut reloaded);
+        assert_eq!(reloaded.lock_timeout_minutes, 0);
     }
 }

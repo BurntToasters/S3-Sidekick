@@ -70,6 +70,7 @@ async function loadLicenseFile(
 
 async function renderLicenses() {
   const container = $("licenses-list");
+  container.setAttribute("aria-busy", "true");
   container.innerHTML = `<div class="metadata-loading"><span class="spinner"></span>Loading&#8230;</div>`;
 
   try {
@@ -79,6 +80,7 @@ async function renderLicenses() {
     ]);
     const data = { ...npmLicenses, ...cargoLicenses };
     container.innerHTML = "";
+    container.setAttribute("aria-busy", "false");
 
     for (const [key, entry] of Object.entries(data)) {
       const card = document.createElement("details");
@@ -102,6 +104,7 @@ async function renderLicenses() {
       container.appendChild(card);
     }
   } catch {
+    container.setAttribute("aria-busy", "false");
     container.innerHTML =
       `<div class="license-load-error">` +
       `<p>Failed to load licenses.</p>` +

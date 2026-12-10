@@ -87,9 +87,11 @@ body:not(.titlebar-custom) .header__actions {
   flex: 1;
 }
 
+/* Reserve room for the Show/Hide button (48px min-width in setup-wizard.css)
+   plus its inset, so typed text never runs underneath it. */
 .field-with-toggle .field {
   flex: 1;
-  padding-right: 36px;
+  padding-right: 56px;
 }
 
 .field-toggle-btn {

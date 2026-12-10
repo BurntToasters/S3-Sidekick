@@ -116,13 +116,13 @@
   position: relative;
 }
 
-.bottom-drawer__tab:hover {
+.bottom-drawer__tab:hover:not(.bottom-drawer__tab--active) {
   color: var(--text);
 }
 
 .bottom-drawer__tab--active {
   color: var(--accent-fg);
-  border-bottom-color: var(--accent);
+  border-bottom-color: var(--accent-fg);
 }
 
 .bottom-drawer__tab:focus-visible {

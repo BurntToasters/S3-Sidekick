@@ -36,7 +36,9 @@
 /* Without backdrop-filter, glass surfaces become opaque. The selector list
    matches the theme roots in tokens.css so the fallback wins at equal
    specificity and follows whichever theme is active. */
-@supports not (backdrop-filter: blur(1px)) {
+@supports not (
+  (backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))
+) {
   :root,
   :root:not([data-theme="light"]) {
     --glass-bg: var(--bg-surface);

@@ -256,6 +256,68 @@ describe("updater", () => {
     expect(mockInvoke).toHaveBeenCalledWith("relaunch_app");
   });
 
+  it("reloads the webview instead of reporting failure when relaunch_app rejects after install", async () => {
+    const download = vi.fn(async () => undefined);
+    const install = vi.fn(async () => undefined);
+    const baseInvoke = mockInvoke.getMockImplementation();
+    mockInvoke.mockImplementation(async (...args) => {
+      if (args[0] === "relaunch_app") throw new Error("no relaunch");
+      return baseInvoke ? baseInvoke(...args) : undefined;
+    });
+    mockCheck.mockResolvedValueOnce({
+      version: "0.8.0",
+      download,
+      install,
+    });
+    mockAsk.mockResolvedValueOnce(true);
+    const assignMock = vi.fn();
+    const locationValue = window.location;
+    Object.defineProperty(window, "location", {
+      value: { href: "https://app.local/", assign: assignMock },
+      configurable: true,
+    });
+
+    try {
+      const updater = await import("../updater.ts");
+      await updater.initUpdater();
+      await updater.checkUpdates();
+
+      expect(install).toHaveBeenCalledTimes(1);
+      expect(assignMock).toHaveBeenCalledWith("https://app.local/");
+      expect(mockMessage).not.toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(window, "location", {
+        value: locationValue,
+        configurable: true,
+      });
+    }
+  });
+
+  it("keeps the Downloading status when an earlier status timer expires", async () => {
+    vi.useRealTimers();
+    let seenDuringDownload = "";
+    const download = vi.fn(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      seenDuringDownload = document.getElementById("status")?.textContent ?? "";
+    });
+    mockCheck.mockResolvedValueOnce({
+      version: "0.7.5",
+      download,
+      install: vi.fn(async () => undefined),
+    });
+    mockAsk.mockResolvedValueOnce(false);
+
+    const appStatus = await import("../app-status.ts");
+    const updater = await import("../updater.ts");
+    await updater.initUpdater();
+    // A timed status set before the update check must not clear the
+    // download message when it fires mid-download.
+    appStatus.setStatus("Earlier notice", 50);
+    await updater.checkUpdates();
+
+    expect(seenDuringDownload).toBe("Downloading update v0.7.5…");
+  });
+
   it("shows update error in manual mode when release API fails", async () => {
     mockInvoke.mockResolvedValueOnce({
       mode: "manual",

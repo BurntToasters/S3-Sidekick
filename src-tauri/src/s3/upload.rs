@@ -65,7 +65,7 @@ fn pending_completions() -> &'static Mutex<HashSet<String>> {
     PENDING.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-fn record_pending_completion<R: tauri::Runtime>(
+async fn record_pending_completion<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     bucket: &str,
     key: &str,
@@ -76,6 +76,7 @@ fn record_pending_completion<R: tauri::Runtime>(
     if let Ok(mut pending) = pending_completions().lock() {
         pending.insert(id);
     }
+    let mut saved = false;
     // Persist the upload ID so a process restart does not lose the only record
     // of a completion that may still be live. The record deliberately has no
     // `temp_path`, so checkpoint GC can expire it once it is stale.
@@ -87,21 +88,42 @@ fn record_pending_completion<R: tauri::Runtime>(
         "recorded_at_ms": now_ms(),
         "detail": detail,
     })) {
-        let _ = crate::save_transfer_checkpoint_json_unchecked(
-            app,
-            &format!("pending-upload-{upload_id}"),
-            &json,
+        // Storage metadata is guarded by the storage lock and the write is
+        // synchronous disk I/O: keep both off the Tokio workers (M-14).
+        let save_app = app.clone();
+        let checkpoint_id = format!("pending-upload-{upload_id}");
+        saved = matches!(
+            crate::security::run_blocking(move || {
+                let _storage_guard = crate::lock_storage_meta()?;
+                crate::save_transfer_checkpoint_json_unchecked(&save_app, &checkpoint_id, &json)
+            })
+            .await,
+            Ok(())
         );
     }
     encode_transfer_error(
         "completion_pending",
         true,
         None,
+        pending_completion_message(detail, upload_id, key, saved),
+    )
+}
+
+/// Message for a multipart completion whose outcome is unknown. `saved` says
+/// whether the upload ID reached the checkpoint store on disk; if not, the
+/// retained ID survives only for this process.
+fn pending_completion_message(detail: &str, upload_id: &str, key: &str, saved: bool) -> String {
+    if saved {
         format!(
             "{} The multipart upload ID '{}' for '{}' was retained; retry or verify the destination before uploading again.",
             detail, upload_id, key
-        ),
-    )
+        )
+    } else {
+        format!(
+            "{} The multipart upload ID '{}' for '{}' could not be saved to disk and is kept only until the app closes; retry or verify the destination before uploading again.",
+            detail, upload_id, key
+        )
+    }
 }
 
 /// `true` while the upload ID still exists, `false` when the service says it is
@@ -142,8 +164,11 @@ fn verify_multipart_completion_checksum(
     actual: Option<&str>,
     actual_type: Option<&ChecksumType>,
     composite_expected: &str,
-    full_object_expected: &str,
+    full_object: &Sha256Checksum,
 ) -> Result<(), String> {
+    // S3 reports SHA-256 as base64, so the full-object proof is always compared
+    // with the base64 form, never the hex form (H-05).
+    let full_object_expected = full_object.base64.as_str();
     match actual_type {
         Some(ChecksumType::Composite) => {
             verify_upload_checksum_value(actual, composite_expected, "Multipart upload")
@@ -201,10 +226,16 @@ pub(crate) async fn upload_object(
     validate_bucket_name(&bucket)?;
     validate_mutating_key(&key, "Object key")?;
     // The upload source is the exact file the native picker or the native drop
-    // granted. Re-check it now and keep the opened handle: the file may have
-    // been replaced by a symlink, become unreadable, or changed size since the
-    // picker closed, and reopening the path later would race that check.
-    let source = crate::path_authority::revalidate_upload_source(&upload_token)?;
+    // granted. Re-check it off the async runtime and keep the opened handle: the
+    // file may have been replaced by a symlink, become unreadable, or changed size
+    // since the picker closed, and reopening the path later would race that check.
+    let source = {
+        let upload_token = upload_token.clone();
+        crate::security::run_blocking(move || {
+            crate::path_authority::revalidate_upload_source(&upload_token)
+        })
+        .await?
+    };
     let file_size = source.size;
     let mut file = tokio::fs::File::from_std(source.file);
     let provider = client.provider();
@@ -563,6 +594,23 @@ pub(super) async fn upload_part_with_retry(
     Err(last_error)
 }
 
+/// The composite SHA-256 for CompleteMultipartUpload, or `None` when checksum
+/// verification is off. A missing part checksum is an error, never a
+/// completion without the checksum.
+fn multipart_composite_checksum(
+    checksum_verification: bool,
+    part_checksums: Vec<Option<Sha256Checksum>>,
+) -> Result<Option<(String, String)>, String> {
+    if !checksum_verification {
+        return Ok(None);
+    }
+    let checksums = part_checksums
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| "Multipart upload completed without every part checksum".to_string())?;
+    sha256_composite_checksum(&checksums).map(Some)
+}
+
 pub(super) async fn upload_multipart<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     client: &Client,
@@ -820,15 +868,17 @@ pub(super) async fn upload_multipart<R: tauri::Runtime>(
         );
     }
 
-    let composite_checksum = if checksum_verification {
-        let checksums = part_checksums
-            .into_iter()
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| "Multipart upload completed without every part checksum".to_string())?;
-        Some(sha256_composite_checksum(&checksums)?)
-    } else {
-        None
-    };
+    // Part checksums are computed locally, so this cannot fail today; if it
+    // ever does, the upload ID must still be aborted, never left with billed
+    // orphan parts.
+    let composite_checksum =
+        match multipart_composite_checksum(checksum_verification, part_checksums) {
+            Ok(checksum) => checksum,
+            Err(err) => {
+                abort_multipart_upload_bounded(client, bucket, key, &upload_id).await;
+                return Err(err);
+            }
+        };
     let final_parts: Vec<aws_sdk_s3::types::CompletedPart> =
         completed_parts.into_iter().flatten().collect();
 
@@ -843,9 +893,20 @@ pub(super) async fn upload_multipart<R: tauri::Runtime>(
     let mut ambiguous_history = false;
     const COMPLETE_ATTEMPTS: u32 = 3;
     for attempt in 1..=COMPLETE_ATTEMPTS {
-        // Cancellation before the request is constructed is unambiguous: no
-        // completion reached the service, so the upload can be aborted safely.
+        // Cancellation before the first request is unambiguous; once a prior
+        // attempt may have reached the service, record the pending upload ID
+        // rather than aborting a potentially live completion.
         if cancel.is_cancelled() {
+            if ambiguous_history {
+                return Err(record_pending_completion(
+                    app,
+                    bucket,
+                    key,
+                    &upload_id,
+                    &last_complete_error,
+                )
+                .await);
+            }
             abort_multipart_upload_bounded(client, bucket, key, &upload_id).await;
             return Err(cancelled_error());
         }
@@ -879,7 +940,7 @@ pub(super) async fn upload_multipart<R: tauri::Runtime>(
                     key,
                     &upload_id,
                     "Upload cancelled while completion was in flight.",
-                ));
+                ).await);
             }
             result = complete_request => result,
         };
@@ -919,7 +980,8 @@ pub(super) async fn upload_multipart<R: tauri::Runtime>(
                                 "upload_complete",
                                 true,
                             ),
-                        ));
+                        )
+                        .await);
                     }
                     abort_multipart_upload_bounded(client, bucket, key, &upload_id).await;
                     return Err(map_create_only_write_error(
@@ -954,7 +1016,7 @@ pub(super) async fn upload_multipart<R: tauri::Runtime>(
                         key,
                         &upload_id,
                         "The multipart upload ID no longer exists, but the destination does not prove this upload committed.",
-                    ));
+                    ).await);
                 }
                 let ambiguous = completion_outcome_is_ambiguous(&e);
                 if ambiguous {
@@ -984,7 +1046,7 @@ pub(super) async fn upload_multipart<R: tauri::Runtime>(
                             key,
                             &upload_id,
                             "Completion was ambiguous and the upload ID is gone, but the destination could not be proven to be this upload.",
-                        ));
+                        ).await);
                     }
                     // The upload still exists, or the probe failed. Retry
                     // below; if that also fails, report completion-pending and
@@ -1004,7 +1066,8 @@ pub(super) async fn upload_multipart<R: tauri::Runtime>(
                             key,
                             &upload_id,
                             &last_complete_error,
-                        ));
+                        )
+                        .await);
                     }
                     abort_multipart_upload_bounded(client, bucket, key, &upload_id).await;
                     return Err(last_complete_error);
@@ -1020,7 +1083,8 @@ pub(super) async fn upload_multipart<R: tauri::Runtime>(
                             key,
                             &upload_id,
                             &last_complete_error,
-                        ));
+                        )
+                        .await);
                     }
                     abort_multipart_upload_bounded(client, bucket, key, &upload_id).await;
                     return Err(cancelled_error());
@@ -1039,7 +1103,8 @@ pub(super) async fn upload_multipart<R: tauri::Runtime>(
                 key,
                 &upload_id,
                 &last_complete_error,
-            ));
+            )
+            .await);
         }
     };
     if let Some((_, response_checksum)) = composite_checksum.as_ref() {
@@ -1047,7 +1112,7 @@ pub(super) async fn upload_multipart<R: tauri::Runtime>(
             complete_output.checksum_sha256(),
             complete_output.checksum_type(),
             response_checksum,
-            &baseline_checksum.hex,
+            baseline_checksum,
         )?;
     }
 
@@ -1233,56 +1298,58 @@ mod e2e_multipart_recovery {
     use std::thread::{self, JoinHandle};
 
     #[test]
+    fn multipart_composite_checksum_refuses_a_missing_part_checksum() {
+        let part = sha256_checksum_bytes(b"part");
+        assert_eq!(
+            super::multipart_composite_checksum(false, vec![None]),
+            Ok(None)
+        );
+        let err = super::multipart_composite_checksum(true, vec![Some(part.clone()), None])
+            .expect_err("a missing part checksum must not complete");
+        assert!(err.contains("without every part checksum"), "got: {err}");
+        assert!(super::multipart_composite_checksum(true, vec![])
+            .is_err_and(|err| err.contains("without parts")));
+        assert!(super::multipart_composite_checksum(true, vec![Some(part)])
+            .is_ok_and(|checksum| checksum.is_some()));
+    }
+
+    #[test]
     fn multipart_completion_accepts_composite_full_object_and_untyped_checksums() {
-        const COMPOSITE: &str = "composite";
-        const FULL: &str = "full-object";
+        // Real digests, as the upload computes them: the full-object proof is
+        // the base64 S3 returns, and the composite proof is `<base64>-<parts>`.
+        let object = sha256_checksum_bytes(b"whole object bytes");
+        let other = sha256_checksum_bytes(b"different object bytes");
+        let part = sha256_checksum_bytes(b"part bytes");
+        let (_, composite) = sha256_composite_checksum(&[part]).expect("composite checksum");
+        let composite = composite.as_str();
+        let full = object.base64.as_str();
+        assert!(composite.ends_with("-1"));
+        assert_ne!(composite, full);
+
+        let verify = |actual: Option<&str>, kind: Option<&ChecksumType>| {
+            super::verify_multipart_completion_checksum(actual, kind, composite, &object)
+        };
 
         // AWS shape.
-        assert!(super::verify_multipart_completion_checksum(
-            Some(COMPOSITE),
-            Some(&ChecksumType::Composite),
-            COMPOSITE,
-            FULL,
-        )
-        .is_ok());
+        assert!(verify(Some(composite), Some(&ChecksumType::Composite)).is_ok());
         // Providers that return a full-object digest (M6).
-        assert!(super::verify_multipart_completion_checksum(
-            Some(FULL),
-            Some(&ChecksumType::FullObject),
-            COMPOSITE,
-            FULL,
-        )
-        .is_ok());
+        assert!(verify(Some(full), Some(&ChecksumType::FullObject)).is_ok());
         // Type omitted: either locally computed digest is proof.
-        assert!(super::verify_multipart_completion_checksum(
-            Some(COMPOSITE),
-            None,
-            COMPOSITE,
-            FULL,
-        )
-        .is_ok());
-        assert!(
-            super::verify_multipart_completion_checksum(Some(FULL), None, COMPOSITE, FULL,).is_ok()
-        );
-        // A value matching neither digest, or no value at all, still fails.
-        assert!(
-            super::verify_multipart_completion_checksum(Some("other"), None, COMPOSITE, FULL,)
-                .is_err()
-        );
-        assert!(super::verify_multipart_completion_checksum(
-            Some(FULL),
-            Some(&ChecksumType::Composite),
-            COMPOSITE,
-            FULL,
-        )
-        .is_err());
-        assert!(super::verify_multipart_completion_checksum(
-            None,
-            Some(&ChecksumType::FullObject),
-            COMPOSITE,
-            FULL,
-        )
-        .is_err());
+        assert!(verify(Some(composite), None).is_ok());
+        assert!(verify(Some(full), None).is_ok());
+
+        // A different object's digest fails in every shape.
+        assert!(verify(Some(other.base64.as_str()), Some(&ChecksumType::FullObject)).is_err());
+        assert!(verify(Some(other.base64.as_str()), None).is_err());
+        // The hex form of the same digest is not S3's wire format and must not
+        // be accepted as a full-object proof.
+        assert!(verify(Some(object.hex.as_str()), Some(&ChecksumType::FullObject)).is_err());
+        // Each shape only proves its own form.
+        assert!(verify(Some(full), Some(&ChecksumType::Composite)).is_err());
+        assert!(verify(Some(composite), Some(&ChecksumType::FullObject)).is_err());
+        // No value at all still fails.
+        assert!(verify(None, Some(&ChecksumType::FullObject)).is_err());
+        assert!(verify(None, None).is_err());
     }
 
     #[test]
@@ -1799,5 +1866,51 @@ mod e2e_multipart_recovery {
             default_ok && verified_ok && competing_ok,
             "multipart recovery E2E failed"
         );
+    }
+}
+
+#[cfg(test)]
+mod pending_completion_message_tests {
+    use super::*;
+
+    #[test]
+    fn pending_completion_message_names_retained_upload_when_saved() {
+        let message = pending_completion_message(
+            "Completion outcome unknown.",
+            "upload-123",
+            "photos/cat.jpg",
+            true,
+        );
+        assert_eq!(
+            message,
+            "Completion outcome unknown. The multipart upload ID 'upload-123' for 'photos/cat.jpg' was retained; retry or verify the destination before uploading again."
+        );
+        assert!(message.contains("upload-123"));
+        assert!(message.contains("photos/cat.jpg"));
+    }
+
+    #[test]
+    fn pending_completion_message_warns_when_not_saved_to_disk() {
+        let message = pending_completion_message(
+            "Completion outcome unknown.",
+            "upload-123",
+            "photos/cat.jpg",
+            false,
+        );
+        assert_eq!(
+            message,
+            "Completion outcome unknown. The multipart upload ID 'upload-123' for 'photos/cat.jpg' could not be saved to disk and is kept only until the app closes; retry or verify the destination before uploading again."
+        );
+        assert!(message.contains("upload-123"));
+        assert!(message.contains("photos/cat.jpg"));
+    }
+
+    #[test]
+    fn pending_completion_message_wording_differs_by_saved_state() {
+        let saved = pending_completion_message("Detail.", "upload-1", "key", true);
+        let unsaved = pending_completion_message("Detail.", "upload-1", "key", false);
+        assert_ne!(saved, unsaved);
+        assert!(!saved.contains("could not be saved to disk"));
+        assert!(unsaved.contains("could not be saved to disk"));
     }
 }

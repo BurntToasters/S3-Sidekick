@@ -216,6 +216,9 @@ export function collectManifestArtifactRefs(bodies) {
       if (previous && previous.url !== entry.url) {
         throw new Error(`updater-live: conflicting URLs for ${name}`);
       }
+      if (previous && previous.signature !== entry.signature) {
+        throw new Error(`updater-live: conflicting signatures for ${name}`);
+      }
       artifacts.set(name, { url: entry.url, signature: entry.signature });
     }
   }
@@ -262,7 +265,7 @@ async function verifyDownloadedArtifacts(manifestBodies) {
       await downloadToFile(url, dest);
       const sigPath = path.join(artifactDir, `${name}.sig`);
       fs.writeFileSync(sigPath, signature);
-      verifyUpdaterSignature(dest, sigPath);
+      verifyUpdaterSignature(dest, sigPath, expectedVersion);
     }
   } finally {
     fs.rmSync(artifactDir, { recursive: true, force: true });

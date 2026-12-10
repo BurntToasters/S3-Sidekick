@@ -30,7 +30,13 @@ import {
 } from "./bookmarks.ts";
 import { isUpdaterEnabled, setUpdateChannel } from "./updater.ts";
 import { forgetConnectionLocation } from "./connection.ts";
+import {
+  parseSftpEndpoint,
+  type SftpAuthMethod,
+  type SftpSettings,
+} from "./sftp.ts";
 import { refreshSecuritySettingsUI, isCancellationError } from "./security.ts";
+import { clearLastSftpPinFor } from "./app-connection.ts";
 import {
   showConfirm,
   showConfirmWithCheckbox,
@@ -424,6 +430,21 @@ function searchableText(item: HTMLElement): {
   };
 }
 
+/** Collapsed advanced disclosures stay searchable; hidden OS/encryption blocks do not. */
+function isSettingSearchable(item: HTMLElement, panel: HTMLElement): boolean {
+  let cur: HTMLElement | null = item;
+  while (cur && cur !== panel) {
+    if (
+      !cur.classList.contains("advanced-group") &&
+      (cur.hidden || cur.style.display === "none")
+    ) {
+      return false;
+    }
+    cur = cur.parentElement;
+  }
+  return true;
+}
+
 export function updateSettingsSearch(query: string): void {
   const searchPanel = document.querySelector<HTMLElement>(
     '[data-settings-panel="__search"]',
@@ -476,6 +497,7 @@ export function updateSettingsSearch(query: string): void {
     );
     const matched: HTMLElement[] = [];
     for (const item of items) {
+      if (!isSettingSearchable(item, panel)) continue;
       const text = searchableText(item);
       if (
         text.label.includes(trimmed) ||
@@ -788,7 +810,15 @@ export function populateSettingsModal(): void {
   if (updaterUnsupported)
     updaterUnsupported.style.display = supported ? "none" : "";
   const updateStatus = document.getElementById("settings-update-status");
-  if (updateStatus) updateStatus.textContent = "";
+  if (updateStatus) {
+    updateStatus.textContent = "";
+    updateStatus.dataset.tone = "";
+  }
+  const saveError = document.getElementById("settings-save-error");
+  if (saveError) {
+    saveError.textContent = "";
+    saveError.hidden = true;
+  }
 
   void refreshBookmarkListUI();
   void refreshSecuritySettingsUI();
@@ -1190,6 +1220,11 @@ function closeSettingsWithoutPrompt(): void {
   applyAppearance(state.lastPersistedSettings);
   state.currentSettings = { ...state.lastPersistedSettings };
   setUpdateChannel(state.lastPersistedSettings.updateChannel);
+  const saveError = document.getElementById("settings-save-error");
+  if (saveError) {
+    saveError.textContent = "";
+    saveError.hidden = true;
+  }
   document.getElementById("settings-overlay")?.classList.remove("active");
 }
 
@@ -1204,10 +1239,21 @@ export function closeSettingsModalForLock(): Promise<void> {
   if (settingsModalSaveOperation) {
     return settingsModalSaveOperation
       .catch(() => undefined)
-      .then(closeSettingsWithoutPrompt);
+      .then(clearSettingsForLock);
   }
-  closeSettingsWithoutPrompt();
+  clearSettingsForLock();
   return Promise.resolve();
+}
+
+/**
+ * What Settings must not keep once the vault locks: the draft (as on any
+ * close), the bookmark edit form with its typed secrets, and the rendered
+ * saved-connections list. Settings is rebuilt from the vault on next open.
+ */
+function clearSettingsForLock(): void {
+  closeSettingsWithoutPrompt();
+  hideBookmarkEdit();
+  document.getElementById("bookmark-list")?.replaceChildren();
 }
 
 export function closeSettingsModal(save: boolean): Promise<void> {
@@ -1476,7 +1522,7 @@ async function refreshBookmarkListUI(): Promise<void> {
   const loadError = getBookmarkLoadError();
   if (loadError) {
     setBookmarkStatus(
-      `Saved connections could not be loaded (${loadError}) Changes and export stay disabled so the stored copy is not overwritten.`,
+      `Saved connections could not be loaded (${loadError}). Changes and export stay disabled so the stored copy is not overwritten.`,
     );
   }
 
@@ -1499,6 +1545,7 @@ async function refreshBookmarkListUI(): Promise<void> {
       try {
         await removeBookmark(bookmark);
         forgetConnectionLocation(bookmark.name, bookmark.endpoint);
+        clearLastSftpPinFor(bookmark.endpoint, bookmark.access_key);
       } catch (err) {
         void showAlert("Delete failed", friendlyError(err));
         return;
@@ -1584,18 +1631,18 @@ async function exportBookmarksToFile(): Promise<void> {
   if (loadError) {
     await showAlert(
       "Export unavailable",
-      `Saved connections could not be loaded (${loadError}) Export is disabled so an incomplete list is never mistaken for the stored one.`,
+      `Saved connections could not be loaded (${loadError}). Export is disabled so an incomplete list is never mistaken for the stored one.`,
     );
     return;
   }
   const choice = await showConfirmWithCheckbox(
     "Export saved connections (secrets and session tokens optional)",
-    "Save your saved connections to a JSON file. Secret keys and session tokens are left out unless you tick the box below. Names, endpoints, regions, and access keys are always included.",
+    "Save your saved connections to a JSON file. Secret keys and session tokens are left out unless you tick the box below. SFTP passwords, key passphrases and SSH private keys are secrets too, and the same box writes them as plain text. Names, endpoints, regions, access keys and SFTP host keys are always included.",
     {
       okLabel: "Export",
       cancelLabel: "Cancel",
       checkboxLabel:
-        "Include secret keys and session tokens (written as plain text)",
+        "Include secret keys, session tokens, SFTP passwords, key passphrases and SSH private keys (written as plain text)",
     },
   );
   if (!choice.confirmed) return;
@@ -1603,7 +1650,7 @@ async function exportBookmarksToFile(): Promise<void> {
   const grant = await pickTextExport(
     "s3-sidekick-bookmarks.json",
     includeSecrets
-      ? "Save saved connections (includes secret keys and session tokens)"
+      ? "Save saved connections (includes secrets, SFTP passwords and private keys)"
       : "Save saved connections",
   );
   if (!grant) return;
@@ -1697,9 +1744,101 @@ function showBookmarkEdit(bookmark: Bookmark): void {
       ? "Leave blank to keep the current session token"
       : "Optional";
   }
+  renderBookmarkEditSftp(bookmark);
   const form = document.getElementById("bookmark-edit");
   if (form) form.hidden = false;
   bookmarkEditField("name")?.focus();
+}
+
+const SFTP_AUTH_LABELS: Record<SftpAuthMethod, string> = {
+  password: "Password",
+  key: "Private key",
+  "keyboard-interactive": "Keyboard-interactive",
+};
+
+function setBookmarkEditText(id: string, text: string): void {
+  const el = document.getElementById(id);
+  if (el) el.textContent = text;
+}
+
+/** `user@host:port` for the reset confirmation, with IPv6 hosts bracketed. */
+function sftpEditorLabel(bookmark: Bookmark): string {
+  const { host, port } = parseSftpEndpoint(bookmark.endpoint);
+  const shownHost = host.includes(":") ? `[${host}]` : host;
+  return `${bookmark.access_key}@${shownHost}:${port}`;
+}
+
+/**
+ * An SFTP entry shows its host, port, user, auth method and pinned host key,
+ * and the S3 endpoint and key fields are hidden. The host key can be reset.
+ */
+function renderBookmarkEditSftp(bookmark: Bookmark): void {
+  const sftp = bookmark.protocol === "sftp" ? bookmark.sftp : undefined;
+  for (const field of [
+    "endpoint",
+    "region",
+    "accessKey",
+    "secretKey",
+    "sessionToken",
+  ] as const) {
+    const row = bookmarkEditField(field)?.closest<HTMLElement>(
+      ".bookmark-edit__field",
+    );
+    if (row) row.hidden = sftp !== undefined;
+  }
+  const panel = document.getElementById("bookmark-edit-sftp");
+  if (panel) panel.hidden = sftp === undefined;
+  if (sftp === undefined) return;
+  const { host, port } = parseSftpEndpoint(bookmark.endpoint);
+  setBookmarkEditText("bookmark-edit-sftp-host", host);
+  setBookmarkEditText("bookmark-edit-sftp-port", String(port));
+  setBookmarkEditText("bookmark-edit-sftp-username", bookmark.access_key);
+  setBookmarkEditText("bookmark-edit-sftp-auth", SFTP_AUTH_LABELS[sftp.auth]);
+  setBookmarkEditText(
+    "bookmark-edit-sftp-hostkey",
+    sftp.host_key ? "Pinned" : "Not pinned yet",
+  );
+  const reset = document.getElementById(
+    "bookmark-edit-reset-hostkey",
+  ) as HTMLButtonElement | null;
+  if (reset) reset.disabled = !sftp.host_key;
+}
+
+/** Forget the pinned host key of the SFTP entry being edited, after confirmation. */
+async function resetEditedSftpHostKey(): Promise<void> {
+  const target = editingBookmark;
+  const current = target?.sftp;
+  if (target?.protocol !== "sftp" || !current?.host_key) return;
+  const label = sftpEditorLabel(target);
+  const confirmed = await showConfirm(
+    "Reset host key?",
+    `Reset the saved host key for ${label}? Only do this if the server was reinstalled or its key was replaced on purpose. Until the next key is trusted, a man-in-the-middle could impersonate the server and capture your credentials.`,
+    { okLabel: "Reset", okDanger: true },
+  );
+  if (!confirmed || editingBookmark !== target) return;
+  setBookmarkEditError(null);
+  try {
+    const updated = await updateBookmark(
+      { endpoint: target.endpoint, access_key: target.access_key },
+      { sftp: { host_key: null } },
+    );
+    if (!updated) {
+      setBookmarkEditError("That saved connection is no longer saved.");
+      return;
+    }
+    // The pin must not come back on the next connect (M-15).
+    clearLastSftpPinFor(target.endpoint, target.access_key);
+    const sftp: SftpSettings = { ...current };
+    delete sftp.host_key;
+    editingBookmark = { ...target, sftp };
+    renderBookmarkEditSftp(editingBookmark);
+    setBookmarkStatus(
+      `Reset the host key for ${label}. The next connection asks you to trust the server.`,
+    );
+    await refreshBookmarkListUI();
+  } catch (err) {
+    setBookmarkEditError(`Could not reset the host key: ${friendlyError(err)}`);
+  }
 }
 
 function setBookmarkStatus(message: string): void {
@@ -1718,6 +1857,23 @@ async function saveBookmarkEdit(): Promise<void> {
   const secretKey = bookmarkEditField("secretKey")?.value.trim() ?? "";
   const sessionToken = bookmarkEditField("sessionToken")?.value.trim() ?? "";
   const accessKeyChanged = accessKey !== target.access_key;
+
+  // SFTP entries change their name here. Host, port, user, auth and key stay as
+  // saved; the connection form is where those are re-entered.
+  if (target.protocol === "sftp") {
+    if (!name) {
+      setBookmarkEditError("Enter a name for this connection.");
+      return;
+    }
+    await commitBookmarkEdit(
+      target,
+      editRevision,
+      { name },
+      name,
+      target.endpoint,
+    );
+    return;
+  }
 
   // Same rules as the connect form. A changed access key cannot reuse the old
   // secret, so it must come with a new one.
@@ -1754,6 +1910,17 @@ async function saveBookmarkEdit(): Promise<void> {
   if (sessionToken) patch.session_token = sessionToken;
   else if (accessKeyChanged) patch.session_token = undefined;
 
+  await commitBookmarkEdit(target, editRevision, patch, name, endpoint);
+}
+
+/** Write one saved-connection edit. It closes the form only while it still shows `target`. */
+async function commitBookmarkEdit(
+  target: Bookmark,
+  editRevision: number,
+  patch: BookmarkPatch,
+  name: string,
+  endpoint: string,
+): Promise<void> {
   bookmarkEditSaving = true;
   setBookmarkEditBusy(true);
   setBookmarkEditError(null);
@@ -1808,6 +1975,9 @@ function wireBookmarkEdit(): void {
   document
     .getElementById("bookmark-edit-cancel")
     ?.addEventListener("click", () => hideBookmarkEdit());
+  document
+    .getElementById("bookmark-edit-reset-hostkey")
+    ?.addEventListener("click", () => void resetEditedSftpHostKey());
 }
 
 /**

@@ -7,10 +7,7 @@ import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { isDirectExecution } from "./direct-execution.js";
-import {
-  requiredDraftAssetNames,
-  requiredDraftManifestNames,
-} from "./verify-release-draft.js";
+import { requiredDraftAssetNames } from "./verify-release-draft.js";
 import {
   normalizeUpdaterSignature,
   verifyUpdaterSignature,
@@ -31,6 +28,7 @@ const {
   verifyDownloadedArtifactSignature,
 } = require("./release-signature-gate.cjs");
 const { releaseTargetMatchesCommit } = require("./release-draft-target.cjs");
+const { assertStableReleaseOverridesAllowed } = require("./release-policy.cjs");
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const version = JSON.parse(
@@ -102,7 +100,7 @@ async function verifyUpdaterAssets(assets) {
       verifyDownloadedArtifactSignature(artifactName, artifactPath);
       downloadReleaseAsset(`${owner}/${repository}`, asset.id, signaturePath);
       normalizeUpdaterSignature(signaturePath);
-      verifyUpdaterSignature(artifactPath, signaturePath);
+      verifyUpdaterSignature(artifactPath, signaturePath, version);
     }
   } finally {
     fs.rmSync(temp, { force: true, recursive: true });
@@ -112,6 +110,7 @@ async function verifyUpdaterAssets(assets) {
 async function main() {
   assertProductionSignatureEnvironment(process.env);
   assertNoSignatureSkips(process.env);
+  assertStableReleaseOverridesAllowed(process.env, version);
   assertGitHubCliAuthenticated();
   const commit = currentCommit();
   const release = loadRelease();
@@ -126,19 +125,37 @@ async function main() {
     );
   }
   const assets = listAssets(release.id);
-  const names = new Set(assets.map((asset) => asset.name));
-  for (const name of requiredDraftAssetNames()) {
+  const required = requiredDraftAssetNames();
+  const requiredSet = new Set(required);
+  const duplicates = [];
+  const names = new Set();
+  for (const asset of assets) {
+    if (names.has(asset.name) && !duplicates.includes(asset.name)) {
+      duplicates.push(asset.name);
+    }
+    names.add(asset.name);
+  }
+  if (duplicates.length > 0) {
+    throw new Error(
+      `Published release contains duplicate assets: ${duplicates.join(", ")}.`,
+    );
+  }
+  for (const name of required) {
     if (!names.has(name))
       throw new Error(`Published release is missing ${name}.`);
   }
-  for (const name of requiredDraftManifestNames()) {
-    if (!names.has(name))
-      throw new Error(`Published release is missing ${name}.`);
+  const unexpected = assets
+    .map((asset) => asset.name)
+    .filter((name) => !requiredSet.has(name));
+  if (unexpected.length > 0) {
+    throw new Error(
+      `Published release contains unexpected assets: ${unexpected.join(", ")}.`,
+    );
   }
   verifyReleaseAssetIntegrity({
     assets,
     repository: `${owner}/${repository}`,
-    requiredNames: requiredDraftAssetNames(),
+    requiredNames: required,
     verifyArtifact: verifyDownloadedArtifactSignature,
   });
   await verifyUpdaterAssets(assets);
@@ -148,12 +165,21 @@ async function main() {
       path.join(root, "scripts", "validate-updater-live.js"),
       "--expected-version=current",
     ],
-    { cwd: root, stdio: "inherit" },
+    {
+      cwd: root,
+      stdio: "inherit",
+      env: {
+        ...process.env,
+        UPDATER_LIVE_BASE_URL:
+          process.env.UPDATER_LIVE_BASE_URL ||
+          `https://github.com/${owner}/${repository}/releases/latest/download`,
+      },
+    },
   );
   if (live.error) throw live.error;
   if (live.status !== 0) {
     throw new Error(
-      "Live /releases/latest updater verification failed; beta clients cannot discover this feed.",
+      `Live /releases/latest updater verification failed; ${isPrerelease ? "beta" : "stable"} clients cannot ${isPrerelease ? "discover" : "update from"} this feed.`,
     );
   }
   console.log(`verify-published: ok (${tag}, ${assets.length} assets).`);

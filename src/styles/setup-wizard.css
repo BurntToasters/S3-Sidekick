@@ -29,7 +29,7 @@
 .setup-wizard-card {
   width: min(460px, 92vw);
   max-height: calc(
-    100dvh - max(24px, env(safe-area-inset-top)) -
+    100dvh - var(--titlebar-height, 0px) - max(24px, env(safe-area-inset-top)) -
       max(24px, env(safe-area-inset-bottom))
   );
   overflow-x: hidden;
@@ -112,7 +112,8 @@
 
 .setup-wizard-step__actions {
   display: flex;
-  gap: var(--space-2-5);
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-2-5);
   margin-top: var(--space-3);
   width: 100%;
   justify-content: center;

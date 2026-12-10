@@ -158,11 +158,11 @@ function present(
     const el = els();
 
     el.title.textContent = config.title;
+    el.message.removeAttribute("tabindex");
     if (config.body) {
       // A content dialog scrolls its own body, so the message region takes
       // keyboard focus and the box gets the wider content size.
       el.message.replaceChildren(config.body);
-      el.message.tabIndex = 0;
       el.box.classList.add("dialog-box--content");
     } else {
       el.message.textContent = config.message;
@@ -219,8 +219,6 @@ function present(
     // to reach it, and the focus trap below already includes it.
     el.reveal.tabIndex = 0;
     if (isPassword) {
-      // The accessible name stays constant; the pressed state carries the
-      // revealed/hidden status so screen readers do not hear two labels.
       el.reveal.textContent = "Show";
       el.reveal.setAttribute("aria-label", "Show password");
       el.reveal.setAttribute("aria-pressed", "false");
@@ -269,6 +267,14 @@ function present(
     active = true;
     presentCancel = onCancelForTeardown;
 
+    const messageFocusable =
+      Boolean(config.body) || el.message.scrollHeight > el.message.clientHeight;
+    if (messageFocusable) {
+      el.message.tabIndex = 0;
+    } else {
+      el.message.removeAttribute("tabindex");
+    }
+
     const previouslyFocused =
       document.activeElement instanceof HTMLElement
         ? document.activeElement
@@ -298,9 +304,9 @@ function present(
       // it is part of the trap to match native Tab behavior.
       const candidates: (HTMLElement | null)[] =
         choices !== null
-          ? choiceButtons
+          ? [messageFocusable ? el.message : null, ...choiceButtons]
           : [
-              config.body ? el.message : null,
+              messageFocusable ? el.message : null,
               config.showInput ? el.input : null,
               config.showInput && isPassword ? el.reveal : null,
               showCheckbox ? el.checkbox : null,
@@ -338,6 +344,13 @@ function present(
     function onReveal() {
       const showing = el.input.type === "text";
       el.input.type = showing ? "password" : "text";
+      // The accessible name carries the same verb as the visible text, so a
+      // voice user hears the words they see.
+      el.reveal.textContent = showing ? "Show" : "Hide";
+      el.reveal.setAttribute(
+        "aria-label",
+        showing ? "Show password" : "Hide password",
+      );
       el.reveal.setAttribute("aria-pressed", String(!showing));
       el.input.focus();
     }
@@ -349,9 +362,9 @@ function present(
     function cleanup() {
       presentCancel = null;
       el.overlay.classList.remove("active");
+      el.message.removeAttribute("tabindex");
       if (config.body) {
         el.message.replaceChildren();
-        el.message.removeAttribute("tabindex");
         el.box.classList.remove("dialog-box--content");
       }
       el.cancel.removeEventListener("click", onCancel);

@@ -152,14 +152,38 @@
   line-height: 1.45;
 }
 
+/* The global reset zeroes list padding, which hangs bullets outside the text
+   column. Indent the list so its markers sit inside it. */
+ul.setting-description {
+  padding-inline-start: 1.25em;
+}
+
 .settings-panel .setting-item {
   flex-wrap: wrap;
   row-gap: var(--space-1);
 }
 
-.settings-panel .setting-item > .setting-description:last-child {
+.settings-panel .setting-item > .setting-description:last-child,
+.settings-panel
+  .setting-item:not(.setting-item--stacked)
+  > .setting-description {
   flex: 1 1 100%;
   margin-left: 0;
+  order: 2;
+}
+
+.settings-panel .setting-item:not(.setting-item--stacked) > .security-warning,
+.settings-panel
+  .setting-item:not(.setting-item--stacked)
+  > #security-lock-status {
+  flex: 1 1 100%;
+  margin-left: 0;
+  order: 3;
+}
+
+#settings-update-status[data-tone="error"],
+.setting-note[data-tone="error"] {
+  color: var(--danger-text);
 }
 
 /* Labels wrap at narrow widths instead of pushing into their control. */
@@ -377,7 +401,7 @@
 }
 
 .theme-card--active {
-  border-color: var(--accent);
+  border-color: var(--accent-fg);
   background: var(--glass-bg-subtle);
 }
 

@@ -82,7 +82,7 @@
 
 .copy-move-recent-item:hover {
   color: var(--text-primary);
-  border-color: var(--accent);
+  border-color: var(--accent-fg);
   background: var(--bg-hover);
 }
 

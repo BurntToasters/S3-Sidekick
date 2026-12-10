@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mockInvoke = vi.fn<(...args: unknown[]) => Promise<unknown>>();
@@ -40,7 +41,7 @@ function renderFixture(): void {
       <label for="biometric-toggle"></label>
     </div>
     <button id="biometric-toggle"></button>
-    <div id="lock-view" hidden>
+    <div id="lock-view" class="lock-view" hidden>
       <p id="lock-view-notice" hidden></p>
       <form id="lock-view-form">
         <input id="lock-view-password" type="password" />
@@ -211,6 +212,95 @@ describe("security flows", () => {
       (document.getElementById("security-setup-btn") as HTMLButtonElement)
         .disabled,
     ).toBe(false);
+  });
+
+  // H-10c: while the biometric wait is on screen, Tab stays inside it. The
+  // password field and the other lock-view controls sit behind the overlay.
+  it("keeps Tab inside the biometric wait overlay until the wait ends (H-10)", async () => {
+    let status = makeStatus({
+      initialized: true,
+      encryption_enabled: true,
+      unlocked: false,
+      biometric_available: true,
+      biometric_enrolled: true,
+    });
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "get_security_status") return status;
+      if (cmd === "get_platform_info") return "macos";
+      // The OS prompt never settles on its own in this test.
+      if (cmd === "unlock_biometric") return new Promise(() => undefined);
+      if (cmd === "unlock_security") {
+        status = makeStatus({
+          initialized: true,
+          encryption_enabled: true,
+          unlocked: true,
+          biometric_available: true,
+          biometric_enrolled: true,
+        });
+        return status;
+      }
+      return undefined;
+    });
+
+    const security = await import("../security.ts");
+    const unlocking = security.ensureSecurityReady();
+    await vi.waitFor(() => {
+      expect(document.getElementById("biometric-overlay")?.hidden).toBe(false);
+    });
+
+    const cancel = document.getElementById(
+      "biometric-overlay-cancel",
+    ) as HTMLButtonElement;
+    expect(document.activeElement).toBe(cancel);
+    for (const shiftKey of [false, false, true, true]) {
+      const tab = new KeyboardEvent("keydown", {
+        key: "Tab",
+        shiftKey,
+        bubbles: true,
+        cancelable: true,
+      });
+      document.activeElement?.dispatchEvent(tab);
+      expect(tab.defaultPrevented).toBe(true);
+      expect(document.activeElement).toBe(cancel);
+    }
+
+    // Cancel returns to the password field, and Tab then leaves the overlay.
+    cancel.click();
+    await vi.waitFor(() => {
+      expect(document.getElementById("biometric-overlay")?.hidden).toBe(true);
+    });
+    (document.getElementById("lock-view-password") as HTMLInputElement).value =
+      "supersecret";
+    document
+      .getElementById("lock-view-form")!
+      .dispatchEvent(new Event("submit", { cancelable: true }));
+    await expect(unlocking).resolves.toBe(true);
+  });
+
+  // H-10a: with the custom titlebar, the lock view starts below the titlebar
+  // so the drag strip and window caption buttons stay usable while locked.
+  // jsdom's cascade drops var() offsets, so this reads the authored rule.
+  it("offsets the lock view below the custom titlebar (H-10)", () => {
+    const style = document.createElement("style");
+    style.textContent = readFileSync("src/styles/lock-screen.css", "utf8");
+    document.head.appendChild(style);
+    const lockView = document.getElementById("lock-view") as HTMLElement;
+
+    try {
+      document.body.classList.add("titlebar-custom");
+      expect(lockView.matches("body.titlebar-custom .lock-view")).toBe(true);
+      const rule = Array.from(style.sheet?.cssRules ?? []).find(
+        (candidate): candidate is CSSStyleRule =>
+          candidate instanceof CSSStyleRule &&
+          candidate.selectorText === "body.titlebar-custom .lock-view",
+      );
+      expect(rule?.style.getPropertyValue("top")).toBe(
+        "var(--titlebar-height)",
+      );
+    } finally {
+      document.body.classList.remove("titlebar-custom");
+      style.remove();
+    }
   });
 
   it("unlocks encrypted credentials after biometric fails", async () => {

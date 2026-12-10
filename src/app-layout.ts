@@ -24,6 +24,32 @@ export const FILTER_INPUT_DEBOUNCE_MS = 120;
 const FOCUSABLE_SELECTOR =
   'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
+// Storage can throw when it is disabled or over quota. Layout then falls back
+// to its default widths instead of aborting setup.
+function readLayoutStorage(key: string): string | null {
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeLayoutStorage(key: string, value: string): void {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // The width still applies for this session; it is just not remembered.
+  }
+}
+
+function removeLayoutStorage(key: string): void {
+  try {
+    window.localStorage.removeItem(key);
+  } catch {
+    // Nothing can be stored when storage is unavailable, so nothing to clear.
+  }
+}
+
 let filterInputDebounce: ReturnType<typeof setTimeout> | undefined;
 let modalLayerObserver: MutationObserver | null = null;
 let modalLayerActive = false;
@@ -111,6 +137,11 @@ function setTitle(id: string, title: string): void {
 
 function updateToolbarShortcutTitles(isMac: boolean): void {
   const accel = isMac ? "⌘" : "Ctrl+";
+  setTitle("nav-back", isMac ? "Back (\u2325\u2190)" : "Back (Alt+Left)");
+  setTitle(
+    "nav-forward",
+    isMac ? "Forward (\u2325\u2192)" : "Forward (Alt+Right)",
+  );
   setTitle("btn-new-folder", `New folder (${accel}N)`);
   setTitle("btn-upload", `Upload (${accel}U)`);
   setTitle("palette-hint", `Commands (${accel}K)`);
@@ -291,7 +322,7 @@ function applySidebarWidth(width: number): void {
 export function getActiveModalOverlay(): HTMLElement | null {
   const overlays = Array.from(
     document.querySelectorAll<HTMLElement>(
-      ".modal-overlay.active, .dialog-overlay.active, .support-overlay:not([hidden]), .setup-wizard-overlay:not([hidden]), #palette-overlay:not([hidden])",
+      ".modal-overlay.active, .dialog-overlay.active, .support-overlay:not([hidden]), .setup-wizard-overlay:not([hidden]), #palette-overlay:not([hidden]), #lock-view:not([hidden])",
     ),
   );
   if (overlays.length === 0) return null;
@@ -317,8 +348,10 @@ function getFocusableElements(container: HTMLElement): HTMLElement[] {
   );
 }
 
+/// The lock view is a modal layer too: the page behind it is inert and the
+/// titlebar window controls stay exempt, as they are under other modals.
 const MODAL_OVERLAY_SELECTOR =
-  ".modal-overlay, .dialog-overlay, .support-overlay, .setup-wizard-overlay, #palette-overlay";
+  ".modal-overlay, .dialog-overlay, .support-overlay, .setup-wizard-overlay, #palette-overlay, #lock-view";
 /// Titlebar controls that must stay usable while a modal is open. The drag
 /// handle keeps the window movable; the window buttons stay operable under
 /// the overlay, and everything else in the header is inert like the page.
@@ -453,8 +486,11 @@ export function syncModalLayerState(): void {
 function trapFocusInModalLayer(e: KeyboardEvent): void {
   if (e.key !== "Tab") return;
   const overlay = getActiveModalOverlay();
-  // Dialogs run their own trap, which also covers the dialog's buttons.
-  if (!overlay || overlay.id === "dialog-overlay") return;
+  // Dialogs run their own trap, which also covers the dialog's buttons. The
+  // lock view's trap lives in security.ts, which also confines Tab to the
+  // biometric wait; running both would step focus twice per key press.
+  if (!overlay || overlay.id === "dialog-overlay" || overlay.id === "lock-view")
+    return;
 
   const focusable = getFocusableElements(overlay);
   e.preventDefault();
@@ -674,7 +710,7 @@ export function wireInspectorControls(): void {
   if (!panel || !resizer) return;
 
   const readInspectorWidth = () => panel.getBoundingClientRect().width;
-  const savedWidthRaw = window.localStorage.getItem(INSPECTOR_STORAGE_KEY);
+  const savedWidthRaw = readLayoutStorage(INSPECTOR_STORAGE_KEY);
   const savedWidth = savedWidthRaw ? Number(savedWidthRaw) : NaN;
   const updateInspectorResizerAria = (width: number) => {
     const rounded = Math.round(clampInspectorWidth(width));
@@ -697,7 +733,7 @@ export function wireInspectorControls(): void {
 
   const persistInspectorWidth = (width: number) => {
     preferredInspectorWidth = clampInspectorWidth(width);
-    window.localStorage.setItem(
+    writeLayoutStorage(
       INSPECTOR_STORAGE_KEY,
       String(clampInspectorWidth(width)),
     );
@@ -894,7 +930,7 @@ export function wireLayoutControls(): void {
   const resizer = document.getElementById("sidebar-resizer");
   if (!sidebar || !resizer) return;
 
-  const savedWidthRaw = window.localStorage.getItem(SIDEBAR_STORAGE_KEY);
+  const savedWidthRaw = readLayoutStorage(SIDEBAR_STORAGE_KEY);
   const savedWidth = savedWidthRaw ? Number(savedWidthRaw) : NaN;
   const updateResizerAria = (width: number) => {
     const rounded = Math.round(clampSidebarWidth(width));
@@ -907,7 +943,7 @@ export function wireLayoutControls(): void {
   const persistSidebarWidth = (width: number) => {
     const clamped = clampSidebarWidth(width);
     preferredSidebarWidth = clamped;
-    window.localStorage.setItem(SIDEBAR_STORAGE_KEY, String(clamped));
+    writeLayoutStorage(SIDEBAR_STORAGE_KEY, String(clamped));
   };
   if (Number.isFinite(savedWidth)) {
     preferredSidebarWidth = clampSidebarWidth(savedWidth);
@@ -999,7 +1035,7 @@ export function wireLayoutControls(): void {
   resizer.addEventListener("dblclick", () => {
     if (isMobileSidebarMode()) return;
     // Reset to the CSS default (--sidebar-width: 240px in tokens.css).
-    window.localStorage.removeItem(SIDEBAR_STORAGE_KEY);
+    removeLayoutStorage(SIDEBAR_STORAGE_KEY);
     preferredSidebarWidth = 240;
     applySidebarWidth(240);
     updateResizerAria(240);

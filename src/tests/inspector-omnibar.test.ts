@@ -78,6 +78,10 @@ describe("inspector chrome", () => {
     inspector.setInspectorOpen(true);
     expect(inspector.isInspectorOpen()).toBe(true);
     expect(document.documentElement.dataset.inspectorOpen).toBe("1");
+    // The toggle opens a panel, so it reports expanded state only.
+    const toggle = document.getElementById("btn-inspector") as HTMLElement;
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(toggle.hasAttribute("aria-pressed")).toBe(false);
     expect(
       (document.getElementById("inspector-panel") as HTMLElement).hidden,
     ).toBe(false);
@@ -230,5 +234,59 @@ describe("inspector chrome", () => {
     const inspector = await import("../inspector.ts");
     inspector.setInspectorOpen(true);
     expect(drawer.isDrawerOpen()).toBe(false);
+  });
+});
+
+describe("inspector tab roving focus", () => {
+  beforeEach(() => {
+    delete document.documentElement.dataset.inspectorChromeWired;
+    Object.defineProperty(window, "matchMedia", {
+      writable: true,
+      value: vi.fn().mockImplementation(() => ({
+        matches: false,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      })),
+    });
+    document.body.innerHTML = `
+      <div id="main-layout"></div>
+      <aside id="inspector-panel" hidden>
+        <div class="inspector-tabs" role="tablist">
+          <button type="button" class="inspector-tab" role="tab" data-inspector-tab="preview">Preview</button>
+          <button type="button" class="inspector-tab" role="tab" data-inspector-tab="details">Details</button>
+          <button type="button" class="inspector-tab" role="tab" data-inspector-tab="permissions" hidden>Permissions</button>
+          <button type="button" class="inspector-tab" role="tab" data-inspector-tab="metadata" hidden>Metadata</button>
+        </div>
+      </aside>
+      <div id="inspector-resizer" hidden></div>
+      <button id="btn-inspector"></button>
+      <div id="inspector-pane-preview" hidden></div>
+      <div id="inspector-pane-info" hidden></div>
+      <div id="inspector-empty" hidden></div>
+      <div id="inspector-preview-body"></div>
+      <div id="preview-body"></div>
+      <div id="preview-overlay"></div>
+    `;
+    vi.resetModules();
+  });
+
+  it("skips hidden S3-only tabs when arrowing across the Inspector tabs", async () => {
+    // SFTP hides Permissions and Metadata; arrow keys must wrap past them.
+    const { state } = await import("../state.ts");
+    state.protocol = "sftp";
+    const inspector = await import("../inspector.ts");
+    inspector.wireInspectorChrome();
+    const details = document.querySelector<HTMLElement>(
+      '[data-inspector-tab="details"]',
+    )!;
+    const preview = document.querySelector<HTMLElement>(
+      '[data-inspector-tab="preview"]',
+    )!;
+
+    details.focus();
+    details.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }),
+    );
+    expect(document.activeElement).toBe(preview);
   });
 });

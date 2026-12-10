@@ -25,7 +25,10 @@ test("npm run u propagates versions through sync-version", () => {
   );
   assert.match(packageJson.scripts.u, /npm run sync-version/);
   assert.doesNotMatch(packageJson.scripts.u, /update-metainfo\.js/);
-  assert.doesNotMatch(packageJson.scripts["workspace:bootstrap"], /update-metainfo\.js/);
+  assert.doesNotMatch(
+    packageJson.scripts["workspace:bootstrap"],
+    /update-metainfo\.js/,
+  );
 });
 
 const ACTIVE = "> [!NOTE]\n> 🅱️ This is a beta build.";
@@ -44,10 +47,7 @@ test("syncBetaBanner hides the banner for stable versions", () => {
 
 test("syncBetaBanner keeps CRLF line endings", () => {
   const crlf = (text) => text.replace(/\n/g, "\r\n");
-  assert.equal(
-    syncBetaBanner(crlf(doc(ACTIVE)), "0.12.0"),
-    crlf(doc(HIDDEN)),
-  );
+  assert.equal(syncBetaBanner(crlf(doc(ACTIVE)), "0.12.0"), crlf(doc(HIDDEN)));
   assert.equal(
     syncBetaBanner(crlf(doc(HIDDEN)), "0.12.1-beta.1"),
     crlf(doc(ACTIVE)),

@@ -21,7 +21,8 @@
     border-color var(--transition-smooth);
 }
 
-.info-tab:hover {
+/* The active tab keeps its accent colour on hover. */
+.info-tab:hover:not(.info-tab--active) {
   color: var(--text);
 }
 
@@ -32,7 +33,7 @@
 
 .info-tab--active {
   color: var(--accent-fg);
-  border-bottom-color: var(--accent);
+  border-bottom-color: var(--accent-fg);
 }
 
 /* Paths and ETags wrap at slashes and long tokens instead of breaking mid-word.

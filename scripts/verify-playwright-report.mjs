@@ -84,7 +84,11 @@ export function verifyPlaywrightReport(report, manifest) {
       : process.env.GITHUB_SHA || null;
   if (expectedCommit) {
     const reportedCommit = String(report.config?.metadata?.commit ?? "");
-    if (reportedCommit && reportedCommit !== expectedCommit) {
+    if (!reportedCommit) {
+      problems.push(
+        `Playwright report is missing config.metadata.commit; expected ${expectedCommit}.`,
+      );
+    } else if (reportedCommit !== expectedCommit) {
       problems.push(
         `Playwright report was produced at ${reportedCommit}, expected ${expectedCommit}: the report does not belong to this tree.`,
       );

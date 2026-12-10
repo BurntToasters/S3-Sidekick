@@ -32,6 +32,7 @@ const result = spawnSync(
   "cargo",
   [
     "test",
+    "--locked",
     "--manifest-path",
     path.join(root, "src-tauri", "Cargo.toml"),
     "--bin",

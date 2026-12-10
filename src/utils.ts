@@ -273,6 +273,10 @@ export function friendlyError(err: unknown): string {
   // Backend messages quote keys, bucket names and paths. Classify only the
   // surrounding text so a name like "timeout-dns-500" cannot rewrite it.
   const text = msg.replace(/'[^']*'/g, "''").replace(/"[^"]*"/g, '""');
+  // SFTP connect failures name their phase ("Timed out resolving the host.",
+  // "Timed out during the SSH handshake"). Those are specific and already
+  // user-facing, so they pass through instead of the S3 "endpoint" wording.
+  if (/^Timed out /.test(msg)) return msg;
   if (statusToken(403).test(text) || /Forbidden|AccessDenied/i.test(text))
     return "Access denied. Check your credentials and permissions.";
   if (
@@ -304,7 +308,11 @@ export function friendlyError(err: unknown): string {
   // developer-facing and can leak internal identifiers, so show a generic
   // sentence and let the Activity log hold the detail.
   if (
-    /^(TypeError|ReferenceError|RangeError|SyntaxError)\b/.test(text) ||
+    err instanceof TypeError ||
+    err instanceof ReferenceError ||
+    err instanceof RangeError ||
+    err instanceof SyntaxError ||
+    /^(TypeError|ReferenceError|RangeError|SyntaxError)\b/.test(raw) ||
     /Cannot read propert|is not a function|is not defined|is not iterable|Unexpected response shape/i.test(
       text,
     )
@@ -338,11 +346,6 @@ export function parseJsonArray(raw: string): unknown[] | null {
     // Malformed JSON is an expected input shape here; callers branch on null.
     return null;
   }
-}
-
-export function reportError(message: string, err: unknown): string {
-  const detail = friendlyError(err);
-  return detail ? `${message}: ${detail}` : message;
 }
 
 /// Endpoints on this machine or the local network. They stay reachable when

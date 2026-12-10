@@ -93,7 +93,8 @@ pub(super) async fn get_object_acl_output(
             Err(format!(
                 "Failed to read the ACL for '{}'; refusing to continue without confirmed ACL \
                  identity. This operation needs the 's3:GetObjectAcl' permission: {}",
-                key, err
+                key,
+                redact_sensitive(&err.to_string())
             ))
         }
     }
@@ -262,7 +263,8 @@ pub(super) async fn source_tag_state_for_object(
             return Err(format!(
                 "Failed to read tags for '{}'; refusing to continue without confirmed tag \
                  identity. This operation needs the 's3:GetObjectTagging' permission: {}",
-                key, err
+                key,
+                redact_sensitive(&err.to_string())
             ));
         }
     };

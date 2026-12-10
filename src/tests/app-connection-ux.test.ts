@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Bookmark } from "../bookmarks.ts";
 
 const connectMock = vi.fn(async () => "us-east-1");
 const disconnectMock = vi.fn(async () => true);
@@ -15,10 +16,14 @@ const renderBookmarkBarMock = vi.fn();
 const isEndpointBookmarkedMock = vi.fn(() => false);
 const renderBookmarkListMock = vi.fn();
 const removeBookmarkMock = vi.fn(async () => undefined);
+const updateBookmarkMock = vi.fn(async () => true);
 const logActivityMock = vi.fn();
 const setStatusMock = vi.fn();
 const clearFilterInputDebounceMock = vi.fn();
 const showConfirmMock = vi.fn<(...args: unknown[]) => Promise<boolean>>();
+const showPromptMock = vi.fn<(...args: unknown[]) => Promise<string | null>>(
+  async () => null,
+);
 const requestCloseInspectorMock = vi.fn<() => Promise<boolean>>(
   async () => true,
 );
@@ -57,6 +62,7 @@ vi.mock("../bookmarks.ts", () => ({
   isEndpointBookmarked: isEndpointBookmarkedMock,
   renderBookmarkList: renderBookmarkListMock,
   removeBookmark: removeBookmarkMock,
+  updateBookmark: updateBookmarkMock,
 }));
 
 vi.mock("../activity-log.ts", () => ({
@@ -69,10 +75,12 @@ vi.mock("../app-status.ts", () => ({
 
 vi.mock("../app-layout.ts", () => ({
   clearFilterInputDebounce: clearFilterInputDebounceMock,
+  setSidebarOpen: vi.fn(),
 }));
 
 vi.mock("../dialogs.ts", () => ({
   showConfirm: showConfirmMock,
+  showPrompt: showPromptMock,
 }));
 
 vi.mock("../inspector.ts", () => ({
@@ -94,7 +102,10 @@ function renderFixture(): void {
     <input id="conn-region" />
     <input id="conn-access-key" />
     <input id="conn-secret-key" />
-    <button id="bookmark-save-btn"></button>
+    <input id="conn-name" />
+    <button type="button" id="secret-key-toggle">Show</button>
+    <button type="button" id="reconnect-card-btn">Reconnect</button>
+    <button id="bookmark-save-btn"><span id="bookmark-save-icon" class="lucide-icon"></span>Save connection</button>
     <p id="conn-form-error" hidden></p>
     <span id="status"></span>
   `;
@@ -352,6 +363,73 @@ describe("connection UX polish", () => {
     state.connectionId = "";
   });
 
+  it("declining a cleartext confirm for a second connect leaves the running connect's busy state alone", async () => {
+    let resolveConnect!: (value: string) => void;
+    connectMock.mockImplementation(
+      () =>
+        new Promise<string>((resolve) => {
+          resolveConnect = resolve;
+        }),
+    );
+    const app = await import("../app-connection.ts");
+    const { state } = await import("../state.ts");
+    (document.getElementById("conn-endpoint") as HTMLInputElement).value =
+      "https://alpha.example.com";
+    (document.getElementById("conn-access-key") as HTMLInputElement).value =
+      "AKIA";
+    (document.getElementById("conn-secret-key") as HTMLInputElement).value =
+      "secret";
+
+    const first = app.handleConnect();
+    await vi.waitFor(() => expect(connectMock).toHaveBeenCalledTimes(1));
+    const btn = document.getElementById("connect-btn") as HTMLButtonElement;
+
+    // A second connect to plain HTTP is declined while the first still runs.
+    (document.getElementById("conn-endpoint") as HTMLInputElement).value =
+      "http://storage.example.com";
+    showConfirmMock.mockResolvedValueOnce(false);
+    await app.handleConnect();
+
+    expect(showConfirmMock).toHaveBeenCalledTimes(1);
+    expect(btn.dataset.busy).toBe("true");
+    expect(state.connecting).toBe(true);
+
+    resolveConnect("us-east-1");
+    await first;
+    expect(connectMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports a test session that fails to close instead of swallowing it", async () => {
+    const { state } = await import("../state.ts");
+    connectMock.mockImplementation(async () => {
+      state.connected = true;
+      state.connectionId = "conn-test";
+      return "us-east-1";
+    });
+    disconnectMock.mockRejectedValueOnce(new Error("socket already closed"));
+    const app = await import("../app-connection.ts");
+    (document.getElementById("conn-endpoint") as HTMLInputElement).value =
+      "https://alpha.example.com";
+    (document.getElementById("conn-access-key") as HTMLInputElement).value =
+      "AKIA";
+    (document.getElementById("conn-secret-key") as HTMLInputElement).value =
+      "secret";
+
+    await app.handleTestConnection();
+
+    expect(disconnectMock).toHaveBeenCalledWith("conn-test");
+    expect(setStatusMock).toHaveBeenLastCalledWith(
+      expect.stringContaining("cleanup failed"),
+      8000,
+    );
+    expect(logActivityMock).toHaveBeenCalledWith(
+      expect.stringContaining("cleanup failed"),
+      "error",
+    );
+    state.connected = false;
+    state.connectionId = "";
+  });
+
   it("cancelling during credential save tears down the unpublished session", async () => {
     let resolveSave: (() => void) | null = null;
     saveConnectionMock.mockImplementation(
@@ -437,6 +515,81 @@ describe("connection UX polish", () => {
     await testing;
     expect(disconnectMock).toHaveBeenCalledWith("conn-test");
     state.connectionId = "";
+  });
+});
+
+describe("header + and New connection with a live session", () => {
+  beforeEach(async () => {
+    vi.resetModules();
+    disconnectMock.mockReset().mockResolvedValue(true);
+    showConfirmMock.mockReset().mockResolvedValue(true);
+    requestCloseInspectorMock.mockReset().mockResolvedValue(true);
+    setStatusMock.mockReset();
+    renderFixture();
+    const { state } = await import("../state.ts");
+    state.connected = true;
+    state.connectionId = "conn-live";
+    state.activeTransferCount = 1;
+  });
+
+  afterEach(async () => {
+    const { state } = await import("../state.ts");
+    state.connected = false;
+    state.connectionId = "";
+    state.activeTransferCount = 0;
+  });
+
+  it("keeps the session and never disconnects when the transfer warning is declined", async () => {
+    const app = await import("../app-connection.ts");
+    const { state } = await import("../state.ts");
+    showConfirmMock.mockResolvedValueOnce(false);
+
+    await app.handleNewConnection();
+
+    expect(showConfirmMock).toHaveBeenCalledTimes(1);
+    expect(disconnectMock).not.toHaveBeenCalled();
+    expect(state.connected).toBe(true);
+    expect(state.connectionId).toBe("conn-live");
+  });
+
+  it("disconnects the live session once the transfer warning is accepted", async () => {
+    const app = await import("../app-connection.ts");
+    showConfirmMock.mockResolvedValueOnce(true);
+
+    await app.handleNewConnection();
+
+    expect(showConfirmMock).toHaveBeenCalledTimes(1);
+    expect(disconnectMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("switcher and + action failures are reported (pure logic)", () => {
+  beforeEach(() => {
+    vi.resetModules();
+    setStatusMock.mockReset();
+    logActivityMock.mockReset();
+  });
+
+  it("reports the status line and an error log entry as '<label> failed: <message>'", async () => {
+    const { reportAsyncActionFailure } =
+      await import("../async-action-report.ts");
+
+    reportAsyncActionFailure("Start new connection", new Error("Boom"));
+
+    const message = "Start new connection failed: Boom";
+    expect(setStatusMock).toHaveBeenCalledWith(message);
+    expect(logActivityMock).toHaveBeenCalledWith(message, "error");
+  });
+
+  it("uses the friendly form of a non-Error rejection", async () => {
+    const { reportAsyncActionFailure } =
+      await import("../async-action-report.ts");
+
+    reportAsyncActionFailure("Lock now", "AccessDenied: nope");
+
+    expect(setStatusMock).toHaveBeenCalledWith(
+      "Lock now failed: Access denied. Check your credentials and permissions.",
+    );
   });
 });
 
@@ -670,5 +823,273 @@ describe("last-used marker label (pure logic)", () => {
     expect(app.lastUsedLabel(Number.NaN, now)).toBe(null);
     expect(app.lastUsedLabel(now + 120_000, now)).toBe(null);
     expect(app.lastUsedLabel(now - 40 * 86_400_000, now)).toBe(null);
+  });
+});
+
+describe("busy state, form reset, and saved-connection controls", () => {
+  const WORK: Bookmark = {
+    name: "Work",
+    endpoint: "https://s3.example.test",
+    region: "us-east-1",
+    access_key: "AKIA",
+    secret_key: "sek",
+  };
+
+  function fillS3Form(): void {
+    (document.getElementById("conn-endpoint") as HTMLInputElement).value =
+      "https://s3.example.test";
+    (document.getElementById("conn-region") as HTMLInputElement).value =
+      "us-east-1";
+    (document.getElementById("conn-access-key") as HTMLInputElement).value =
+      "AKIA";
+    (document.getElementById("conn-secret-key") as HTMLInputElement).value =
+      "sek";
+  }
+
+  function fillSavedList(): HTMLElement {
+    const list = document.getElementById("conn-saved-list") as HTMLElement;
+    list.innerHTML =
+      `<li class="bookmark-item" data-index="0">` +
+      `<button type="button" class="bookmark__edit">Edit</button>` +
+      `</li>`;
+    return list;
+  }
+
+  function saveLabel(): string {
+    return (
+      document.getElementById("bookmark-save-btn")?.textContent ?? ""
+    ).trim();
+  }
+
+  beforeEach(async () => {
+    vi.resetModules();
+    disconnectMock.mockReset().mockResolvedValue(true);
+    showConfirmMock.mockReset().mockResolvedValue(true);
+    showPromptMock.mockReset().mockResolvedValue(null);
+    updateBookmarkMock.mockReset().mockResolvedValue(true);
+    saveConnectionMock.mockReset().mockResolvedValue(undefined);
+    setStatusMock.mockReset();
+    renderFixture();
+    const { state } = await import("../state.ts");
+    state.connected = false;
+    state.connecting = false;
+    state.connectionId = "";
+    state.activeTransferCount = 0;
+  });
+
+  afterEach(async () => {
+    const { state } = await import("../state.ts");
+    state.connected = false;
+    state.connecting = false;
+    state.connectionId = "";
+    state.activeTransferCount = 0;
+  });
+
+  it("disables the reconnect card and the saved-connection buttons while a connect is busy", async () => {
+    let finishConnect: (region: string) => void = () => undefined;
+    connectMock.mockImplementationOnce(
+      () =>
+        new Promise<string>((resolve) => {
+          finishConnect = resolve;
+        }),
+    );
+    const list = fillSavedList();
+    fillS3Form();
+    const app = await import("../app-connection.ts");
+
+    const pending = app.handleConnect();
+    await vi.waitFor(() => expect(connectMock).toHaveBeenCalled());
+
+    const reconnect = document.getElementById(
+      "reconnect-card-btn",
+    ) as HTMLButtonElement;
+    expect(reconnect.disabled).toBe(true);
+    expect(list.querySelector("button")?.disabled).toBe(true);
+
+    finishConnect("us-east-1");
+    await pending;
+  });
+
+  it("ignores New connection while a connect is busy, so typed details survive", async () => {
+    let finishConnect: (region: string) => void = () => undefined;
+    connectMock.mockImplementationOnce(
+      () =>
+        new Promise<string>((resolve) => {
+          finishConnect = resolve;
+        }),
+    );
+    fillS3Form();
+    const app = await import("../app-connection.ts");
+    const pending = app.handleConnect();
+    await vi.waitFor(() => expect(connectMock).toHaveBeenCalled());
+
+    await app.handleNewConnection();
+
+    expect(
+      (document.getElementById("conn-endpoint") as HTMLInputElement).value,
+    ).toBe("https://s3.example.test");
+
+    finishConnect("us-east-1");
+    await pending;
+  });
+
+  it("re-masks a revealed secret when starting a new connection", async () => {
+    const secret = document.getElementById(
+      "conn-secret-key",
+    ) as HTMLInputElement;
+    const toggle = document.getElementById(
+      "secret-key-toggle",
+    ) as HTMLButtonElement;
+    secret.type = "text";
+    toggle.textContent = "Hide";
+    toggle.setAttribute("aria-pressed", "true");
+    const app = await import("../app-connection.ts");
+
+    await app.handleNewConnection();
+
+    expect(secret.type).toBe("password");
+    expect(toggle.textContent).toBe("Show");
+  });
+
+  it("does not switch to edit mode when the disconnect is declined", async () => {
+    const { state } = await import("../state.ts");
+    state.connected = true;
+    state.connectionId = "conn-live";
+    state.activeTransferCount = 1;
+    showConfirmMock.mockResolvedValueOnce(false);
+    const app = await import("../app-connection.ts");
+
+    app.editSavedConnectionInline(WORK);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(disconnectMock).not.toHaveBeenCalled();
+    expect(saveLabel()).toBe("Save connection");
+    expect(
+      (document.getElementById("conn-name") as HTMLInputElement).value,
+    ).toBe("");
+  });
+
+  it("switches to edit mode once the disconnect is confirmed", async () => {
+    const { state } = await import("../state.ts");
+    state.connected = true;
+    state.connectionId = "conn-live";
+    state.activeTransferCount = 1;
+    showConfirmMock.mockResolvedValueOnce(true);
+    // The backend ends the session; the mock has to clear the state the same way.
+    disconnectMock.mockImplementationOnce(async () => {
+      state.connected = false;
+      state.connectionId = "";
+      return true;
+    });
+    const app = await import("../app-connection.ts");
+
+    app.editSavedConnectionInline(WORK);
+
+    await vi.waitFor(() => expect(saveLabel()).toBe("Update connection"));
+    expect(disconnectMock).toHaveBeenCalled();
+    expect(
+      (document.getElementById("conn-name") as HTMLInputElement).value,
+    ).toBe("Work");
+  });
+
+  it("keeps the save button's icon when the edit label changes", async () => {
+    const app = await import("../app-connection.ts");
+    const icon = document.getElementById("bookmark-save-icon");
+    const saveBtn = document.getElementById(
+      "bookmark-save-btn",
+    ) as HTMLButtonElement;
+
+    app.editSavedConnectionInline(WORK);
+
+    expect(saveLabel()).toBe("Update connection");
+    expect(document.getElementById("bookmark-save-icon")).toBe(icon);
+    expect(saveBtn.contains(icon)).toBe(true);
+  });
+
+  it("leaves saved-connection rows out of the tab order after a connect ends", async () => {
+    const list = fillSavedList();
+    fillS3Form();
+    connectMock.mockRejectedValueOnce(new Error("Refused."));
+    const app = await import("../app-connection.ts");
+
+    await app.handleConnect();
+
+    const row = list.querySelector("li") as HTMLElement;
+    expect(row.hasAttribute("tabindex")).toBe(false);
+    expect(list.querySelector("button")?.disabled).toBe(false);
+  });
+
+  /** A connect that leaves a live session, as the real connect does. */
+  function connectPublishesSession(): void {
+    connectMock.mockImplementationOnce(async () => {
+      const { state } = await import("../state.ts");
+      state.connected = true;
+      state.connectionId = "conn-1";
+      state.endpoint = "https://s3.example.test";
+      return "us-east-1";
+    });
+  }
+
+  it("does not write a prompted secret to the last connection when the store is declined", async () => {
+    connectPublishesSession();
+    showPromptMock.mockResolvedValueOnce("typed-secret");
+    showConfirmMock.mockResolvedValueOnce(false);
+    const app = await import("../app-connection.ts");
+
+    await app.switchToBookmark(
+      "Work",
+      "https://s3.example.test",
+      "us-east-1",
+      "AKIA",
+      "",
+      "",
+    );
+
+    expect(showConfirmMock).toHaveBeenCalledWith(
+      "Store secret key?",
+      expect.any(String),
+      expect.anything(),
+    );
+    expect(updateBookmarkMock).not.toHaveBeenCalled();
+    // Only the connect's record exists, and it keeps no secret.
+    expect(saveConnectionMock).toHaveBeenCalledTimes(1);
+    expect(saveConnectionMock).toHaveBeenCalledWith(
+      "conn-1",
+      "https://s3.example.test",
+      "us-east-1",
+      "AKIA",
+      "",
+      "",
+    );
+  });
+
+  it("writes an agreed prompted secret to the last connection after storing it", async () => {
+    connectPublishesSession();
+    showPromptMock.mockResolvedValueOnce("typed-secret");
+    showConfirmMock.mockResolvedValueOnce(true);
+    const app = await import("../app-connection.ts");
+
+    await app.switchToBookmark(
+      "Work",
+      "https://s3.example.test",
+      "us-east-1",
+      "AKIA",
+      "",
+      "",
+    );
+
+    expect(updateBookmarkMock).toHaveBeenCalledWith(
+      { endpoint: "https://s3.example.test", access_key: "AKIA" },
+      { secret_key: "typed-secret" },
+    );
+    expect(saveConnectionMock).toHaveBeenCalledTimes(2);
+    expect(saveConnectionMock).toHaveBeenLastCalledWith(
+      "conn-1",
+      "https://s3.example.test",
+      "us-east-1",
+      "AKIA",
+      "typed-secret",
+      "",
+    );
   });
 });

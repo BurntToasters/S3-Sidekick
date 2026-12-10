@@ -127,7 +127,6 @@ pub(crate) struct RollbackBackupInfo {
     pub(super) active: bool,
 }
 
-#[allow(dead_code)] // expose to the Tauri handler; registration lives in main.rs
 fn valid_rollback_namespace(namespace: &str) -> bool {
     !namespace.is_empty()
         && !namespace.contains('/')
@@ -140,7 +139,6 @@ fn valid_rollback_namespace(namespace: &str) -> bool {
 /// List every rollback namespace in a bucket so the user can resolve one left
 /// behind by an interrupted copy or move. Namespaces belonging to an operation
 /// running in this process are marked active and cannot be deleted.
-#[allow(dead_code)] // expose to the Tauri handler; registration lives in main.rs
 #[tauri::command]
 pub(crate) async fn list_rollback_backups(
     state: tauri::State<'_, AppState>,
@@ -186,7 +184,6 @@ pub(crate) async fn list_rollback_backups(
 /// The backups may hold the only copy of an overwritten destination, so this
 /// never runs from the renderer silently. Active namespaces and keys outside
 /// the requested namespace are refused.
-#[allow(dead_code)] // expose to the Tauri handler; registration lives in main.rs
 #[tauri::command]
 pub(crate) async fn delete_rollback_backups(
     app: tauri::AppHandle,
@@ -368,10 +365,13 @@ pub(super) async fn remove_backup_object(
             })?;
         request = request.if_match(etag);
     }
-    request
-        .send()
-        .await
-        .map_err(|err| format!("failed to remove backup '{}': {}", backup.backup_key, err))?;
+    request.send().await.map_err(|err| {
+        format!(
+            "failed to remove backup '{}': {}",
+            backup.backup_key,
+            redact_sensitive(&err.to_string())
+        )
+    })?;
     Ok(())
 }
 
@@ -380,6 +380,43 @@ pub(super) async fn remove_backup_object(
 /// delete; it takes the conditional unversioned path instead.
 pub(super) fn rollback_version_id(version_id: Option<&str>) -> Option<&str> {
     immutable_version_id(version_id)
+}
+
+/// A rollback removal of one object generation. An immutable version ID deletes
+/// that exact version and sends no `If-Match`: some providers reject a
+/// conditional header alongside `version_id` (L-02). Otherwise the delete is
+/// conditioned on the observed ETag.
+pub(super) fn rollback_delete_request(
+    client: &Client,
+    bucket: &str,
+    key: &str,
+    version_id: Option<&str>,
+    etag: &str,
+) -> aws_sdk_s3::operation::delete_object::builders::DeleteObjectFluentBuilder {
+    let request = client.delete_object().bucket(bucket).key(key);
+    match rollback_version_id(version_id) {
+        Some(version_id) => request.version_id(version_id),
+        None => request.if_match(etag),
+    }
+}
+
+/// Whether a HEAD of a retained backup proves it is the object that was saved.
+/// Fails closed: a missing or blank fingerprint on either side never matches,
+/// so the replacement is kept instead of deleted on size alone.
+fn backup_head_matches(
+    expected_size: i64,
+    expected_etag: Option<&str>,
+    head_size: Option<i64>,
+    head_etag: Option<&str>,
+) -> bool {
+    if head_size != Some(expected_size) {
+        return false;
+    }
+    let expected = expected_etag
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let actual = head_etag.map(str::trim).filter(|value| !value.is_empty());
+    matches!((expected, actual), (Some(expected), Some(actual)) if expected == actual)
 }
 
 /// MinIO E2E entry points for the private copy and rollback internals.
@@ -491,14 +528,15 @@ pub(super) async fn rollback_prefix_copy_unbounded(
 
         if let Some(version_id) = rollback_version_id(replacement.destination_version_id.as_deref())
         {
-            let result = client
-                .delete_object()
-                .bucket(bucket)
-                .key(&backup.destination_key)
-                .version_id(version_id)
-                .if_match(&replacement.destination_etag)
-                .send()
-                .await;
+            let result = rollback_delete_request(
+                client,
+                bucket,
+                &backup.destination_key,
+                Some(version_id),
+                &replacement.destination_etag,
+            )
+            .send()
+            .await;
             if let Err(err) = result {
                 failures.push(format!(
                     "could not remove transaction version '{}' of '{}': {}; retained backup '{}'",
@@ -574,12 +612,6 @@ pub(super) async fn rollback_prefix_copy_unbounded(
             // Stage the restore before deleting the replacement: prove the
             // backup object is still readable and unchanged, so the delete is
             // never followed by a restore that cannot find its source.
-            let backup_etag = backup
-                .source_info
-                .etag
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty());
             let backup_ready = {
                 let mut request = client.head_object().bucket(bucket).key(&backup.backup_key);
                 if let Some(version_id) = backup.source_info.version_id.as_deref() {
@@ -590,12 +622,12 @@ pub(super) async fn rollback_prefix_copy_unbounded(
                     result = request.send() => result.ok(),
                 };
                 result.is_some_and(|head| {
-                    let size_matches = head.content_length() == Some(backup.source_info.size);
-                    let etag_matches = backup_etag.is_none_or(|expected| {
-                        head.e_tag()
-                            .is_some_and(|actual| actual.trim() == expected.trim())
-                    });
-                    size_matches && etag_matches
+                    backup_head_matches(
+                        backup.source_info.size,
+                        backup.source_info.etag.as_deref(),
+                        head.content_length(),
+                        head.e_tag(),
+                    )
                 })
             };
             if !backup_ready {
@@ -619,24 +651,27 @@ pub(super) async fn rollback_prefix_copy_unbounded(
                 ));
                 continue;
             }
-            if let Err(err) = copy_one(
-                client,
-                bucket,
-                &backup.backup_key,
-                bucket,
+            match classify_backup_restore_result(
                 &backup.destination_key,
-                Some(backup.source_info.clone()),
-                false,
-                provider,
-                &rollback_cancel,
-            )
-            .await
-            {
-                failures.push(format!(
-                    "could not recreate '{}' without overwriting a concurrent writer: {}; the destination is currently missing and retained backup '{}' is its only copy",
-                    backup.destination_key, err, backup.backup_key
-                ));
-                continue;
+                &backup.backup_key,
+                copy_one(
+                    client,
+                    bucket,
+                    &backup.backup_key,
+                    bucket,
+                    &backup.destination_key,
+                    Some(backup.source_info.clone()),
+                    false,
+                    provider,
+                    &rollback_cancel,
+                )
+                .await,
+            ) {
+                BackupRestoreOutcome::Restored => {}
+                BackupRestoreOutcome::RetainBackup(message) => {
+                    failures.push(message);
+                    continue;
+                }
             }
         }
 
@@ -699,14 +734,13 @@ pub(super) async fn rollback_prefix_copy_unbounded(
                 continue;
             }
         }
-        let mut request = client
-            .delete_object()
-            .bucket(bucket)
-            .key(&receipt.destination_key)
-            .if_match(&receipt.destination_etag);
-        if let Some(version_id) = version_id {
-            request = request.version_id(version_id);
-        }
+        let request = rollback_delete_request(
+            client,
+            bucket,
+            &receipt.destination_key,
+            version_id,
+            &receipt.destination_etag,
+        );
         if let Err(err) = request.send().await {
             failures.push(format!(
                 "could not conditionally remove newly created destination '{}': {}",
@@ -716,6 +750,32 @@ pub(super) async fn rollback_prefix_copy_unbounded(
     }
 
     failures
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BackupRestoreOutcome {
+    Restored,
+    RetainBackup(String),
+}
+
+fn classify_backup_restore_result(
+    destination_key: &str,
+    backup_key: &str,
+    result: Result<DestinationIdentity, String>,
+) -> BackupRestoreOutcome {
+    match result {
+        Ok(restored) if restored.ownership_ambiguous => BackupRestoreOutcome::RetainBackup(
+            format!(
+                "restored '{}' with ambiguous ownership; retained backup '{}'",
+                destination_key, backup_key
+            ),
+        ),
+        Ok(_) => BackupRestoreOutcome::Restored,
+        Err(err) => BackupRestoreOutcome::RetainBackup(format!(
+            "could not recreate '{}' without overwriting a concurrent writer: {}; the destination is currently missing and retained backup '{}' is its only copy",
+            destination_key, err, backup_key
+        )),
+    }
 }
 
 /// Bound automatic rollback per request, never with a deadline that can strike
@@ -734,4 +794,188 @@ pub(super) async fn rollback_prefix_copy(
     provider: StorageProviderKind,
 ) -> Vec<String> {
     rollback_prefix_copy_unbounded(client, bucket, created_destinations, backups, provider).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aws_sdk_s3::config::Region;
+
+    fn offline_client() -> Client {
+        Client::from_conf(
+            aws_sdk_s3::Config::builder()
+                .behavior_version_latest()
+                .region(Region::new("us-east-1"))
+                .build(),
+        )
+    }
+
+    /// The (version_id, if_match) pair the delete request would send.
+    fn sent_conditions(
+        request: &aws_sdk_s3::operation::delete_object::builders::DeleteObjectFluentBuilder,
+    ) -> (Option<String>, Option<String>) {
+        let input = request.as_input();
+        (input.get_version_id().clone(), input.get_if_match().clone())
+    }
+
+    #[test]
+    fn immutable_version_delete_sends_no_if_match() {
+        // Some providers reject If-Match alongside version_id (L-02).
+        let client = offline_client();
+        let request = rollback_delete_request(&client, "b", "k", Some("v1"), "etag-1");
+        assert_eq!(sent_conditions(&request), (Some("v1".to_string()), None));
+    }
+
+    #[test]
+    fn unversioned_and_null_deletes_are_conditioned_on_the_etag() {
+        let client = offline_client();
+        for version in [None, Some("null"), Some("NULL"), Some("  ")] {
+            let request = rollback_delete_request(&client, "b", "k", version, "etag-1");
+            assert_eq!(
+                sent_conditions(&request),
+                (None, Some("etag-1".to_string())),
+                "version {version:?} must delete conditionally on the ETag"
+            );
+        }
+    }
+
+    #[test]
+    fn backup_restore_classification_retains_backup_on_ambiguity_or_error() {
+        assert_eq!(
+            classify_backup_restore_result(
+                "dst.txt",
+                ".backup/dst.txt",
+                Ok(DestinationIdentity {
+                    etag: "e1".to_string(),
+                    version_id: None,
+                    ownership_ambiguous: false,
+                }),
+            ),
+            BackupRestoreOutcome::Restored
+        );
+
+        let ambiguous = classify_backup_restore_result(
+            "dst.txt",
+            ".backup/dst.txt",
+            Ok(DestinationIdentity {
+                etag: "e1".to_string(),
+                version_id: None,
+                ownership_ambiguous: true,
+            }),
+        );
+        assert_eq!(
+            ambiguous,
+            BackupRestoreOutcome::RetainBackup(
+                "restored 'dst.txt' with ambiguous ownership; retained backup '.backup/dst.txt'"
+                    .to_string()
+            )
+        );
+
+        let errored = classify_backup_restore_result(
+            "dst.txt",
+            ".backup/dst.txt",
+            Err("412 Precondition Failed".to_string()),
+        );
+        assert_eq!(
+            errored,
+            BackupRestoreOutcome::RetainBackup(
+                "could not recreate 'dst.txt' without overwriting a concurrent writer: 412 Precondition Failed; the destination is currently missing and retained backup '.backup/dst.txt' is its only copy"
+                    .to_string()
+            )
+        );
+    }
+}
+
+#[cfg(test)]
+mod backup_head_match_tests {
+    use super::*;
+
+    #[test]
+    fn backup_head_matches_when_size_and_etag_agree() {
+        assert!(backup_head_matches(
+            42,
+            Some("\"abc\""),
+            Some(42),
+            Some("\"abc\"")
+        ));
+    }
+
+    #[test]
+    fn backup_head_rejects_size_mismatch() {
+        assert!(!backup_head_matches(
+            42,
+            Some("\"abc\""),
+            Some(41),
+            Some("\"abc\"")
+        ));
+        assert!(!backup_head_matches(
+            42,
+            Some("\"abc\""),
+            None,
+            Some("\"abc\"")
+        ));
+    }
+
+    #[test]
+    fn backup_head_rejects_missing_expected_etag() {
+        assert!(!backup_head_matches(42, None, Some(42), Some("\"abc\"")));
+    }
+
+    #[test]
+    fn backup_head_rejects_empty_expected_etag() {
+        assert!(!backup_head_matches(
+            42,
+            Some(""),
+            Some(42),
+            Some("\"abc\"")
+        ));
+        assert!(!backup_head_matches(42, Some("   "), Some(42), Some("   ")));
+    }
+
+    #[test]
+    fn backup_head_rejects_missing_head_etag() {
+        assert!(!backup_head_matches(42, Some("\"abc\""), Some(42), None));
+        assert!(!backup_head_matches(
+            42,
+            Some("\"abc\""),
+            Some(42),
+            Some("  ")
+        ));
+    }
+
+    #[test]
+    fn backup_head_accepts_padded_etags_equal_after_trim() {
+        assert!(backup_head_matches(
+            42,
+            Some("  \"abc\"  "),
+            Some(42),
+            Some("\"abc\"\n")
+        ));
+    }
+
+    #[test]
+    fn backup_head_rejects_different_etags() {
+        assert!(!backup_head_matches(
+            42,
+            Some("\"abc\""),
+            Some(42),
+            Some("\"def\"")
+        ));
+    }
+
+    #[test]
+    fn backup_head_compares_quoted_etags_as_is() {
+        assert!(backup_head_matches(
+            7,
+            Some("\"abc\""),
+            Some(7),
+            Some("\"abc\"")
+        ));
+        assert!(!backup_head_matches(
+            7,
+            Some("\"abc\""),
+            Some(7),
+            Some("abc")
+        ));
+    }
 }

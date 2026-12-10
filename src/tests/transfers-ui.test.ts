@@ -5,7 +5,10 @@ import {
   computeQueueAggregates,
   patchTransferRowElement,
   renderTransferRow,
+  syncTransferVisibility,
+  transferRowLocations,
   updateQueueSummary,
+  updateTransferBadges,
 } from "../transfer-render.ts";
 import { isClaimable, markCancelled } from "../transfer-state.ts";
 
@@ -30,7 +33,7 @@ function renderFixture(): void {
       <span id="transfer-badge" style="display:none"></span>
     </button>
     <div id="transfer-queue-summary" class="transfer-queue-summary"></div>
-    <button id="transfer-more" type="button"></button>
+    <button id="transfer-more" type="button" aria-haspopup="menu" aria-expanded="false"></button>
     <button id="transfer-pause-all"></button>
     <button id="transfer-resume-all"></button>
     <div id="bottom-drawer" class="bottom-drawer" hidden>
@@ -138,6 +141,34 @@ beforeEach(() => {
 });
 
 describe("transfers UI shell", () => {
+  it("keeps the overflow button's aria-expanded in step with its menu (L-25)", async () => {
+    const transfers = await loadTransfersModule();
+    await transfers.initTransferQueueUI();
+    const more = document.getElementById("transfer-more") as HTMLElement;
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(more.getAttribute("aria-expanded")).toBe("false");
+
+    // Opening the menu sets it to true.
+    more.click();
+    expect(more.getAttribute("aria-expanded")).toBe("true");
+
+    // Escape dismisses the menu, which resets it.
+    await settle();
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    expect(document.getElementById("context-menu")).toBeNull();
+    expect(more.getAttribute("aria-expanded")).toBe("false");
+
+    // Choosing an action also closes the menu and resets it.
+    more.click();
+    expect(more.getAttribute("aria-expanded")).toBe("true");
+    // "Prioritize selected" is disabled without a selection, so pick an enabled action.
+    Array.from(document.querySelectorAll<HTMLElement>(".context-menu__item"))
+      .find((item) => item.textContent?.includes("Retry skipped"))
+      ?.click();
+    expect(more.getAttribute("aria-expanded")).toBe("false");
+  });
+
   it("expects summary and overflow elements used by the queue header", () => {
     document.body.innerHTML = `
       <div id="transfer-queue-summary" class="transfer-queue-summary"></div>
@@ -427,6 +458,22 @@ describe("transfer row contracts (UX audit 0.12.0)", () => {
     ).toBe(true);
   });
 
+  it("disables the resume control with an explanatory label when resumeBlockedReason is set", async () => {
+    const { renderTransferRow } = await loadTransfersModule();
+    const template = document.createElement("template");
+    template.innerHTML = renderTransferRow(transferFixture({ paused: true }), {
+      resumeBlockedReason:
+        "Switch back to the original connection to resume this transfer.",
+    });
+    const row = template.content.firstElementChild as HTMLElement;
+    const btn = row.querySelector<HTMLButtonElement>(".transfer-pause");
+    expect(btn?.disabled).toBe(true);
+    expect(btn?.title).toContain("Switch back to the original connection");
+    expect(btn?.getAttribute("aria-label")).toContain(
+      "Switch back to the original connection",
+    );
+  });
+
   it("does not call a healthy single-request upload stalled", () => {
     const item = transferFixture({
       operation: "upload",
@@ -609,5 +656,205 @@ describe("transfer row contracts (UX audit 0.12.0)", () => {
         .querySelector(".transfer-copy-error svg")
         ?.getAttribute("data-icon"),
     ).toBe("copy");
+  });
+});
+
+/*
+ * Failure modes, written before the change:
+ * - An SFTP row shows its remote path without the leading slash
+ *   (`home/demo/x` for `/home/demo/x`), on upload, download, move.
+ * - An S3 row changes text: bucket/key form, or the bare key for an upload.
+ * - The row reads the session protocol rather than its own, so a row from
+ *   another session shows the wrong form.
+ */
+describe("transfer row locations", () => {
+  it("shows an SFTP upload target as the absolute remote path", () => {
+    const item = transferFixture({
+      operation: "upload",
+      protocol: "sftp",
+      bucket: "files.example.test",
+      key: "home/demo/final.txt",
+      fileName: "final.txt",
+      filePath: "/Users/demo/final.txt",
+    });
+    expect(transferRowLocations(item)).toEqual({
+      source: "/Users/demo/final.txt",
+      target: "/home/demo/final.txt",
+    });
+  });
+
+  it("shows SFTP download and move paths with a leading slash", () => {
+    const download = transferFixture({
+      operation: "download",
+      protocol: "sftp",
+      bucket: "files.example.test",
+      key: "home/demo/notes.txt",
+      destination: "/Users/demo/Downloads/notes.txt",
+    });
+    expect(transferRowLocations(download)).toEqual({
+      source: "/home/demo/notes.txt",
+      target: "/Users/demo/Downloads/notes.txt",
+    });
+
+    const move = transferFixture({
+      operation: "move",
+      protocol: "sftp",
+      bucket: "files.example.test",
+      sourceBucket: "files.example.test",
+      sourceKey: "home/demo/a.txt",
+      destinationBucket: "files.example.test",
+      destinationKey: "home/demo/b/a.txt",
+    });
+    expect(transferRowLocations(move)).toEqual({
+      source: "/home/demo/a.txt",
+      target: "/home/demo/b/a.txt",
+    });
+  });
+
+  it("renders the SFTP upload target with its leading slash", () => {
+    const item = transferFixture({
+      operation: "upload",
+      protocol: "sftp",
+      bucket: "files.example.test",
+      key: "home/demo/final.txt",
+      fileName: "final.txt",
+      filePath: "/Users/demo/final.txt",
+    });
+    const template = document.createElement("template");
+    template.innerHTML = renderTransferRow(item);
+    expect(template.content.querySelector(".transfer-key")?.textContent).toBe(
+      "/home/demo/final.txt",
+    );
+  });
+
+  it("keeps S3 rows in their bucket/key form", () => {
+    const upload = transferFixture({
+      operation: "upload",
+      bucket: "reports",
+      key: "2024/q1.csv",
+      fileName: "q1.csv",
+      filePath: "/Users/demo/q1.csv",
+    });
+    expect(transferRowLocations(upload)).toEqual({
+      source: "/Users/demo/q1.csv",
+      target: "2024/q1.csv",
+    });
+
+    const download = transferFixture({
+      operation: "download",
+      bucket: "reports",
+      key: "2024/q1.csv",
+      destination: "/Users/demo/Downloads/q1.csv",
+    });
+    expect(transferRowLocations(download)).toEqual({
+      source: "reports/2024/q1.csv",
+      target: "/Users/demo/Downloads/q1.csv",
+    });
+
+    const copy = transferFixture({
+      operation: "copy",
+      bucket: "source-bucket",
+      sourceBucket: "source-bucket",
+      sourceKey: "reports/report.csv",
+      destinationBucket: "destination-bucket",
+      destinationKey: "archive/report.csv",
+    });
+    expect(transferRowLocations(copy)).toEqual({
+      source: "source-bucket/reports/report.csv",
+      target: "destination-bucket/archive/report.csv",
+    });
+  });
+});
+
+// Failure modes covered before implementation (audit 0.13.0 L-22, L-25e):
+// - The toggle reports collapsed while the transfers drawer is open.
+// - A paused summary says "upload finishing" for other operations.
+// - The toggle tooltip reports "0 active" when only failures exist.
+// - Generic spans in transfer rows carry an aria-label with no role.
+describe("transfer queue chrome (audit 0.13.0 L-22, L-25e)", () => {
+  it("leaves the toggle expanded while the transfers drawer is open", () => {
+    document.body.innerHTML = `
+      <button id="transfer-toggle" aria-expanded="true"></button>
+      <div id="bottom-drawer"></div>`;
+    syncTransferVisibility(false);
+    expect(
+      document.getElementById("transfer-toggle")?.getAttribute("aria-expanded"),
+    ).toBe("true");
+  });
+
+  it("collapses the toggle when the drawer is closed and the queue is empty", () => {
+    document.body.innerHTML = `
+      <button id="transfer-toggle" aria-expanded="true"></button>
+      <div id="bottom-drawer" hidden></div>`;
+    syncTransferVisibility(false);
+    expect(
+      document.getElementById("transfer-toggle")?.getAttribute("aria-expanded"),
+    ).toBe("false");
+  });
+
+  it("says transfers are finishing, not uploads, in a paused queue of downloads", () => {
+    document.body.innerHTML = `<div id="transfer-queue-summary"></div>`;
+    const queue = [
+      transferFixture({
+        operation: "download",
+        status: "uploading",
+        phase: "running",
+      }),
+    ];
+    updateQueueSummary(computeQueueAggregates(queue), {
+      waiting: true,
+      heldForDisconnect: false,
+      offline: false,
+      queuePaused: true,
+      awaitingEndpoint: null,
+    });
+    const text =
+      document.getElementById("transfer-queue-summary")?.textContent ?? "";
+    expect(text).toContain("Queue paused");
+    expect(text).toContain("finishing");
+    expect(text).not.toMatch(/upload/i);
+  });
+
+  it("does not report zero active transfers in the toggle tooltip when failures need attention", () => {
+    document.body.innerHTML = `
+      <button id="transfer-toggle"></button>
+      <span id="transfer-badge"></span>
+      <span id="drawer-transfer-badge"></span>`;
+    updateTransferBadges(
+      computeQueueAggregates([
+        transferFixture({ status: "error", error: "Access denied" }),
+      ]),
+    );
+    const title =
+      document.getElementById("transfer-toggle")?.getAttribute("title") ??
+      document.getElementById("transfer-toggle")?.title ??
+      "";
+    expect(title).not.toContain("0 active");
+    expect(title).toContain("needing attention");
+  });
+
+  it("puts no aria-label on the generic name and location spans of a row", () => {
+    for (const operation of ["upload", "download", "copy"] as const) {
+      const template = document.createElement("template");
+      template.innerHTML = renderTransferRow(
+        transferFixture({
+          operation,
+          bucket: "bucket-a",
+          key: "docs/a.txt",
+          sourceBucket: "bucket-a",
+          sourceKey: "docs/a.txt",
+          destinationBucket: "bucket-b",
+          destinationKey: "archive/a.txt",
+          destination: "/Users/demo/a.txt",
+          filePath: "/Users/demo/a.txt",
+        }),
+      );
+      expect(
+        template.content.querySelectorAll("span[aria-label]"),
+      ).toHaveLength(0);
+      expect(
+        template.content.querySelector(".transfer-name")?.getAttribute("title"),
+      ).toBeTruthy();
+    }
   });
 });

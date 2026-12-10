@@ -1,4 +1,4 @@
-# Critical Information - Do not modify
+# Critical Information - Do not modify this section. All other sections below may be modified.
 
 - Prefer E2E tests as the primary proof for user-visible behavior. Produce a
   verifiable, repeatable artifact under `test-results/` at the end.
@@ -7,6 +7,7 @@
 - Unit tests are for pure logic, parsers, and failure paths the E2E layers
   cannot reach. Author them before the implementation, not as a retrospective
   substitute for E2E coverage.
+- Do not add agents as co-authors to commits or PRs.
 
 # Repository working agreement
 
@@ -19,8 +20,8 @@ not permit skipping or deleting the existing suites that CI enforces.
 Tauri alignment, Clippy, `cargo fmt --check`, the frontend build, a native
 release build, a Tauri no-bundle build, script tests, Vitest with coverage
 floors, and the Rust test suite. CI also runs Playwright, the MinIO command
-layer suite, the full-stack WebDriver suite, and the move/release safety
-checks. A red job blocks the quality gate.
+layer suite, the OpenSSH SFTP suite, the full-stack WebDriver suite, and the
+move/release safety checks. A red job blocks the quality gate.
 
 When changing behavior:
 

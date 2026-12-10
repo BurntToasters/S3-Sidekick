@@ -39,7 +39,12 @@ pub(crate) async fn list_objects(
         _ = cancel.cancelled() => return Err(cancelled_error()),
         result = request => result,
     }
-    .map_err(|e| format!("Failed to list objects: {}", e))?;
+    .map_err(|e| {
+        format!(
+            "Failed to list objects: {}",
+            redact_sensitive(&e.to_string())
+        )
+    })?;
 
     let encoding = listed_encoding_for(&bucket, &output);
     let objects = output
@@ -94,7 +99,12 @@ pub(crate) async fn head_object(
         _ = cancel.cancelled() => return Err(cancelled_error()),
         result = request => result,
     }
-    .map_err(|e| format!("Failed to get object info: {}", e))?;
+    .map_err(|e| {
+        format!(
+            "Failed to get object info: {}",
+            redact_sensitive(&e.to_string())
+        )
+    })?;
 
     let metadata = output
         .metadata()
@@ -154,11 +164,16 @@ pub(crate) async fn object_exists(
                         Err(format!(
                             "Failed to check object existence (HTTP {}): {}",
                             status,
-                            String::from_utf8_lossy(ctx.raw().body().bytes().unwrap_or(&[]))
+                            redact_sensitive(&String::from_utf8_lossy(
+                                ctx.raw().body().bytes().unwrap_or(&[])
+                            ))
                         ))
                     }
                 }
-                other => Err(format!("Failed to check object existence: {:?}", other)),
+                other => Err(format!(
+                    "Failed to check object existence: {}",
+                    redact_sensitive(&format!("{:?}", other))
+                )),
             }
         }
     }
@@ -288,7 +303,10 @@ pub(crate) async fn update_metadata(
                     include_acl = false;
                     continue;
                 }
-                return Err(format!("Failed to update metadata: {}", err));
+                return Err(format!(
+                    "Failed to update metadata: {}",
+                    redact_sensitive(&err.to_string())
+                ));
             }
         }
     }
@@ -525,7 +543,7 @@ pub(crate) async fn get_object_acl(
         _ = cancel.cancelled() => return Err(cancelled_error()),
         result = request => result,
     }
-    .map_err(|e| format!("Failed to get ACL: {}", e))?;
+    .map_err(|e| format!("Failed to get ACL: {}", redact_sensitive(&e.to_string())))?;
 
     let owner = output
         .owner()
@@ -648,7 +666,7 @@ pub(crate) async fn set_object_acl(
         _ = cancel.cancelled() => Err(cancelled_error()),
         result = request => result
             .map(|_| ())
-            .map_err(|e| format!("Failed to update ACL: {}", e)),
+            .map_err(|e| format!("Failed to update ACL: {}", redact_sensitive(&e.to_string()))),
     }
 }
 
@@ -807,7 +825,10 @@ pub(crate) async fn create_folder(
             "create folder",
         ));
     }
-    Err(format!("Failed to create folder: {}", err))
+    Err(format!(
+        "Failed to create folder: {}",
+        redact_sensitive(&err.to_string())
+    ))
 }
 
 #[tauri::command]
@@ -875,7 +896,12 @@ pub(crate) async fn generate_presigned_url(
         _ = cancel.cancelled() => return Err(cancelled_error()),
         result = request => result,
     }
-    .map_err(|e| format!("Failed to generate presigned URL: {}", e))?;
+    .map_err(|e| {
+        format!(
+            "Failed to generate presigned URL: {}",
+            redact_sensitive(&e.to_string())
+        )
+    })?;
 
     Ok(presigned.uri().to_string())
 }

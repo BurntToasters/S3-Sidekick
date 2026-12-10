@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { isDirectExecution } from "./direct-execution.js";
 
-const { assertCleanSource } = createRequire(import.meta.url)(
+const { assertCleanSource, signDetachedFile } = createRequire(import.meta.url)(
   "./release-integrity.cjs",
 );
 
@@ -20,22 +20,29 @@ const excludedRootNames = new Set([
   ".flatpak-source",
   ".git",
   ".github",
+  "blob-report",
   "coverage",
   "dist",
   "flatpak-build",
   "flatpak-repo",
   "node_modules",
+  "playwright-report",
   "release",
   "release-artifacts",
   "semantic-review",
   "target",
+  "test-results",
 ]);
 
-function run(command, args, { capture = false, cwd = root } = {}) {
+function run(
+  command,
+  args,
+  { capture = false, cwd = root, environment = process.env } = {},
+) {
   const result = spawnSync(command, args, {
     cwd,
     encoding: capture ? "utf8" : undefined,
-    env: process.env,
+    env: withoutSecretEnvironment(environment),
     stdio: capture ? ["ignore", "pipe", "pipe"] : "inherit",
   });
   if (result.error) throw result.error;
@@ -117,13 +124,14 @@ function installFlatpakDependencies(
     cacheDirectory,
   ];
   try {
-    execute(process.execPath, baseArguments, { cwd: directory });
+    execute(process.execPath, baseArguments, { cwd: directory, environment });
     fs.rmSync(path.join(directory, "node_modules"), {
       force: true,
       recursive: true,
     });
     execute(process.execPath, [...baseArguments, "--offline"], {
       cwd: directory,
+      environment,
     });
     return path.join(directory, "node_modules");
   } finally {
@@ -151,16 +159,20 @@ function stageFlatpakSource(
         recursive: true,
       });
     }
-    installDependencies(stagedSource, { execute });
+    installDependencies(stagedSource, { environment, execute });
     const cargoConfigDir = path.join(stagedSource, ".cargo");
     fs.mkdirSync(cargoConfigDir, { recursive: true });
-    execute("cargo", [
-      "vendor",
-      "--locked",
-      "--manifest-path",
-      path.join(stagedSource, "src-tauri", "Cargo.toml"),
-      path.join(stagedSource, "vendor"),
-    ]);
+    execute(
+      "cargo",
+      [
+        "vendor",
+        "--locked",
+        "--manifest-path",
+        path.join(stagedSource, "src-tauri", "Cargo.toml"),
+        path.join(stagedSource, "vendor"),
+      ],
+      { environment },
+    );
     fs.writeFileSync(
       path.join(cargoConfigDir, "config.toml"),
       '[source.crates-io]\nreplace-with = "vendored-sources"\n\n[source.vendored-sources]\ndirectory = "vendor"\n\n[net]\noffline = true\n',
@@ -186,6 +198,43 @@ function isSecretEnvironmentName(name) {
   if (/^(GH|GITHUB)_TOKEN$/i.test(name)) return true;
   if (name.startsWith("npm_")) return false;
   return /PASSWORD|SECRET|PASSPHRASE|PRIVATE_KEY/i.test(name);
+}
+
+// Child processes (flatpak-builder, flatpak build-sign) never need release
+// secrets. The GPG passphrase reaches gpg only through stdin in primeGpgAgent.
+function withoutSecretEnvironment(environment = process.env) {
+  return Object.fromEntries(
+    Object.entries(environment).filter(
+      ([name]) => !isSecretEnvironmentName(name),
+    ),
+  );
+}
+
+// Load the release key into gpg-agent so `flatpak build-sign` can sign without
+// a pinentry prompt on a headless host. gpg-agent caches the passphrase only
+// for its cache TTL, so this runs immediately before build-sign. The passphrase
+// goes through stdin (--passphrase-fd 0) via signDetachedFile, never argv.
+function primeGpgAgent(
+  environment = process.env,
+  { execute = spawnSync } = {},
+) {
+  if (!String(environment.GPG_PASSPHRASE || "")) return false;
+  const scratch = fs.mkdtempSync(
+    path.join(os.tmpdir(), "s3-sidekick-flatpak-gpg-"),
+  );
+  try {
+    const probe = path.join(scratch, "gpg-agent-probe");
+    fs.writeFileSync(probe, "S3 Sidekick Flatpak signing probe\n", {
+      mode: 0o600,
+    });
+    signDetachedFile(probe, path.join(scratch, "gpg-agent-probe.asc"), {
+      environment,
+      execute,
+    });
+    return true;
+  } finally {
+    fs.rmSync(scratch, { force: true, recursive: true });
+  }
 }
 
 function configuredSecretValues(environment = process.env) {
@@ -240,6 +289,9 @@ function runFlatpakBuild({
   stageSource = stageFlatpakSource,
   sanitizeSource = assertSanitizedSource,
   assertSource = assertCleanSource,
+  primeAgent = primeGpgAgent,
+  requireSign = false,
+  distDir = path.join(root, "dist"),
 } = {}) {
   if (platform !== "linux") {
     throw new Error("Flatpak bundling is only supported on Linux hosts.");
@@ -247,10 +299,22 @@ function runFlatpakBuild({
   if (!architectures[arch]) {
     throw new Error(`Linux Flatpak release supports x64 only; found ${arch}.`);
   }
+  const keyId = String(environment.GPG_KEY_ID || "").trim();
+  // Release hosts pass --require-sign. Without a key the build must not run,
+  // because the release would otherwise publish an unsigned bundle.
+  if (requireSign && !keyId) {
+    throw new Error(
+      "--require-sign needs GPG_KEY_ID; refusing to build an unsigned Flatpak bundle for a release.",
+    );
+  }
   const sourceCommit = assertSource(root, { environment });
   try {
     stageSource(execute, undefined, assertSource, environment);
     sanitizeSource(stagedSource);
+    // flatpak-builder reads the tracked manifest from the repo root, not the
+    // staged copy, and the sandbox build does not inherit SOURCE_DATE_EPOCH
+    // from this process. Epoch reaching the sandbox is not wired yet
+    // (docs/RELEASE.md, "Flatpak signing").
     execute("flatpak-builder", [
       `--arch=${architectures[arch]}`,
       "--repo=flatpak-repo",
@@ -261,21 +325,19 @@ function runFlatpakBuild({
     // Sign the repository refs before bundling when a release key is
     // configured, so the offline bundle carries a verifiable signature
     // (M14). Local/dev builds without GPG_KEY_ID stay unsigned and say so.
-    if (environment.GPG_KEY_ID) {
-      execute("flatpak", [
-        "build-sign",
-        `--gpg-sign=${environment.GPG_KEY_ID}`,
-        "flatpak-repo",
-      ]);
-      console.log(
-        `Signed Flatpak repository refs with ${environment.GPG_KEY_ID}.`,
-      );
+    if (keyId) {
+      if (!primeAgent(environment)) {
+        console.log(
+          "GPG_PASSPHRASE is unset; flatpak build-sign relies on gpg-agent already holding the key.",
+        );
+      }
+      execute("flatpak", ["build-sign", `--gpg-sign=${keyId}`, "flatpak-repo"]);
+      console.log(`Signed Flatpak repository refs with ${keyId}.`);
     } else {
       console.log(
         "GPG_KEY_ID is unset; the Flatpak bundle is unsigned (release hosts must set it).",
       );
     }
-    const distDir = path.join(root, "dist");
     fs.mkdirSync(distDir, { recursive: true });
     const bundlePath = path.join(distDir, "S3-Sidekick-Linux-x64.flatpak");
     execute("flatpak", [
@@ -294,7 +356,12 @@ function runFlatpakBuild({
 
 if (isDirectExecution(import.meta.url)) {
   try {
-    runFlatpakBuild();
+    const args = process.argv.slice(2);
+    const unknown = args.filter((arg) => arg !== "--require-sign");
+    if (unknown.length > 0) {
+      throw new Error(`Unknown flatpak-bundle argument: ${unknown[0]}`);
+    }
+    runFlatpakBuild({ requireSign: args.includes("--require-sign") });
   } catch (error) {
     console.error(
       `Flatpak bundle failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -310,7 +377,9 @@ export {
   installFlatpakDependencies,
   isSecretEnvironmentFile,
   isSecretEnvironmentName,
+  primeGpgAgent,
   runFlatpakBuild,
   shouldStage,
   stageFlatpakSource,
+  withoutSecretEnvironment,
 };

@@ -1,6 +1,12 @@
 import { invoke } from "./ipc.ts";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { state, dom } from "./state.ts";
+import { sftpKeyFromPath } from "./sftp.ts";
+import {
+  displayLocation,
+  protocolLabels,
+  sessionProtocol,
+} from "./protocol-labels.ts";
 import {
   openSettingsModal,
   closeSettingsModal,
@@ -47,6 +53,7 @@ import {
   toggleInspector,
   setInspectorOpen,
 } from "./inspector.ts";
+import { reportAsyncActionFailure } from "./async-action-report.ts";
 import { wireWindowSizePersistence } from "./window-size.ts";
 import {
   checkUpdates,
@@ -95,6 +102,7 @@ import {
   handleLockTimeoutChange,
   handleBiometricToggle,
   setForgotPasswordHandler,
+  SECURITY_LOCKED_EVENT,
 } from "./security.ts";
 import {
   initPalette,
@@ -104,7 +112,7 @@ import {
 } from "./command-palette.ts";
 import { basename, friendlyError, plural } from "./utils.ts";
 import { setStatus } from "./app-status.ts";
-import { showToast } from "./toast.ts";
+import { clearToasts, showToast } from "./toast.ts";
 import {
   wireLayoutControls,
   wireInspectorControls,
@@ -124,6 +132,7 @@ import {
   handleBookmarkSave,
   switchToBookmark,
   setConnectionInputs,
+  loadSftpSavedConnectionIntoForm,
   refreshBookmarkBar,
   updateBookmarkBtn,
   handleNewConnection,
@@ -139,6 +148,8 @@ import {
   cancelInlineSavedConnectionEdit,
   resetSecretRevealState,
   unlockSavedConnectionsNow,
+  clearConnectionFormForLock,
+  closeSwitcherMenu,
 } from "./app-connection.ts";
 import { setConnectionAccessLocked } from "./connection.ts";
 import {
@@ -170,11 +181,21 @@ import {
   handleContextMenu,
   handleBucketContextMenu,
 } from "./app-context-menu.ts";
-import { showContextMenu, type MenuItem } from "./context-menu.ts";
+import {
+  hideContextMenu,
+  showContextMenu,
+  type MenuItem,
+} from "./context-menu.ts";
+import { isSftpNameLossy, SFTP_LOSSY_REASON } from "./sftp-move.ts";
+import { closeCopyMoveDialog } from "./app-copy-move.ts";
+import { closePalette } from "./command-palette.ts";
+
 import {
   MORE_MENU_ACTION_IDS,
+  closeShareLinkModal,
   currentActionContext,
   getObjectAction,
+  isOfferedFor,
   resolveActionLabel,
   runObjectAction,
   shortcutLabelFor,
@@ -182,13 +203,6 @@ import {
 } from "./object-actions.ts";
 
 let dragDropUnlisten: (() => void) | null = null;
-
-/** Surface an action that rejects after its click handler already returned. */
-function reportAsyncActionFailure(label: string, err: unknown): void {
-  const message = `${label} failed: ${friendlyError(err)}`;
-  setStatus(message);
-  logActivity(message, "error");
-}
 
 /**
  * Shared lock teardown for both the auto-lock watcher and the manual
@@ -201,11 +215,23 @@ function reportAsyncActionFailure(label: string, err: unknown): void {
 export async function teardownLockedSession(): Promise<void> {
   closeAllDialogs();
   await closeSettingsModalForLock();
+  // Overlays that sit above or beside #lock-view close through their own close
+  // paths, so none of them reappears (or stays usable) after unlock (H-09).
+  closeCopyMoveDialog();
+  closeShareLinkModal();
+  closeLicensesModal();
+  closePalette();
+  hideContextMenu();
+  closeSwitcherMenu();
   closePreview();
+  clearToasts();
   setInspectorOpen(false);
   cancelInlineSavedConnectionEdit();
   setConnectionInputs("", "", "", "");
+  clearConnectionFormForLock();
   resetSecretRevealState();
+  // The support prompt closes only through its vault-lock listener.
+  window.dispatchEvent(new Event(SECURITY_LOCKED_EVENT));
 }
 
 /**
@@ -237,6 +263,34 @@ export async function clearSessionAfterAutoLock(): Promise<boolean> {
     return false;
   }
   return true;
+}
+
+/**
+ * Manual "Lock now", reached from Settings and from the header switcher. Both
+ * run this one flow so they cannot drift: confirm when transfers run, disconnect
+ * first when connected, lock, then the shared teardown (H5), then the locked
+ * saved list. Callers attach their own failure reporting.
+ */
+export async function runManualLockNow(): Promise<void> {
+  // Ask before anything is torn down: running transfers stop on lock.
+  if (!(await confirmSessionTeardown("Lock now"))) return;
+  cancelPendingConnect();
+  cancelPendingTestConnection();
+  // Disconnect first so the backend cancels and drains operations that
+  // already cloned the S3 client before encrypted credentials are locked.
+  if (state.connected && !(await handleDisconnect())) return;
+  const locked = await handleLockNow(setStatus);
+  if (!locked) return;
+  cancelPendingConnect();
+  cancelPendingTestConnection();
+  setConnectionAccessLocked(true);
+  setConnectionUI(false);
+  // Same single teardown as auto-lock (H5), then show the locked saved list
+  // rather than an empty one.
+  await teardownLockedSession();
+  setSavedConnectionsLocked(true);
+  clearBookmarks();
+  refreshBookmarkBar();
 }
 
 /** Connection form: connect, credentials, provider presets, saved list. */
@@ -474,7 +528,10 @@ function wireOverlaysAndDrawer(): void {
       const target =
         drawer.querySelector<HTMLElement>(".bottom-drawer__tab--active") ??
         drawer.querySelector<HTMLElement>("button, [tabindex='0']");
-      target?.focus();
+      // The drawer is still mid slide-up (translated below .app-main) when
+      // this runs. A scrolling focus would push .app-main up to reveal the
+      // tab and the whole layout would bounce back as the animation ends.
+      target?.focus({ preventScroll: true });
     };
     new MutationObserver(() => {
       const open = !drawer.hidden;
@@ -541,9 +598,8 @@ function wireAppLifecycle(): void {
     dragDropUnlisten = null;
     void disposeTransferQueueUI();
   });
-  // Long dialog copy scrolls independently; keyboard users need the message
-  // area itself in the tab order, and the title names the group for heading
-  // navigation in screen readers.
+  // The title names the message region for heading navigation in screen
+  // readers.
   const dialogTitle = document.getElementById("dialog-title");
   if (dialogTitle) {
     dialogTitle.setAttribute("role", "heading");
@@ -551,7 +607,6 @@ function wireAppLifecycle(): void {
   }
   const dialogMessage = document.getElementById("dialog-message");
   if (dialogMessage) {
-    dialogMessage.setAttribute("tabindex", "0");
     dialogMessage.setAttribute("role", "region");
     dialogMessage.setAttribute("aria-labelledby", "dialog-title");
   }
@@ -563,13 +618,50 @@ function wireAppLifecycle(): void {
 
 /** Preview overlay and batch selection actions. */
 
-/** The fixed More menu, built from the object-actions registry. */
-function moreMenuItems(): MenuItem[] {
+const BAR_OVERFLOW_ACTIONS: ReadonlyArray<
+  readonly [actionId: string, buttonId: string]
+> = [
+  ["copy-move", "batch-copy-move"],
+  ["rename", "batch-rename"],
+  ["copy-url", "batch-copy-urls"],
+  ["delete", "batch-delete"],
+];
+
+/** The fixed More menu plus any selection-bar buttons hidden by narrow layout. */
+export function moreMenuItems(): MenuItem[] {
   const context = currentActionContext();
   const items: MenuItem[] = [];
+  for (const [id, buttonId] of BAR_OVERFLOW_ACTIONS) {
+    const btn = document.getElementById(buttonId) as HTMLButtonElement | null;
+    if (!btn || btn.hidden || window.getComputedStyle(btn).display !== "none") {
+      continue;
+    }
+    const action = getObjectAction(id);
+    if (!action || !isOfferedFor(id, context) || !action.isAvailable(context)) {
+      continue;
+    }
+    const deleteBusy = id === "delete" && context.deleteInFlight;
+    const reason = deleteBusy
+      ? "Delete in progress"
+      : (action.disabledReason?.(context) ?? undefined);
+    items.push({
+      label: resolveActionLabel(action, context),
+      action: id,
+      icon: action.icon,
+      danger: action.danger,
+      disabled: context.listingLoading || reason !== undefined,
+      disabledReason: reason,
+    });
+  }
+  const hasOverflowed = items.length > 0;
+  let appendedFixed = false;
   for (const id of MORE_MENU_ACTION_IDS) {
     const action = getObjectAction(id);
     if (!action?.isAvailable(context)) continue;
+    if (hasOverflowed && !appendedFixed) {
+      items.push({ separator: true });
+      appendedFixed = true;
+    }
     items.push({
       label: resolveActionLabel(action, context),
       action: id,
@@ -692,13 +784,18 @@ function wireSecuritySettings(): void {
       try {
         const saved = await loadConnection();
         if (saved) {
-          setConnectionInputs(
-            saved.endpoint,
-            saved.region,
-            saved.access_key,
-            saved.secret_key,
-            saved.session_token ?? "",
-          );
+          // An SFTP record never goes through the S3 input setter.
+          if (saved.protocol === "sftp") {
+            loadSftpSavedConnectionIntoForm(saved);
+          } else {
+            setConnectionInputs(
+              saved.endpoint,
+              saved.region,
+              saved.access_key,
+              saved.secret_key,
+              saved.session_token ?? "",
+            );
+          }
         }
       } catch {
         /* connection unavailable */
@@ -724,25 +821,9 @@ function wireSecuritySettings(): void {
   document
     .getElementById("security-lock-btn")!
     .addEventListener("click", () => {
-      void (async () => {
-        // Ask before anything is torn down: running transfers stop on lock.
-        if (!(await confirmSessionTeardown("Lock now"))) return;
-        // Disconnect first so the backend cancels and drains operations that
-        // already cloned the S3 client before encrypted credentials are locked.
-        if (state.connected && !(await handleDisconnect())) return;
-        const locked = await handleLockNow(setStatus);
-        if (locked) {
-          cancelPendingConnect();
-          cancelPendingTestConnection();
-          setConnectionAccessLocked(true);
-          // Same single teardown as auto-lock (H5), then show the locked
-          // saved list rather than an empty one.
-          await teardownLockedSession();
-          setSavedConnectionsLocked(true);
-          clearBookmarks();
-          refreshBookmarkBar();
-        }
-      })().catch((err) => reportAsyncActionFailure("Lock now", err));
+      void runManualLockNow().catch((err) =>
+        reportAsyncActionFailure("Lock now", err),
+      );
     });
   document
     .getElementById("security-lock-timeout")!
@@ -985,7 +1066,7 @@ function wireBucketList(): void {
 
 /** A bucket that fails to open must not look like an empty bucket. */
 function reportBucketOpenFailure(bucket: string, err: unknown): void {
-  const message = `Failed to open bucket "${bucket}": ${friendlyError(err)}`;
+  const message = `${protocolLabels(sessionProtocol(state)).openFailed} "${bucket}": ${friendlyError(err)}`;
   reportNavFailure(message, () => {
     void selectBucket(bucket).catch((retryErr) =>
       reportBucketOpenFailure(bucket, retryErr),
@@ -995,6 +1076,34 @@ function reportBucketOpenFailure(bucket: string, err: unknown): void {
 }
 
 /** Object table clicks, keys, selection and breadcrumb. */
+/**
+ * The drop zone's destination: `bucket/prefix` on S3, and the absolute remote
+ * folder on SFTP (`/docs/`), never the host (M-29).
+ */
+function dropDestinationText(): string {
+  if (sessionProtocol(state) !== "sftp") {
+    return `${state.currentBucket}/${state.currentPrefix}`;
+  }
+  const path = displayLocation(
+    "sftp",
+    state.currentBucket,
+    state.currentPrefix,
+  );
+  return path === "/" ? path : `${path}/`;
+}
+
+/**
+ * An SFTP row whose name is not valid UTF-8 is listed but cannot be opened,
+ * entered or previewed; the server name cannot be sent back (H-17).
+ */
+function isSftpLossyRow(row: HTMLElement): boolean {
+  if (state.protocol !== "sftp") return false;
+  return (
+    row.classList.contains("object-row--lossy") ||
+    isSftpNameLossy(row.dataset.prefix ?? row.dataset.key ?? "")
+  );
+}
+
 function wireObjectTable(): void {
   dom.objectTbody.addEventListener("click", (e) => {
     const target = e.target as HTMLElement;
@@ -1061,6 +1170,10 @@ function wireObjectTable(): void {
       // open/preview below then refers to what the user sees highlighted.
       const focusedEntry = entryFromRow(row);
       if (focusedEntry) selectOnlyEntry(focusedEntry);
+      if (isSftpLossyRow(row)) {
+        setStatus(SFTP_LOSSY_REASON, 5000);
+        return;
+      }
       if (row.classList.contains("object-row--folder")) {
         const prefix = row.dataset.prefix;
         if (prefix !== undefined) {
@@ -1099,6 +1212,10 @@ function wireObjectTable(): void {
     if (target.closest(".col-check, .row-check")) return;
     const row = target.closest<HTMLElement>(".object-row");
     if (!row) return;
+    if (isSftpLossyRow(row)) {
+      setStatus(SFTP_LOSSY_REASON, 5000);
+      return;
+    }
     if (row.classList.contains("object-row--folder")) {
       const prefix = row.dataset.prefix;
       if (prefix !== undefined) {
@@ -1228,13 +1345,21 @@ function wireDropUpload(): void {
   // Escape dismisses the target without dropping. The native drop event still
   // arrives afterwards, so remember the escaped drag and ignore its matching
   // drop. A dragleave starts a new drag and clears that memory.
+  // Capture phase: while the drop zone is up, its Escape stops here and no
+  // lower layer (dialogs, palette, inspector, selection) also acts on it.
   let escapedDrop = false;
-  document.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape" || dropOverlay.hidden) return;
-    dropOverlay.hidden = true;
-    objectPanel.classList.remove("object-panel--dragover");
-    escapedDrop = true;
-  });
+  document.addEventListener(
+    "keydown",
+    (event) => {
+      if (event.key !== "Escape" || dropOverlay.hidden) return;
+      event.preventDefault();
+      event.stopPropagation();
+      dropOverlay.hidden = true;
+      objectPanel.classList.remove("object-panel--dragover");
+      escapedDrop = true;
+    },
+    true,
+  );
 
   void getCurrentWebview()
     .onDragDropEvent((event) => {
@@ -1248,7 +1373,7 @@ function wireDropUpload(): void {
           event.payload.paths.length > 0 &&
           !document.body.classList.contains("modal-open");
         if (canUpload) {
-          dropPath.textContent = `${state.currentBucket}/${state.currentPrefix}`;
+          dropPath.textContent = dropDestinationText();
           dropOverlay.hidden = false;
           objectPanel.classList.add("object-panel--dragover");
         }
@@ -1272,7 +1397,7 @@ function wireDropUpload(): void {
           return;
         }
         if (!state.connected || !state.currentBucket) {
-          setStatus("Connect to a bucket first.", 5000);
+          setStatus(protocolLabels(sessionProtocol(state)).connectFirst, 5000);
           return;
         }
 
@@ -1398,6 +1523,10 @@ function wireTransferCompletion(): void {
 function paletteCommandForAction(id: string): PaletteCommand {
   const entry = getObjectAction(id);
   if (!entry) throw new Error(`Unknown object action: ${id}`);
+  // A listed action that is blocked for this selection (for example a
+  // name_lossy row) is neither offered nor run from the palette (H-17).
+  const blocked = (): boolean =>
+    (entry.disabledReason?.(currentActionContext()) ?? null) !== null;
   return {
     id: entry.id,
     get label() {
@@ -1406,9 +1535,14 @@ function paletteCommandForAction(id: string): PaletteCommand {
     icon: entry.icon,
     shortcut: entry.shortcut,
     keywords: entry.keywords,
-    action: () => entry.run(currentActionContext()),
+    action: () => {
+      if (blocked()) return;
+      entry.run(currentActionContext());
+    },
     available: () =>
-      state.connected && entry.isAvailable(currentActionContext()),
+      state.connected &&
+      entry.isAvailable(currentActionContext()) &&
+      !blocked(),
   };
 }
 
@@ -1469,12 +1603,17 @@ function wireCommandPalette(): void {
     },
     {
       id: "refresh-buckets",
-      label: "Refresh buckets",
+      get label() {
+        return protocolLabels(sessionProtocol(state)).refreshAction;
+      },
       icon: "refresh-cw",
       keywords: ["bucket list", "reload buckets"],
       action: () => {
         void handleRefreshBuckets().catch((err) =>
-          reportAsyncActionFailure("Refresh buckets", err),
+          reportAsyncActionFailure(
+            protocolLabels(sessionProtocol(state)).refreshAction,
+            err,
+          ),
         );
       },
       available: () => state.connected,
@@ -1517,13 +1656,33 @@ function wireCommandPalette(): void {
       available: () => state.connected,
     },
     {
+      id: "go-to-home-folder",
+      label: "Go to home folder",
+      icon: "folder-open",
+      keywords: ["home", "sftp", "home directory"],
+      action: () => {
+        void navigateToFolder(sftpKeyFromPath(state.sftpHomePath, true)).catch(
+          (err) => reportAsyncActionFailure("Go to home folder", err),
+        );
+      },
+      available: () =>
+        state.connected &&
+        state.protocol === "sftp" &&
+        state.sftpHomePath !== "",
+    },
+    {
       id: "go-to-key-prefix",
-      label: "Go to key/prefix",
+      get label() {
+        return protocolLabels(sessionProtocol(state)).goToLabel;
+      },
       icon: "compass",
       keywords: ["jump", "path", "prefix"],
       action: () => {
         void handleGoToKeyOrPrefix().catch((err) =>
-          reportAsyncActionFailure("Go to key or prefix", err),
+          reportAsyncActionFailure(
+            protocolLabels(sessionProtocol(state)).goToLabel,
+            err,
+          ),
         );
       },
       available: () => state.connected,

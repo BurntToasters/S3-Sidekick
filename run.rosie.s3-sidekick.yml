@@ -11,7 +11,6 @@ separate-locales: false
 finish-args:
   - --share=ipc
   - --socket=x11
-  - --socket=wayland
   # Forced X11: WebKitGTK under Wayland still shows blank-surface/input-grab
   # regressions on some compositors. Re-evaluate native Wayland once
   # webkit2gtk 4.1 + Tauri v2 stabilize (track upstream Tauri wayland issue).
@@ -61,6 +60,11 @@ modules:
         set -eu
         PINNED="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)"[[:space:]]*$/\1/p' rust-toolchain.toml | tr -d '\r' | head -n 1)"
         test -n "$PINNED"
+        # UNPINNED: rustup-init is fetched from sh.rustup.rs and piped to sh
+        # without a SHA-256 check, which contradicts the locked build intent
+        # in the build-options comments. Pinning needs a rustup-init digest
+        # obtained out of band from a trusted source. Do not add a digest that
+        # has not been verified. See docs/RELEASE.md, "Flatpak signing".
         curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain "$PINNED" --profile minimal
         test "$(rustc --version | cut -d' ' -f2)" = "$PINNED"
       - test ! -e .env && test ! -e .env.local && test ! -e .env.production
@@ -87,9 +91,12 @@ modules:
           - .flatpak-source
           - release
           - release-artifacts
+          - blob-report
           - dist
           - flatpak-build
           - flatpak-repo
+          - playwright-report
           - src-tauri/target
           - target
+          - test-results
           - "*.log"

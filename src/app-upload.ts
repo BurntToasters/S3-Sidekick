@@ -9,9 +9,12 @@ import {
 import {
   captureConnectionSnapshot,
   connectionSnapshotChanged,
+  isConnectionAccessLocked,
   type ConnectionSnapshot,
 } from "./connection.ts";
 import { state } from "./state.ts";
+import { SECURITY_LOCKED_EVENT } from "./security.ts";
+import { protocolLabels, sessionProtocol } from "./protocol-labels.ts";
 import {
   enqueuePaths,
   enqueueFolderEntries,
@@ -125,6 +128,7 @@ function handleNativeDropEvent(payload: {
     !escapedNativeDrop &&
     paths.length > 0 &&
     state.connected &&
+    !isConnectionAccessLocked() &&
     Boolean(state.currentBucket) &&
     !document.body.classList.contains("modal-open");
   escapedNativeDrop = false;
@@ -187,6 +191,12 @@ function installNativeDropTracker(): void {
             escapedNativeDrop = true;
           }
         });
+        window.addEventListener("blur", () => {
+          escapedNativeDrop = false;
+        });
+        window.addEventListener(SECURITY_LOCKED_EVENT, () => {
+          escapedNativeDrop = false;
+        });
       }
     } catch {
       // Native drag/drop is unavailable (tests, browser preview). Calls fall
@@ -243,6 +253,7 @@ function enqueueTargetFromSnapshot(
     bucket: snap.bucket,
     connectionId: snap.connectionId,
     connectionIdentity: snap.connectionIdentity,
+    protocol: state.protocol,
   };
 }
 
@@ -250,7 +261,7 @@ function captureUploadSnapshot(): ConnectionSnapshot | null {
   try {
     return captureConnectionSnapshot();
   } catch {
-    setStatus("Connect to a bucket first.");
+    setStatus(protocolLabels(sessionProtocol(state)).connectFirst);
     return null;
   }
 }

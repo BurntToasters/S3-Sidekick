@@ -70,6 +70,12 @@ body.modal-open .dialog-overlay.active {
   word-break: break-word;
 }
 
+.dialog-box__message:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+}
+
 .dialog-checkbox {
   margin-bottom: var(--space-5);
   flex-shrink: 0;
@@ -253,7 +259,6 @@ body.modal-open #titlebar-win-controls * {
   max-height: 520px;
   overflow-x: hidden;
   overflow-y: auto;
-  pointer-events: auto;
 }
 
 body.modal-open .toast-region {

@@ -141,3 +141,34 @@ test("the wizard's boolean options are switches that toggle from their label tex
   await page.keyboard.press("Space");
   await expect(auto).toBeChecked();
 });
+
+test("encryption step buttons fit without horizontal overflow at 1100x720", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1100, height: 720 });
+  await installLayoutTauriMock(page, FIRST_RUN);
+  await page.goto("/");
+  await page.locator("#setup-welcome-next").click();
+  await page.locator("#setup-theme-next").click();
+  await expect(page.locator("#setup-step-encryption")).toBeVisible();
+
+  const card = page.locator(".setup-wizard-card");
+  const overflow = await card.evaluate((el) => ({
+    scrollWidth: el.scrollWidth,
+    clientWidth: el.clientWidth,
+  }));
+  expect(overflow.scrollWidth).toBeLessThanOrEqual(overflow.clientWidth + 1);
+
+  const cardBox = await card.boundingBox();
+  expect(cardBox).not.toBeNull();
+  for (const id of ["#setup-enc-back", "#setup-enc-skip", "#setup-enc-next"]) {
+    const btn = page.locator(id);
+    await expect(btn).toBeVisible();
+    const box = await btn.boundingBox();
+    expect(box).not.toBeNull();
+    expect(box!.x).toBeGreaterThanOrEqual(cardBox!.x);
+    expect(box!.x + box!.width).toBeLessThanOrEqual(
+      cardBox!.x + cardBox!.width + 1,
+    );
+  }
+});

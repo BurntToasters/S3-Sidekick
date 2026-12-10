@@ -18,6 +18,14 @@ import {
 import { state } from "./state.ts";
 import type { SelectionEntry } from "./app-selection.ts";
 import { showConfirm } from "./dialogs.ts";
+import { sftpPathFromKey, type SftpEntry, type SftpEntryKind } from "./sftp.ts";
+import { sftpStat } from "./sftp-commands.ts";
+import {
+  formatSftpPermissions,
+  reportSftpConnectionLost,
+  isSftpNameLossy,
+  SFTP_LOSSY_REASON,
+} from "./sftp-move.ts";
 import { restoreTableSelectionFromInspector } from "./layout-render-bridge.ts";
 import type { InspectorInfoTab } from "./inspector.ts";
 import {
@@ -265,6 +273,12 @@ export async function openInfoPanel(
   const saveBtn = getInfoSaveBtn();
   saveBtn.textContent = "Save";
 
+  // SFTP properties are read-only and come from lstat, never from head_object.
+  if (state.protocol === "sftp") {
+    await openSftpProperties(entries);
+    return;
+  }
+
   if (entries.length > 1) {
     panelRequestToken += 1;
     currentKey = "";
@@ -356,7 +370,7 @@ export async function openInfoPanel(
     headData = nextHeadData;
 
     metadataRows = [{ key: "Content-Type", value: headData.content_type }];
-    for (const [k, v] of Object.entries(headData.metadata)) {
+    for (const [k, v] of Object.entries(headData.metadata ?? {})) {
       metadataRows.push({ key: k, value: v });
     }
 
@@ -368,6 +382,139 @@ export async function openInfoPanel(
       return;
     }
     body.setAttribute("aria-busy", "false");
+    renderLoadError(body, `Failed to load: ${escapeHtml(friendlyError(err))}`);
+  }
+}
+
+function sftpKindLabel(kind: SftpEntryKind): string {
+  switch (kind) {
+    case "file":
+      return "File";
+    case "dir":
+      return "Folder";
+    case "symlink":
+      return "Symbolic link";
+    case "other":
+      return "Other";
+  }
+}
+
+/** Owner or group: the name when the server sent one, else the numeric id. */
+function sftpOwnerLabel(name: string | null, id: number | null): string {
+  if (name) return name;
+  return id === null ? "—" : String(id);
+}
+
+function sftpNotesHtml(notes: string[]): string {
+  return notes
+    .filter(Boolean)
+    .map((note) => `<p class="metadata-batch-hint">${escapeHtml(note)}</p>`)
+    .join("");
+}
+
+/** Formats an SFTP mtime (seconds since Unix epoch), refusing out-of-range dates. */
+export function mtimeToIso(mtime: number | null): string {
+  if (mtime === null || !Number.isFinite(mtime)) return "—";
+  const ms = mtime * 1000;
+  // JS Date accepts ±8.64e15 ms from the epoch; anything outside throws RangeError.
+  if (!Number.isFinite(ms) || Math.abs(ms) > 8.64e15) return "—";
+  return formatDate(new Date(ms).toISOString());
+}
+
+function sftpDetailsHtml(stat: SftpEntry, path: string): string {
+  const sizeText =
+    stat.kind === "dir" || stat.size === null ? "—" : formatSize(stat.size);
+  const modifiedText = mtimeToIso(stat.mtime);
+  const notes = [
+    stat.kind === "symlink"
+      ? "Symbolic link. Links are shown but not followed."
+      : "",
+    stat.name_lossy ? SFTP_LOSSY_REASON : "",
+  ];
+  return (
+    `<div data-sftp-details>` +
+    infoSection("Name & path") +
+    infoRow("Name", stat.name) +
+    infoRowCopyable("Path", path, true) +
+    infoSection("Type & size") +
+    infoRow("Kind", sftpKindLabel(stat.kind)) +
+    infoRow("Size", sizeText) +
+    infoRow("Last modified", modifiedText) +
+    infoSection("Permissions & owner") +
+    infoRow("Permissions", formatSftpPermissions(stat.permissions), true) +
+    infoRow("Owner", sftpOwnerLabel(stat.owner, stat.uid)) +
+    infoRow("Group", sftpOwnerLabel(stat.group, stat.gid)) +
+    sftpNotesHtml(notes) +
+    `</div>`
+  );
+}
+
+/** A non-UTF-8 name cannot be stat'ed by the backend, so only its name and the reason are shown. */
+function sftpLossyDetailsHtml(name: string): string {
+  return (
+    `<div data-sftp-details>` +
+    infoSection("Name & path") +
+    infoRow("Name", name) +
+    sftpNotesHtml([SFTP_LOSSY_REASON]) +
+    `</div>`
+  );
+}
+
+/**
+ * Properties of the SFTP selection. One item is read with `sftp_stat`; several
+ * items get a count. Tabs and Save stay hidden: S3 metadata does not apply.
+ */
+async function openSftpProperties(
+  entries: readonly SelectionEntry[],
+): Promise<void> {
+  const title = getInfoTitleEl();
+  const saveBtn = getInfoSaveBtn();
+  const body = getInfoBodyEl();
+  const requestToken = ++panelRequestToken;
+  currentKey = "";
+  batchKeys = [];
+  headData = null;
+  aclData = null;
+  metadataRows = [];
+  resetEditorState();
+  setInfoOverlayActive(true);
+  saveBtn.style.display = "none";
+  setInspectorFooterVisible(false);
+  setTabsVisible(false);
+  updateInspectorFooter();
+
+  if (entries.length > 1) {
+    title.textContent = `${plural(entries.length, "item")} selected`;
+    body.setAttribute("aria-busy", "false");
+    body.innerHTML =
+      `<div class="metadata-batch-info">` +
+      `<p><strong>${entries.length} items</strong> selected.</p>` +
+      `<p class="metadata-batch-hint">Open one item to see its properties.</p>` +
+      `</div>`;
+    return;
+  }
+
+  const entry = entries[0];
+  const path = sftpPathFromKey(entry.key);
+  const leaf = basename(entry.key.replace(/\/$/, ""));
+  title.textContent = leaf;
+  if (entry.kind === "file") currentKey = entry.key;
+  if (isSftpNameLossy(leaf)) {
+    body.setAttribute("aria-busy", "false");
+    body.innerHTML = sftpLossyDetailsHtml(leaf);
+    return;
+  }
+  body.setAttribute("aria-busy", "true");
+  body.innerHTML = `<div class="metadata-loading" role="status"><span class="spinner" aria-hidden="true"></span>Loading&#8230;</div>`;
+  try {
+    const stat = await sftpStat(state.connectionId, path);
+    if (requestToken !== panelRequestToken) return;
+    body.innerHTML = sftpDetailsHtml(stat, path);
+    attachCopyButtons(body);
+    body.setAttribute("aria-busy", "false");
+  } catch (err) {
+    if (requestToken !== panelRequestToken) return;
+    if (await reportSftpConnectionLost(err)) return;
     renderLoadError(body, `Failed to load: ${escapeHtml(friendlyError(err))}`);
   }
 }
@@ -479,11 +626,15 @@ function updateTabUI(): void {
     tab.setAttribute("tabindex", isActive ? "0" : "-1");
   }
   if (!shouldUseInspectorMount()) {
-    // The legacy overlay has one panel that all four tabs control. Point its
-    // aria-labelledby at whichever tab is active so the relationship is valid.
-    document
-      .getElementById("info-body")
-      ?.setAttribute("aria-labelledby", `info-tab-${activeTab}`);
+    // The legacy overlay has one panel that the tab bar controls. Name it after
+    // the active tab only when that tab exists; Details has no legacy tab.
+    const body = document.getElementById("info-body");
+    const labelId = `info-tab-${activeTab}`;
+    if (body && document.getElementById(labelId)) {
+      body.setAttribute("aria-labelledby", labelId);
+    } else {
+      body?.removeAttribute("aria-labelledby");
+    }
   }
 }
 
@@ -877,9 +1028,14 @@ function renderEntryRows(): void {
     // system section instead of the user metadata list.
     const isSystemRow = !isBatch && i === 0 && systemContainer !== null;
 
+    // Numbered only when several rows exist, so each input has its own name.
+    const rowLabel = (base: string): string =>
+      metadataRows.length > 1 ? `${base} ${i + 1}` : base;
+
     const keyInput = document.createElement("input");
     keyInput.type = "text";
     keyInput.className = "field metadata-entry__key";
+    keyInput.setAttribute("aria-label", rowLabel("Metadata key"));
     keyInput.value = metadataRows[i].key;
     keyInput.placeholder = "Header name";
     keyInput.readOnly = !isBatch && i === 0;
@@ -894,6 +1050,7 @@ function renderEntryRows(): void {
     const valInput = document.createElement("input");
     valInput.type = "text";
     valInput.className = "field metadata-entry__value";
+    valInput.setAttribute("aria-label", rowLabel("Metadata value"));
     valInput.value = metadataRows[i].value;
     valInput.placeholder = "Value";
     valInput.setAttribute("list", valDatalistId);
@@ -1451,7 +1608,7 @@ async function refreshInfoAfterSave(savedKey: string): Promise<void> {
     if (requestToken !== panelRequestToken || currentKey !== savedKey) return;
     headData = nextHeadData;
     metadataRows = [{ key: "Content-Type", value: headData.content_type }];
-    for (const [k, v] of Object.entries(headData.metadata)) {
+    for (const [k, v] of Object.entries(headData.metadata ?? {})) {
       metadataRows.push({ key: k, value: v });
     }
     saveBtn.disabled = false;

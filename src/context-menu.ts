@@ -134,11 +134,9 @@ export function showContextMenu(
     if (isDisabled) {
       // Keep the item focusable so keyboard and screen-reader users can reach
       // the reason text; aria-disabled carries the state without removing it
-      // from the arrow-key order.
+      // from the arrow-key order. CSS handles opacity so forced-colors can override it.
       btn.setAttribute("aria-disabled", "true");
       btn.classList.add("context-menu__item--disabled");
-      btn.style.opacity = "0.55";
-      btn.style.cursor = "not-allowed";
     }
     const label = document.createElement("span");
     label.className = "context-menu__label";

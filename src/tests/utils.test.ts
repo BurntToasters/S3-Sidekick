@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { initializeIcons } from "../icons.ts";
 import {
   plural,
   $,
@@ -127,6 +128,15 @@ describe("DOM helpers", () => {
     });
     expect(labeled).toContain('role="img" aria-label="Rocket"');
     expect(labeled).not.toContain('aria-hidden="true"');
+  });
+
+  it("keeps a placeholder's id when it is swapped for an icon", () => {
+    document.body.innerHTML = `<span id="bookmark-save-icon" class="lucide-icon" data-icon="bookmark"></span>`;
+    initializeIcons();
+    const icon = document.getElementById("bookmark-save-icon");
+    expect(icon?.tagName.toLowerCase()).toBe("svg");
+    expect(icon?.getAttribute("data-icon")).toBe("bookmark");
+    document.body.innerHTML = "";
   });
 });
 
@@ -458,6 +468,35 @@ describe("friendlyError internal failures", () => {
   it("keeps ordinary backend messages that have no mapping", () => {
     expect(friendlyError("Bucket policy rejected the request")).toBe(
       "Bucket policy rejected the request",
+    );
+  });
+
+  it("hides raw TypeError-family instances rather than showing their text", () => {
+    expect(
+      friendlyError(
+        new TypeError("Cannot convert undefined or null to object"),
+      ),
+    ).toBe(generic);
+    expect(friendlyError(new RangeError("Invalid array length"))).toBe(generic);
+    expect(friendlyError(new SyntaxError("Unexpected token } in JSON"))).toBe(
+      generic,
+    );
+  });
+});
+
+describe("friendlyError SFTP timeouts", () => {
+  it("keeps structured phase timeouts from the SFTP backend", () => {
+    expect(friendlyError("Timed out resolving the host.")).toBe(
+      "Timed out resolving the host.",
+    );
+    expect(friendlyError("Timed out during the SSH handshake")).toBe(
+      "Timed out during the SSH handshake",
+    );
+  });
+
+  it("still maps S3-style timeouts to the generic endpoint wording", () => {
+    expect(friendlyError("Request timed out")).toBe(
+      "Request timed out. Check your network connection and endpoint.",
     );
   });
 });

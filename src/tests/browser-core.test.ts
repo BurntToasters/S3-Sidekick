@@ -29,6 +29,7 @@ const refreshObjectsMock = vi.fn(
 
 vi.mock("../connection.ts", () => ({
   refreshObjects: refreshObjectsMock,
+  MAX_ACCUMULATED_LISTING_ITEMS: 5000,
 }));
 
 vi.mock("../info-panel.ts", () => ({
@@ -40,13 +41,16 @@ vi.mock("../info-panel.ts", () => ({
 
 function renderFixture(): void {
   document.body.innerHTML = `
+    <section class="content" aria-label="Object browser">
+    <button id="sidebar-backdrop" class="sidebar-backdrop" aria-label="Close bucket sidebar" hidden></button>
     <input id="filter-input" />
+    <button id="filter-clear" class="btn btn--icon filter-clear" type="button" title="Clear object filter" aria-label="Clear object filter" disabled></button>
     <input id="bucket-filter-input" />
     <ul id="bucket-list"></ul>
     <nav id="location-omnibar-browse" class="breadcrumb"></nav>
     <div id="object-panel" style="display:none"></div>
     <div id="empty-state"></div>
-    <table>
+    <table class="object-table" aria-label="Objects">
       <thead>
         <tr>
           <th data-sort="name"><span id="sort-name"></span></th>
@@ -70,11 +74,13 @@ function renderFixture(): void {
     <div id="load-more-row"></div>
     <span id="statusbar-count"></span>
     <span id="object-count"></span>
+    <button id="sidebar-toggle"><span class="lucide-icon" data-icon="database"></span></button>
     <button id="nav-back"></button>
     <button id="nav-forward"></button>
     <button id="nav-up"></button>
     <input id="location-omnibar-edit" type="text" hidden />
     <span id="status"></span>
+    </section>
   `;
 }
 
@@ -661,6 +667,79 @@ describe("browser core rendering and selection", () => {
     expect(state.selectedPrefixes.has("txt-folder/")).toBe(false);
   });
 
+  it("uses folder and file wording for SFTP listings and S3 wording otherwise", async () => {
+    const browser = await import("../browser.ts");
+    const { state } = await import("../state.ts");
+    document.body.insertAdjacentHTML(
+      "beforeend",
+      `<div id="listing-cap-notice" hidden></div>`,
+    );
+    state.objects = [
+      { key: "a.txt", size: 1, last_modified: "", is_folder: false },
+    ];
+    state.listingCapped = true;
+    const filter = document.getElementById("filter-input") as HTMLInputElement;
+    const notice = document.getElementById("listing-cap-notice");
+
+    state.protocol = "sftp";
+    browser.renderObjectTable();
+    expect(filter.getAttribute("aria-label")).toBe("Filter files");
+    expect(notice?.textContent).toContain("Narrow the folder path");
+    expect(notice?.textContent).not.toContain("prefix");
+
+    state.protocol = "s3";
+    browser.renderObjectTable();
+    expect(filter.getAttribute("aria-label")).toBe("Filter objects");
+    expect(notice?.textContent).toContain(
+      "Narrow the prefix to reach the rest.",
+    );
+  });
+
+  it("names the sidebar, filter, grid and section for SFTP and restores the S3 words", async () => {
+    const browser = await import("../browser.ts");
+    const { state } = await import("../state.ts");
+    state.objects = [
+      { key: "a.txt", size: 1, last_modified: "", is_folder: false },
+    ];
+    const readLabels = () => {
+      const backdrop = document.getElementById("sidebar-backdrop");
+      const clear = document.getElementById("filter-clear");
+      return {
+        backdrop: backdrop?.getAttribute("aria-label"),
+        clearTitle: clear?.getAttribute("title"),
+        clearLabel: clear?.getAttribute("aria-label"),
+        grid: document
+          .querySelector(".object-table")
+          ?.getAttribute("aria-label"),
+        section: document
+          .querySelector("section.content")
+          ?.getAttribute("aria-label"),
+      };
+    };
+
+    state.protocol = "sftp";
+    browser.renderBucketList();
+    browser.renderObjectTable();
+    expect(readLabels()).toEqual({
+      backdrop: "Close server sidebar",
+      clearTitle: "Clear file filter",
+      clearLabel: "Clear file filter",
+      grid: "Files",
+      section: "File browser",
+    });
+
+    state.protocol = "s3";
+    browser.renderBucketList();
+    browser.renderObjectTable();
+    expect(readLabels()).toEqual({
+      backdrop: "Close bucket sidebar",
+      clearTitle: "Clear object filter",
+      clearLabel: "Clear object filter",
+      grid: "Objects",
+      section: "Object browser",
+    });
+  });
+
   it("updates sort indicators and handles empty state", async () => {
     const browser = await import("../browser.ts");
     const { state } = await import("../state.ts");
@@ -967,5 +1046,53 @@ describe("browser core rendering and selection", () => {
       .navigateToLocationPath("other-bucket/")
       .catch(() => undefined);
     expect(seen.length).toBeGreaterThan(0);
+  });
+
+  it("renders scroll spacers for > 250 buckets so scrolling reaches tail buckets (H15)", async () => {
+    const scrollWrap = document.createElement("div");
+    const list = document.getElementById("bucket-list") as HTMLElement;
+    list.replaceWith(scrollWrap);
+    scrollWrap.appendChild(list);
+
+    const browser = await import("../browser.ts");
+    const { state } = await import("../state.ts");
+    state.buckets = Array.from({ length: 400 }, (_, i) => ({
+      name: `bucket-${String(i).padStart(3, "0")}`,
+      creation_date: "",
+    }));
+    browser.renderBucketList();
+
+    expect(list.querySelector('[data-bucket="bucket-000"]')).not.toBeNull();
+    expect(list.querySelector('[data-bucket="bucket-399"]')).toBeNull();
+
+    // Simulate scrolling down to the end of the bucket list.
+    scrollWrap.scrollTop = 32 * 350;
+    scrollWrap.dispatchEvent(new Event("scroll"));
+
+    expect(list.querySelector<HTMLElement>(".list__spacer")).not.toBeNull();
+    expect(list.querySelector('[data-bucket="bucket-399"]')).not.toBeNull();
+  });
+
+  it("updates the sidebar-toggle icon between server and database for SFTP vs S3", async () => {
+    const browser = await import("../browser.ts");
+    const { state } = await import("../state.ts");
+    state.connected = true;
+    state.protocol = "sftp";
+    state.buckets = [{ name: "files.example.test", creation_date: "" }];
+    browser.renderBucketList();
+
+    expect(
+      document
+        .querySelector("#sidebar-toggle .lucide-icon")
+        ?.getAttribute("data-icon"),
+    ).toBe("server");
+
+    state.protocol = "s3";
+    browser.renderBucketList();
+    expect(
+      document
+        .querySelector("#sidebar-toggle .lucide-icon")
+        ?.getAttribute("data-icon"),
+    ).toBe("database");
   });
 });

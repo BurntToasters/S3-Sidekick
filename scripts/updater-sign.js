@@ -44,6 +44,21 @@ function signerArgs(artifact, appVersion) {
   return ["signer", "sign", "--app-version", version, artifact];
 }
 
+function updaterSearchDirs(targetRootPath = targetRoot) {
+  const dirs = [path.join(targetRootPath, "release", "bundle")];
+  try {
+    for (const entry of fs.readdirSync(targetRootPath, {
+      withFileTypes: true,
+    })) {
+      if (!entry.isDirectory()) continue;
+      dirs.push(path.join(targetRootPath, entry.name, "release", "bundle"));
+    }
+  } catch {
+    // Missing target/ surfaces as no artifacts found below.
+  }
+  return dirs;
+}
+
 function walk(directory) {
   if (!fs.existsSync(directory)) return [];
   const files = [];
@@ -53,6 +68,18 @@ function walk(directory) {
     else if (entry.isFile()) files.push(fullPath);
   }
   return files;
+}
+
+function artifactMatchesVersion(name, releaseVersion) {
+  if (!/\d+\.\d+\.\d+/.test(name)) return true;
+  const escaped = releaseVersion.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  // Match exact version tokens without swallowing installer suffixes like `-setup.exe`,
+  // while still rejecting prerelease/sub-patch extensions such as `-beta.2` or `.1`.
+  const pattern = new RegExp(
+    `(?:^|[^0-9A-Za-z.])${escaped}(?!(?:-(?:alpha|beta|rc|pre|preview|dev|nightly|canary|next|snapshot)\\b|-\\d|\\.\\d))(?=$|[^0-9A-Za-z])`,
+    "i",
+  );
+  return pattern.test(name);
 }
 
 function isUpdaterArtifact(filePath) {
@@ -78,6 +105,29 @@ function assertSigningCredential(environment = process.env) {
   }
 }
 
+function collectUpdaterArtifacts(targetRootPath = targetRoot, appVersion) {
+  const version = appVersion ?? readAppVersion();
+  const artifacts = updaterSearchDirs(targetRootPath)
+    .flatMap((directory) => walk(directory))
+    .filter(
+      (filePath) =>
+        isUpdaterArtifact(filePath) &&
+        artifactMatchesVersion(path.basename(filePath), version),
+    );
+  const byBasename = new Map();
+  for (const artifact of artifacts) {
+    const base = path.basename(artifact);
+    const existing = byBasename.get(base);
+    if (existing) {
+      throw new Error(
+        `Conflicting updater artifacts found for ${base}: ${existing} and ${artifact}.`,
+      );
+    }
+    byBasename.set(base, artifact);
+  }
+  return artifacts;
+}
+
 function signUpdaterArtifacts({
   targetRootPath = targetRoot,
   environment = process.env,
@@ -85,7 +135,7 @@ function signUpdaterArtifacts({
 } = {}) {
   const version = appVersion ?? readAppVersion();
   assertSigningCredential(environment);
-  const artifacts = walk(targetRootPath).filter(isUpdaterArtifact);
+  const artifacts = collectUpdaterArtifacts(targetRootPath, version);
   if (artifacts.length === 0) {
     throw new Error(`No updater artifacts found under ${targetRootPath}.`);
   }
@@ -122,7 +172,9 @@ if (isDirectExecution(import.meta.url)) {
 }
 
 export {
+  artifactMatchesVersion,
   assertSigningCredential,
+  collectUpdaterArtifacts,
   isUpdaterArtifact,
   readAppVersion,
   signUpdaterArtifacts,

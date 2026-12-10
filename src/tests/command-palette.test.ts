@@ -123,6 +123,27 @@ describe("command palette", () => {
     expect(overlay.hidden).toBe(true);
   });
 
+  it("advertises the active option only while one exists", async () => {
+    const palette = await import("../command-palette.ts");
+    palette.registerCommands([
+      { id: "run", label: "Run", icon: "25b6", action: vi.fn() },
+    ]);
+    palette.initPalette();
+    palette.openPalette();
+
+    const input = document.getElementById("palette-input") as HTMLInputElement;
+    expect(input.getAttribute("aria-activedescendant")).toBe(
+      "palette-option-0",
+    );
+
+    input.value = "no-such-command";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(input.hasAttribute("aria-activedescendant")).toBe(false);
+
+    palette.closePalette();
+    expect(input.hasAttribute("aria-activedescendant")).toBe(false);
+  });
+
   it("handles invalid result clicks and exposes shortcut text", async () => {
     const action = vi.fn();
     const palette = await import("../command-palette.ts");
@@ -204,6 +225,8 @@ describe("command palette", () => {
     input.value = "does-not-exist";
     input.dispatchEvent(new Event("input", { bubbles: true }));
     expect(results.textContent).toContain("No commands found");
+    // Nothing is active, so no option id is advertised at all.
+    expect(input.hasAttribute("aria-activedescendant")).toBe(false);
 
     overlay.dispatchEvent(
       new MouseEvent("click", { bubbles: true, cancelable: true }),

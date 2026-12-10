@@ -7,8 +7,6 @@
   inset: 0;
   z-index: calc(var(--z-modal) + 1);
   display: flex;
-  align-items: center;
-  justify-content: center;
   overflow-y: auto;
   padding-block: var(--space-5);
   padding-inline: var(--space-4);
@@ -20,11 +18,19 @@
   display: none;
 }
 
+/* The custom titlebar keeps its drag strip and Windows caption buttons above
+   the content. The lock view starts below that strip so they stay usable
+   while the app is locked. */
+body.titlebar-custom .lock-view {
+  top: var(--titlebar-height);
+}
+
 .lock-view__card {
   position: relative;
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
+  margin: auto;
   width: 100%;
   max-width: 360px;
   padding: var(--space-5);
@@ -39,10 +45,12 @@
   color: var(--accent-fg);
 }
 
+.lock-view__icon,
 .lock-view__icon .lucide-icon,
 .lock-view__icon svg {
   width: 2rem;
   height: 2rem;
+  flex-shrink: 0;
 }
 
 .lock-view__app {

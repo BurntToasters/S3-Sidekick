@@ -12,12 +12,18 @@
 // - Focus is not trapped in the lock view and does not land on the password.
 // - "Continue locked" (the explicit non-unlock exit) is missing, so a user who
 //   wants to reach non-encrypted parts of the app has no visible path.
+// - Global shortcuts ignore the lock view: Ctrl/Cmd+K opens the command palette
+//   above it, Ctrl+/ opens the shortcut dialog, and Ctrl+F moves focus to a
+//   field behind it. Backend data stays locked, but the UI is bypassed.
 import { expect, test, type Page } from "@playwright/test";
+import { saveArtifact as saveSuiteArtifact } from "./helpers";
 import {
   installLayoutTauriMock,
   readMockCallLog,
   releaseMockBiometric,
 } from "./tauri-layout";
+
+const SUITE = "ux-lock-view";
 
 const ENCRYPTED_LOCKED = {
   initialized: true,
@@ -272,6 +278,45 @@ test("Continue locked leaves saved connections locked and closes the lock view",
   await expect(page.locator("#lock-view")).toBeHidden();
   await expect(page.locator("#connection-screen")).toBeVisible();
   expect(await lockViewVisible(page)).toBe(false);
+});
+
+// Failure mode: global shortcuts act underneath a locked view. Focus sits on a
+// non-editable lock-view button so Ctrl+/ is not suppressed by the input guard.
+test("global shortcuts do not open the palette or shortcut dialog, or focus fields behind a locked view", async ({
+  page,
+}, testInfo) => {
+  await installLayoutTauriMock(page, {
+    objectCount: 0,
+    prefixes: [],
+    security: ENCRYPTED_LOCKED,
+    unlockPasswords: ["correct-horse-1"],
+  });
+  await page.goto("/");
+  await expect(page.locator("#lock-view")).toBeVisible();
+
+  for (const shortcut of ["Control+K", "Control+/", "Control+F"]) {
+    await page.locator("#lock-view-unlock").focus();
+    await page.keyboard.press(shortcut);
+
+    await expect(page.locator("#palette-overlay"), shortcut).toBeHidden();
+    await expect(page.locator("#dialog-overlay"), shortcut).not.toHaveClass(
+      /active/,
+    );
+    const focusInside = await page.evaluate(
+      () => !!document.activeElement?.closest("#lock-view"),
+    );
+    expect(focusInside, `focus after ${shortcut}`).toBe(true);
+    await expect(page.locator("#lock-view")).toBeVisible();
+  }
+
+  const calls = await readMockCallLog(page);
+  await saveSuiteArtifact(
+    page,
+    testInfo,
+    SUITE,
+    "global-shortcuts-blocked",
+    calls,
+  );
 });
 
 type Rgb = [number, number, number];

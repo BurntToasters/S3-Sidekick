@@ -124,6 +124,11 @@ function isSetupWizardVisible(): boolean {
   return !!overlay && !overlay.hasAttribute("hidden");
 }
 
+function isLockViewVisible(): boolean {
+  const view = document.getElementById("lock-view");
+  return !!view && !view.hasAttribute("hidden");
+}
+
 export function wireKeyboardShortcuts(handlers: KeyboardHandlers): () => void {
   const onKeyDown = (e: KeyboardEvent) => {
     // A more specific layer (for example a dialog or context menu) may have
@@ -131,6 +136,9 @@ export function wireKeyboardShortcuts(handlers: KeyboardHandlers): () => void {
     if (e.defaultPrevented) return;
 
     if (e.key === "Escape") {
+      // The Setup Wizard owns Escape while it is up; lower layers must not act.
+      if (isSetupWizardVisible()) return;
+
       if (hideContextMenu()) {
         e.preventDefault();
         return;
@@ -230,7 +238,8 @@ export function wireKeyboardShortcuts(handlers: KeyboardHandlers): () => void {
     const modalOpen =
       isModalLayerActive() ||
       isSupportOverlayVisible() ||
-      isSetupWizardVisible();
+      isSetupWizardVisible() ||
+      isLockViewVisible();
     const accel = hasAccelModifier(e);
     const key = e.key.toLowerCase();
 

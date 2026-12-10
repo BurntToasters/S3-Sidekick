@@ -83,9 +83,11 @@ release-asset tests, the release-assets E2E (Linux/macOS; Windows records it as
 skipped because the fixture is Unix-only), Vitest, and Rust tests. Evidence
 records the working-tree SHA-256 at suite start and end; a tree that changes
 during `test:all` cannot produce a proof. It does not run the Ubuntu Playwright,
-MinIO, or full-stack jobs; `npm run test:all:full` chains those (Playwright plus
-verifier, Docker-backed MinIO, and the WebDriver full-stack suite) for a
-developer or release host that has the full toolchain. Release commands do not
+MinIO, full-stack, or SFTP jobs; `npm run test:all:full` chains those
+(Playwright plus verifier, Docker-backed MinIO, the WebDriver full-stack suite,
+and the Docker-backed OpenSSH SFTP suite) for a Linux developer or release host
+that has the full toolchain (`test:e2e:fullstack` requires Linux `tauri-driver`
+and `WebKitWebDriver`). Release commands do not
 query GitHub Actions status or require a completed CI run. CI remains an
 independent quality gate.
 
@@ -153,7 +155,19 @@ Perform clean-machine checks before publishing:
 2. Launch app and verify basic connection UI.
 3. Update from immediately previous public version.
 4. Verify x64 Linux Flatpak installation and launch.
-5. Biometric unlock (CI only compiles these paths; the OS credential stores
+5. Flatpak file access outside the granted folders. The manifest grants only
+   Downloads, Documents and Desktop, and CI only builds the bundle, so no
+   automated test proves the file portal path. In the installed Flatpak:
+   - Import an SFTP private key from `~/.ssh` through the key file picker.
+   - Upload a file picked from outside the three folders (for example a
+     second disk or `~/Pictures`).
+   - Download to a folder outside the three folders.
+
+   If any step fails, state the limit in Settings and the README, or widen
+   `run.rosie.s3-sidekick.yml` with a recorded reason, before publishing.
+   Record the result in the release checklist.
+
+6. Biometric unlock (CI only compiles these paths; the OS credential stores
    are never exercised automatically). On macOS (Touch ID) and Windows
    (Windows Hello), with encryption on:
    - Enable biometric unlock; confirm the OS prompt appears.
@@ -175,8 +189,8 @@ and the signed updater manifests are the evidence the verification gates
 re-checked.
 
 1. **Repoint the updater feed.** Republish the previous good version's
-   updater manifests (`latest-{{target}}.json` and
-   `latest-{{target}}-beta-*.json` per platform) so new installs of the
+   updater manifests (`latest-<os>-<arch>.json` and
+   `latest-<os>-beta-<arch>.json` per platform) so new installs of the
    affected version stop receiving the bad build. Verify each repointed
    manifest against its detached GPG signature and signed checksum coverage
    before uploading, mirroring the beta-manifest recovery procedure above.
@@ -246,18 +260,46 @@ The updater Minisign public key lives in `src-tauri/tauri.conf.json`
    still trust the old key and cannot verify the new manifests, so publish one
    transition release signed with the old key only after deciding how users on
    older versions update; do not rotate silently mid-stream.
-3. Re-run `release:sign:updater` for the draft after the key change and verify
-   with `release:verify:draft`. Published releases are never re-signed.
+3. Re-run `release:sign:updater` and `release:sign:gpg` for the draft after the
+   key change so manifests and detached signatures match, then verify with
+   `release:verify:draft`. Published releases are never re-signed.
 4. Remove the retired private key from every host and rotate the
    `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` value. Record the rotation date and the
    first release signed with the new key in the release checklist.
 
 ## Flatpak signing
 
-Release hosts must set `GPG_KEY_ID`; `scripts/flatpak-bundle.js` signs the
-repository refs with `flatpak build-sign` before creating the offline bundle.
-Without the variable the bundle is created unsigned and the build log says so,
-which is acceptable only for local testing, never for a release host.
+The Linux release step (`npm run release:linux:x64:continue`) calls
+`npm run flatpak:bundle:prepared`. That script runs `dotenv -e .env` so
+`GPG_KEY_ID` and `GPG_PASSPHRASE` load from `.env`, pins `SOURCE_DATE_EPOCH` to
+the commit time, and runs `scripts/flatpak-bundle.js --require-sign`. With
+`--require-sign` the build stops before staging when `GPG_KEY_ID` is missing, so
+a release can never publish an unsigned bundle. Any other flag is rejected.
+`npm run flatpak:bundle` is the unsigned local and CI path. It does not read
+`.env`, requires no key, and the build log says the bundle is unsigned.
+
+When `GPG_PASSPHRASE` is set, the script first signs a probe file with
+`gpg --batch --pinentry-mode loopback --passphrase-fd 0`, using the same helper
+as the other release signatures. The passphrase reaches gpg on stdin only, never
+on argv or in logs, and the probe loads the key into gpg-agent. It runs right
+before `flatpak build-sign`, so the agent still holds the key after the long
+`flatpak-builder` step. Child processes receive no release secret variables.
+Without `GPG_PASSPHRASE`, `build-sign` uses a key that gpg-agent already holds,
+or fails. Confirm on each new release host that the probe succeeds without a
+terminal prompt.
+
+`SOURCE_DATE_EPOCH` is set only in the wrapper's process. The sandbox build does not receive the epoch yet: flatpak-builder reads the tracked
+manifest from the repo root, and the manifest sets no epoch. Wiring it needs a manifest
+`build-options.env` entry for the staged copy, which is not implemented.
+
+The Flatpak manifest (`run.rosie.s3-sidekick.yml`) grants `--share=network` to
+the build module so the pinned npm CLI (`npm@12.2.1`) and Rust bootstrap can run;
+Cargo and npm dependency resolution itself remains offline via `--locked`,
+vendored Cargo sources, and `npm_config_offline=true`. It bootstraps the pinned
+Rust toolchain with `curl https://sh.rustup.rs | sh`. This rustup-init bootstrap is
+unpinned: no SHA-256 digest is recorded in the repository, so the script is
+trusted over TLS only. Record a digest for `rustup-init` only after obtaining it
+from a trusted source out of band, then verify it in the manifest before `sh`.
 
 ## Dependency license policy
 
