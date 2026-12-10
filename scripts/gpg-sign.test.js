@@ -113,6 +113,17 @@ test("artifact discovery stays in canonical bundle roots", () => {
   );
 });
 
+test("Flatpak secret scanner does not treat the public GPG key ID as a secret", () => {
+  // The key ID is often the signer email, which also appears in the
+  // Cargo.toml `authors` line; matching it aborts every signed release.
+  const values = configuredSecretValues({
+    GPG_KEY_ID: "code@rosie.run",
+    GPG_PASSPHRASE: "super-secret-passphrase",
+  });
+  assert.equal(values.includes("code@rosie.run"), false);
+  assert.equal(values.includes("super-secret-passphrase"), true);
+});
+
 test("Flatpak secret scanner ignores npm package metadata", () => {
   const values = configuredSecretValues({
     npm_package_name: "s3-sidekick",

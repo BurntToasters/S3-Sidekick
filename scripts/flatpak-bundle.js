@@ -237,12 +237,18 @@ function primeGpgAgent(
   }
 }
 
+// Release identifiers that stay out of child environments but are public
+// values: the GPG key ID is often the signer email, which Cargo.toml's
+// `authors` line also carries, so scanning for it aborts every signed build.
+const PUBLIC_RELEASE_IDENTIFIERS = new Set(["GPG_KEY_ID"]);
+
 function configuredSecretValues(environment = process.env) {
   return Object.entries(environment)
     .filter(
       ([name, value]) =>
         typeof value === "string" &&
         value.length >= 8 &&
+        !PUBLIC_RELEASE_IDENTIFIERS.has(name) &&
         isSecretEnvironmentName(name),
     )
     .map(([, value]) => value);
