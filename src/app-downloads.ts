@@ -330,7 +330,7 @@ export function describeSftpSkips(
 function estimateKnownObjectSize(entry: DownloadQueueEntry): number | null {
   if (entry.bucket !== state.currentBucket) return null;
   const match = state.objects.find((obj) => obj.key === entry.key);
-  if (!match) return null;
+  if (!match || match.sftp_kind === "symlink") return null;
   return Number.isFinite(match.size) && match.size >= 0 ? match.size : null;
 }
 
@@ -463,12 +463,13 @@ async function preflightDownloadDiskSpace(
 
 function enqueueTargetFromSnapshot(
   snap: ConnectionSnapshot,
+  protocol: "s3" | "sftp",
 ): TransferEnqueueTarget {
   return {
     bucket: snap.bucket,
     connectionId: snap.connectionId,
     connectionIdentity: snap.connectionIdentity,
-    protocol: state.protocol,
+    protocol,
   };
 }
 
@@ -494,6 +495,7 @@ export async function handleDownload(): Promise<void> {
     setStatus(SFTP_LOSSY_REASON, 5000);
     return;
   }
+  const snapProtocol = state.protocol;
   let snap: ConnectionSnapshot;
   try {
     snap = captureConnectionSnapshot();
@@ -610,7 +612,12 @@ export async function handleDownload(): Promise<void> {
   }
 
   if (entries.length === 0) {
-    if (skipNote) setStatus(`Nothing to download. ${skipNote}`, 8000);
+    setStatus(
+      skipNote
+        ? `Nothing to download. ${skipNote}`
+        : "Selected folder(s) contain no files.",
+      8000,
+    );
     return;
   }
   if (connectionSnapshotChanged(snap)) {
@@ -697,7 +704,7 @@ export async function handleDownload(): Promise<void> {
   // enqueueDownloads logs the accepted count itself.
   const result = enqueueDownloadTransfers(
     resolvedEntries,
-    enqueueTargetFromSnapshot(snap),
+    enqueueTargetFromSnapshot(snap, snapProtocol),
   );
   if (!result.accepted) {
     setStatus(result.reason ?? "Download not queued.", 8000);

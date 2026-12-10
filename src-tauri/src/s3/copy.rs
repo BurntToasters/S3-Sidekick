@@ -954,6 +954,35 @@ pub(super) async fn copy_object_multipart(
         .set_parts(Some(completed_parts))
         .build();
 
+    // A provider can ignore `copy_source_if_match` on UploadPartCopy. Re-HEAD
+    // the source *before* completing the upload: a changed generation aborts the
+    // multipart upload instead of publishing mixed bytes or mutating the target.
+    let source_still_matches = current_identity_matches(
+        client,
+        src_bucket,
+        source_key,
+        info.etag.as_deref().unwrap_or(""),
+        info.version_id.as_deref(),
+        info.version_id.as_deref(),
+        None,
+        cancel,
+    )
+    .await;
+    match source_still_matches {
+        Ok(Some(true)) => {}
+        Ok(_) => {
+            abort_multipart_upload_bounded(client, dst_bucket, dest_key, &upload_id).await;
+            return Err(format!(
+                "Source '{}' changed while the multipart copy was running, so the upload was aborted and destination '{}' was not modified.",
+                source_key, dest_key
+            ));
+        }
+        Err(err) => {
+            abort_multipart_upload_bounded(client, dst_bucket, dest_key, &upload_id).await;
+            return Err(err);
+        }
+    }
+
     // A cancellation observed before the request is constructed is
     // unambiguous: no completion reached the service, so the upload can be
     // aborted. Cancellation after the send is handled below as pending.
@@ -1064,28 +1093,6 @@ pub(super) async fn copy_object_multipart(
             ));
         }
     };
-    // A provider can ignore `copy_source_if_match` on UploadPartCopy. Re-HEAD
-    // the source after completion: a changed generation means the destination
-    // may mix bytes from two versions, even though completion succeeded (M6).
-    let source_still_matches = current_identity_matches(
-        client,
-        src_bucket,
-        source_key,
-        info.etag.as_deref().unwrap_or(""),
-        info.version_id.as_deref(),
-        info.version_id.as_deref(),
-        None,
-        cancel,
-    )
-    .await?;
-    if source_still_matches != Some(true) {
-        return Err(format!(
-            "Source '{}' changed while the multipart copy was running, so the copy may contain \
-             bytes from more than one generation and was not reported as safe. Destination '{}' \
-             was retained; verify it before retrying.",
-            source_key, dest_key
-        ));
-    }
     if let Some(etag) = complete_output.e_tag().filter(|value| !value.is_empty()) {
         return Ok(DestinationIdentity {
             etag: etag.to_string(),

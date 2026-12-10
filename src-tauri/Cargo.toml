@@ -1,7 +1,7 @@
 [package]
 name = "s3-sidekick"
 version = "0.13.0"
-description = "Cross-platform desktop client for S3-compatible object storage."
+description = "Cross-platform desktop client for S3-compatible object storage and SFTP servers."
 authors = ["BurntToasters <code@rosie.run>"]
 license = "MPL-2.0"
 edition = "2021"
@@ -13,8 +13,8 @@ tauri-build = { version = "=2.7.4", features = [] }
 
 [dependencies]
 tauri = { version = "=2.12.5", features = [] }
-serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.151"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
 tauri-plugin-dialog = "=2.8.0"
 tauri-plugin-notification = "=2.5.0"
 aws-sdk-s3 = { version = "=1.144.0", default-features = false, features = [

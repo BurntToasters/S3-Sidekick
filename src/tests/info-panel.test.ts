@@ -993,4 +993,14 @@ describe("info panel", () => {
       expect(input.getAttribute("aria-label")).toBe(`Metadata value ${i + 1}`);
     });
   });
+
+  it("mtimeToIso handles out-of-range Unix timestamps without throwing RangeError", async () => {
+    const { mtimeToIso } = await import("../info-panel.ts");
+    expect(mtimeToIso(null)).toBe("—");
+    expect(mtimeToIso(Number.NaN)).toBe("—");
+    expect(mtimeToIso(Number.POSITIVE_INFINITY)).toBe("—");
+    expect(mtimeToIso(1e16)).toBe("—");
+    expect(mtimeToIso(-1e16)).toBe("—");
+    expect(mtimeToIso(1700000000)).not.toBe("—");
+  });
 });

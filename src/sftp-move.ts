@@ -105,7 +105,9 @@ export function planSftpMove(
       return refuse("An item is not a valid remote path.");
     }
     const name = sftpLeafName(source);
-    if (isSftpNameLossy(name)) return refuse(SFTP_LOSSY_REASON);
+    if (isSftpNameLossy(source) || isSftpNameLossy(name)) {
+      return refuse(SFTP_LOSSY_REASON);
+    }
     const folderOfTarget =
       destinationFolder === "/" ? "/" : `${destinationFolder}/`;
     if (

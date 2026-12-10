@@ -2496,7 +2496,11 @@
                 <label for="security-lock-timeout"
                   >Auto-lock after inactivity</label
                 >
-                <select id="security-lock-timeout" class="field field--sm">
+                <select
+                  id="security-lock-timeout"
+                  class="field field--sm"
+                  aria-describedby="security-lock-note"
+                >
                   <option value="0">Never</option>
                   <option value="5">5 minutes</option>
                   <option value="15">15 minutes</option>
@@ -2708,7 +2712,7 @@
     >
       <div class="dialog-box">
         <div id="dialog-title" class="dialog-box__title"></div>
-        <div id="dialog-message" class="dialog-box__message"></div>
+        <div id="dialog-message" class="dialog-box__message" tabindex="0"></div>
         <div class="dialog-input-wrapper">
           <span
             id="dialog-input-icon"
@@ -3121,7 +3125,12 @@
               >MIT license</a
             >.
           </div>
-          <div id="licenses-list" class="licenses-list">
+          <div
+            id="licenses-list"
+            class="licenses-list"
+            role="region"
+            aria-label="Third-party open-source licenses"
+          >
             <div class="metadata-loading">
               <span class="spinner"></span>Loading&#8230;
             </div>
@@ -3696,9 +3705,9 @@
               You're all set!
             </h2>
             <p class="setup-wizard-step__desc">
-              Connect to your first S3-compatible storage. Saved connections
-              appear in the connection switcher for one-click access later. You
-              can change any setup choices in settings.
+              Connect to your first S3-compatible or SFTP storage. Saved
+              connections appear in the connection switcher for one-click access
+              later. You can change any setup choices in settings.
             </p>
             <div class="setup-wizard-step__actions">
               <button

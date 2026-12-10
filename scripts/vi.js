@@ -2,6 +2,10 @@
 import { spawnSync, execSync } from "child_process";
 import { fileURLToPath } from "url";
 
+function commandRequiresShell(cmd, platform = process.platform) {
+  return platform === "win32" && /\.(?:cmd|bat)$/iu.test(String(cmd));
+}
+
 const cleanTreeCheck = fileURLToPath(
   new URL("./require-clean-tree.mjs", import.meta.url),
 );
@@ -10,7 +14,7 @@ function run(cmd, args) {
   console.log(`> ${cmd} ${args.join(" ")}`);
   const res = spawnSync(cmd, args, {
     stdio: "inherit",
-    shell: process.platform === "win32",
+    shell: commandRequiresShell(cmd),
   });
   if (res.status !== 0) {
     console.error(`Command failed: ${cmd} ${args.join(" ")}`);
@@ -25,7 +29,10 @@ try {
   run("git", ["reset", "--hard", "@{u}"]);
   run("git", ["clean", "-fd"]);
   run("git", ["pull"]);
-  run("npm", ["ci", "--ignore-scripts"]);
+  run(process.platform === "win32" ? "npm.cmd" : "npm", [
+    "ci",
+    "--ignore-scripts",
+  ]);
 
   const branch = execSync("git rev-parse --abbrev-ref HEAD", {
     encoding: "utf8",

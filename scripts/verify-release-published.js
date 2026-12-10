@@ -128,8 +128,10 @@ async function main() {
     );
   }
   const assets = listAssets(release.id);
+  const required = requiredDraftAssetNames();
+  const requiredSet = new Set(required);
   const names = new Set(assets.map((asset) => asset.name));
-  for (const name of requiredDraftAssetNames()) {
+  for (const name of required) {
     if (!names.has(name))
       throw new Error(`Published release is missing ${name}.`);
   }
@@ -137,10 +139,18 @@ async function main() {
     if (!names.has(name))
       throw new Error(`Published release is missing ${name}.`);
   }
+  const unexpected = assets
+    .map((asset) => asset.name)
+    .filter((name) => !requiredSet.has(name));
+  if (unexpected.length > 0) {
+    throw new Error(
+      `Published release contains unexpected assets: ${unexpected.join(", ")}.`,
+    );
+  }
   verifyReleaseAssetIntegrity({
     assets,
     repository: `${owner}/${repository}`,
-    requiredNames: requiredDraftAssetNames(),
+    requiredNames: required,
     verifyArtifact: verifyDownloadedArtifactSignature,
   });
   await verifyUpdaterAssets(assets);
@@ -150,7 +160,16 @@ async function main() {
       path.join(root, "scripts", "validate-updater-live.js"),
       "--expected-version=current",
     ],
-    { cwd: root, stdio: "inherit" },
+    {
+      cwd: root,
+      stdio: "inherit",
+      env: {
+        ...process.env,
+        UPDATER_LIVE_BASE_URL:
+          process.env.UPDATER_LIVE_BASE_URL ||
+          `https://github.com/${owner}/${repository}/releases/latest/download`,
+      },
+    },
   );
   if (live.error) throw live.error;
   if (live.status !== 0) {

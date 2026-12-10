@@ -2,6 +2,39 @@
 
 use super::*;
 
+const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Read one chunk from a streaming S3 body with cancellation and idle-stall bounds.
+async fn read_response_chunk_bounded<R>(
+    reader: &mut R,
+    buf: &mut [u8],
+    cancel: &CancelToken,
+    read_error_prefix: &str,
+    idle_timeout: Duration,
+) -> Result<usize, String>
+where
+    R: tokio::io::AsyncRead + Unpin + Send,
+{
+    use tokio::io::AsyncReadExt;
+
+    tokio::select! {
+        _ = cancel.cancelled() => Err(cancelled_error()),
+        result = tokio::time::timeout(idle_timeout, reader.read(buf)) => match result {
+            Ok(read_result) => read_result
+                .map_err(|e| format!("{}: {}", read_error_prefix, e)),
+            Err(_) => Err(encode_transfer_error(
+                "stalled",
+                true,
+                None,
+                format!(
+                    "Download stalled: no data received for {} seconds.",
+                    idle_timeout.as_secs()
+                ),
+            )),
+        },
+    }
+}
+
 /// How a download pins the generation its HEAD observed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DownloadPin<'a> {
@@ -210,8 +243,8 @@ pub(crate) async fn download_object(
     )
     .await;
 
-    let written = match stream_result {
-        Ok(written) => written,
+    let (written, scratch_identity) = match stream_result {
+        Ok(result) => result,
         Err(err) => {
             remove_download_scratch(&temp_path).await;
             return Err(err);
@@ -227,13 +260,15 @@ pub(crate) async fn download_object(
     }
 
     if let Some(expected) = expected_checksum.as_ref() {
-        if let Err(err) = verify_file_checksum(&temp_path, expected, &cancel).await {
+        if let Err(err) =
+            verify_download_scratch_checksum(&temp_path, &scratch_identity, expected, &cancel).await
+        {
             remove_download_scratch(&temp_path).await;
             return Err(err);
         }
     }
 
-    if let Err(err) = sync_completed_download_file(&temp_path).await {
+    if let Err(err) = sync_verified_download_scratch_file(&temp_path, &scratch_identity).await {
         remove_download_scratch(&temp_path).await;
         return Err(err);
     }
@@ -269,13 +304,6 @@ pub(crate) async fn download_object(
         ));
     }
 
-    let scratch_identity = match open_download_scratch_async(&temp_path, false, None).await {
-        Ok((_, identity)) => identity,
-        Err(err) => {
-            remove_download_scratch(&temp_path).await;
-            return Err(err);
-        }
-    };
     if let Err(err) = publish_verified_download_file(
         &temp_path,
         &scratch_identity,
@@ -315,11 +343,11 @@ pub(crate) async fn download_object(
     outcome
 }
 
-/// Copy a response body into `temp_path`, returning the byte count.
+/// Copy a response body into `temp_path`, returning the byte count and pinned scratch identity.
 ///
-/// Owns the file handle for its whole lifetime so the handle is always closed by
-/// the time this returns, whether it succeeds or fails.
-pub(super) async fn stream_body_to_temp(
+/// Creates the scratch without following symlinks and hardens its ACL before returning
+/// the pinned inode identity alongside the written byte count.
+async fn stream_body_to_temp(
     app: &tauri::AppHandle,
     output: aws_sdk_s3::operation::get_object::GetObjectOutput,
     temp_path: &Path,
@@ -328,18 +356,11 @@ pub(super) async fn stream_body_to_temp(
     total_bytes: u64,
     started_at: Instant,
     cancel: &CancelToken,
-) -> Result<u64, String> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+) -> Result<(u64, DownloadScratchIdentity), String> {
+    use tokio::io::AsyncWriteExt;
 
     let mut reader = output.body.into_async_read();
-    let mut options = tokio::fs::OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let mut file = options
-        .open(temp_path)
-        .await
-        .map_err(|e| format!("Failed to create temp file: {}", e))?;
+    let (mut file, scratch_identity) = open_download_scratch_async(temp_path, true, None).await?;
 
     let mut written = 0u64;
     let mut last_emitted = 0u64;
@@ -350,35 +371,20 @@ pub(super) async fn stream_body_to_temp(
     // keep byte granularity but never emit more than ten times a second. The
     // caller emits the terminal update after this returns.
     const PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(100);
-    // A body read that yields nothing for this long is a stalled endpoint, not
-    // a slow transfer: fail retryably instead of hanging the transfer forever.
-    const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
     loop {
         if cancel.is_cancelled() {
             return Err(cancelled_error());
         }
 
-        let count = tokio::select! {
-            _ = cancel.cancelled() => return Err(cancelled_error()),
-            result = tokio::time::timeout(BODY_IDLE_TIMEOUT, reader.read(&mut buf)) => {
-                match result {
-                    Ok(read_result) => read_result
-                        .map_err(|e| format!("Failed to read body: {}", e))?,
-                    Err(_) => {
-                        return Err(encode_transfer_error(
-                            "stalled",
-                            true,
-                            None,
-                            format!(
-                                "Download stalled: no data received for {} seconds.",
-                                BODY_IDLE_TIMEOUT.as_secs()
-                            ),
-                        ));
-                    }
-                }
-            }
-        };
+        let count = read_response_chunk_bounded(
+            &mut reader,
+            &mut buf,
+            cancel,
+            "Failed to read body",
+            BODY_IDLE_TIMEOUT,
+        )
+        .await?;
         if count == 0 {
             break;
         }
@@ -420,7 +426,7 @@ pub(super) async fn stream_body_to_temp(
         .await
         .map_err(|e| format!("Failed to sync temp file: {}", e))?;
 
-    Ok(written)
+    Ok((written, scratch_identity))
 }
 
 /// Publish a completed download over its destination.
@@ -434,6 +440,7 @@ pub(super) async fn stream_body_to_temp(
 /// process in between left the user with no file at the destination and an
 /// opaque `.download-backup.<pid>.<n>.tmp` beside it that nothing would ever
 /// clean up (the startup sweep only covers the app data directory).
+#[cfg(test)]
 pub(super) async fn sync_completed_download_file(temp_path: &Path) -> Result<(), String> {
     // Async open + sync: the scratch file can be gigabytes and sync_all
     // flushes real bytes, so this must never park a Tokio worker thread.
@@ -690,55 +697,9 @@ async fn verify_download_scratch_checksum(
     expected: &ExpectedChecksum,
     cancel: &CancelToken,
 ) -> Result<(), String> {
-    use tokio::io::AsyncReadExt;
-
     let (mut file, _) = open_download_scratch_async(path, false, Some(identity.clone())).await?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 256 * 1024];
-    loop {
-        if cancel.is_cancelled() {
-            return Err(cancelled_error());
-        }
-        let count = tokio::select! {
-            _ = cancel.cancelled() => return Err(cancelled_error()),
-            result = file.read(&mut buffer) => {
-                result.map_err(|error| format!("Failed to read verified download scratch: {}", error))?
-            }
-        };
-        if count == 0 {
-            break;
-        }
-        hasher.update(&buffer[..count]);
-    }
-    let digest = hasher.finalize();
-    match expected {
-        ExpectedChecksum::Hex(hex) => {
-            let actual = digest_to_hex(&digest);
-            if actual != *hex {
-                return Err(encode_transfer_error(
-                    "checksum_mismatch",
-                    false,
-                    None,
-                    format!(
-                        "Checksum verification failed: expected {}, got {}.",
-                        hex, actual
-                    ),
-                ));
-            }
-        }
-        ExpectedChecksum::Base64(base64) => {
-            let actual = digest_to_base64(&digest);
-            if actual != *base64 {
-                return Err(encode_transfer_error(
-                    "checksum_mismatch",
-                    false,
-                    None,
-                    "Checksum verification failed.".to_string(),
-                ));
-            }
-        }
-    }
-    Ok(())
+    let digest = sha256_opened_file(&mut file, cancel).await?;
+    verify_sha256_digest(&digest, expected)
 }
 
 async fn sync_verified_download_scratch_file(
@@ -935,7 +896,7 @@ async fn download_parallel_part(
     etag: String,
     cancel: CancelToken,
 ) -> Result<(u64, String), String> {
-    use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+    use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
     if cancel.is_cancelled() {
         return Err(cancelled_error());
@@ -984,12 +945,14 @@ async fn download_parallel_part(
         if cancel.is_cancelled() {
             return Err(cancelled_error());
         }
-        let count = tokio::select! {
-            _ = cancel.cancelled() => return Err(cancelled_error()),
-            result = reader.read(&mut buf) => {
-                result.map_err(|e| format!("Failed to read ranged body: {}", e))?
-            }
-        };
+        let count = read_response_chunk_bounded(
+            &mut reader,
+            &mut buf,
+            &cancel,
+            "Failed to read ranged body",
+            BODY_IDLE_TIMEOUT,
+        )
+        .await?;
         if count == 0 {
             break;
         }
@@ -1917,5 +1880,32 @@ mod generation_pin_tests {
         assert_eq!(version("etag", Some("null")), None);
         assert_eq!(version("etag", None), None);
         assert_eq!(version("", None), None);
+    }
+
+    #[tokio::test]
+    async fn stalled_body_chunk_read_times_out_as_retryable_stalled_error() {
+        struct StalledReader;
+        impl tokio::io::AsyncRead for StalledReader {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Pending
+            }
+        }
+        let mut reader = StalledReader;
+        let mut buf = [0u8; 64];
+        let cancel: CancelToken = Arc::new(CancelFlag::default());
+        let err = read_response_chunk_bounded(
+            &mut reader,
+            &mut buf,
+            &cancel,
+            "Failed to read body",
+            Duration::from_millis(20),
+        )
+        .await
+        .expect_err("a stalled body reader must fail closed with stalled error");
+        assert!(err.contains("stalled"), "{err}");
     }
 }

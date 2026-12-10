@@ -165,6 +165,32 @@ describe("lock teardown (H-09)", () => {
     expect(menu.hidden).toBe(true);
     expect(btn.getAttribute("aria-expanded")).toBe("false");
   });
+
+  it("teardownLockedSession dismisses active toasts and removes any share-link overlay", async () => {
+    const toastRegion = document.getElementById("toast-region") as HTMLElement;
+    const { showToast } = await import("../toast.ts");
+    showToast("Presigned URL copied", { type: "success", duration: 0 });
+    expect(toastRegion.querySelectorAll(".toast").length).toBe(1);
+
+    const { state } = await import("../state.ts");
+    state.connected = true;
+    state.connectionId = "conn-1";
+    state.connectionIdentity = "ident-1";
+    state.currentBucket = "bucket-a";
+    state.selectedKeys.clear();
+    state.selectedKeys.add("secret.txt");
+    const actions = await import("../object-actions.ts");
+    actions.openShareLinkDialog();
+    expect(document.getElementById("share-link-overlay")).not.toBeNull();
+
+    const events = await import("../app-events.ts");
+    await events.teardownLockedSession();
+
+    expect(document.getElementById("share-link-overlay")).toBeNull();
+    expect(
+      toastRegion.querySelectorAll(".toast:not(.toast--leaving)").length,
+    ).toBe(0);
+  });
 });
 
 describe("object table and command palette wiring (H-17)", () => {
@@ -349,5 +375,34 @@ describe("index.html ARIA wiring (L-25)", () => {
     const more = indexDocument().getElementById("transfer-more");
     expect(more?.getAttribute("aria-haspopup")).toBe("menu");
     expect(more?.hasAttribute("aria-expanded")).toBe(true);
+  });
+});
+
+describe("SFTP sidebar context menu (H16)", () => {
+  it("never offers Copy bucket ARN when connected over SFTP to an AWS hostname", async () => {
+    mountIndexFixture();
+    const { state } = await import("../state.ts");
+    state.connected = true;
+    state.protocol = "sftp";
+    state.endpoint = "sftp://s3.us-east-1.amazonaws.com:22";
+    state.currentBucket = "sftp.us-east-1.amazonaws.com";
+
+    const list = document.getElementById("bucket-list") as HTMLElement;
+    list.innerHTML = `<li class="list__item"><button type="button" class="list__item-btn" data-bucket="/home">home</button></li>`;
+
+    const menuMod = await import("../app-context-menu.ts");
+    document
+      .getElementById("bucket-panel")!
+      .addEventListener("contextmenu", menuMod.handleBucketContextMenu);
+
+    const btn = list.querySelector<HTMLElement>(".list__item-btn")!;
+    btn.dispatchEvent(
+      new MouseEvent("contextmenu", { bubbles: true, cancelable: true }),
+    );
+    const items = Array.from(
+      document.querySelectorAll('.context-menu [role="menuitem"]'),
+    ).map((el) => el.textContent?.trim() ?? "");
+    expect(items).toContain("Copy host name");
+    expect(items).not.toContain("Copy bucket ARN");
   });
 });

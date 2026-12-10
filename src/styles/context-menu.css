@@ -107,7 +107,7 @@
 .context-menu__item:disabled,
 .context-menu__item--disabled,
 .context-menu__item[aria-disabled="true"] {
-  opacity: 0.4;
+  opacity: 0.55;
   cursor: not-allowed;
 }
 

@@ -1083,6 +1083,16 @@ function updateSortIndicators(): void {
   }
 }
 
+const BUCKET_ROW_HEIGHT = 32;
+
+function bucketRowOffset(scrollTop: number, visibleCount: number): number {
+  const maxStart = Math.max(0, visibleCount - BUCKET_WINDOW_SIZE);
+  return Math.max(
+    0,
+    Math.min(maxStart, Math.floor(scrollTop / BUCKET_ROW_HEIGHT)),
+  );
+}
+
 function ensureBucketListListeners(): void {
   // One scroll listener on the scroll parent. It re-renders only when the
   // window of mounted buckets changes, so scrolling a 5,000-bucket list
@@ -1099,13 +1109,7 @@ function ensureBucketListListeners(): void {
         )
       : state.buckets;
     if (visible.length <= BUCKET_VIRTUALIZE_THRESHOLD) return;
-    const next = Math.max(
-      0,
-      Math.min(
-        visible.length - BUCKET_WINDOW_SIZE,
-        Math.floor((scrollParent.scrollTop || 0) / 32),
-      ),
-    );
+    const next = bucketRowOffset(scrollParent.scrollTop || 0, visible.length);
     if (next === bucketWindowStart) return;
     bucketWindowStart = next;
     renderBucketList();
@@ -1154,10 +1158,13 @@ export function renderBucketList(): void {
     );
     return;
   }
-  const bucketIcon = getIconHtml("database", {
-    className: "lucide-icon bucket-icon",
-    decorative: true,
-  });
+  const bucketIcon = getIconHtml(
+    sessionProtocol(state) === "sftp" ? "server" : "database",
+    {
+      className: "lucide-icon bucket-icon",
+      decorative: true,
+    },
+  );
   // Roving tabindex: active bucket (or first visible) is tabbable, the rest
   // are reachable via arrow keys handled in handleBucketListKeydown.
   const activeBucketIsVisible = visibleBuckets.some(
@@ -1180,17 +1187,23 @@ export function renderBucketList(): void {
       .join("");
   const windowed = visibleBuckets.length > BUCKET_VIRTUALIZE_THRESHOLD;
   if (windowed) {
-    const start = Math.max(
-      0,
-      Math.min(
-        visibleBuckets.length - BUCKET_WINDOW_SIZE,
-        Math.floor(parentScrollTop / 32),
-      ),
-    );
+    const start = bucketRowOffset(parentScrollTop, visibleBuckets.length);
+    const end = Math.min(visibleBuckets.length, start + BUCKET_WINDOW_SIZE);
     bucketWindowStart = start;
-    el.innerHTML = renderBucketRows(
-      visibleBuckets.slice(start, start + BUCKET_WINDOW_SIZE),
-    );
+    const topHeight = start * BUCKET_ROW_HEIGHT;
+    const bottomHeight = (visibleBuckets.length - end) * BUCKET_ROW_HEIGHT;
+    const topSpacer =
+      topHeight > 0
+        ? `<li class="list__spacer" role="presentation" aria-hidden="true" style="height:${topHeight}px"></li>`
+        : "";
+    const bottomSpacer =
+      bottomHeight > 0
+        ? `<li class="list__spacer" role="presentation" aria-hidden="true" style="height:${bottomHeight}px"></li>`
+        : "";
+    el.innerHTML =
+      topSpacer +
+      renderBucketRows(visibleBuckets.slice(start, end)) +
+      bottomSpacer;
   } else {
     bucketWindowStart = 0;
     el.innerHTML = renderBucketRows(visibleBuckets);
@@ -2579,8 +2592,20 @@ function updateNavButtons(): void {
     "nav-forward",
   ) as HTMLButtonElement | null;
   const upBtn = document.getElementById("nav-up") as HTMLButtonElement | null;
-  if (backBtn) backBtn.disabled = navIndex <= 0;
-  if (fwdBtn) fwdBtn.disabled = navIndex >= navHistory.length - 1;
+  if (backBtn) {
+    backBtn.disabled = navIndex <= 0;
+    backBtn.title =
+      state.platformName === "macos"
+        ? "Back (\u2325\u2190)"
+        : "Back (Alt+Left)";
+  }
+  if (fwdBtn) {
+    fwdBtn.disabled = navIndex >= navHistory.length - 1;
+    fwdBtn.title =
+      state.platformName === "macos"
+        ? "Forward (\u2325\u2192)"
+        : "Forward (Alt+Right)";
+  }
   if (upBtn) upBtn.disabled = !state.currentPrefix;
 }
 

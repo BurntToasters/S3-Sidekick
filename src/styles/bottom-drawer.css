@@ -122,7 +122,7 @@
 
 .bottom-drawer__tab--active {
   color: var(--accent-fg);
-  border-bottom-color: var(--accent);
+  border-bottom-color: var(--accent-fg);
 }
 
 .bottom-drawer__tab:focus-visible {

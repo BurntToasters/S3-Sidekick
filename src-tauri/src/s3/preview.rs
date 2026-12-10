@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// Idle limit on each preview body read chunk so a stalled server cannot hold
+/// a preview slot indefinitely.
+const PREVIEW_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Largest text body the preview reads. Text keeps this prefix with a size
 /// hint; the rest of the object is never pulled for a preview.
 pub(crate) const MAX_PREVIEW: i64 = 1_048_576;
@@ -134,11 +138,7 @@ pub(super) async fn preview_object_inner(
     // the image cap and must arrive whole.
     let is_image = is_previewable_image_type(&content_type);
     let head_truncated = !is_image && total_size > MAX_PREVIEW;
-    let version_id = head
-        .version_id()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string);
+    let version_id = immutable_version_id(head.version_id()).map(str::to_string);
     let etag = head
         .e_tag()
         .map(str::trim)
@@ -221,6 +221,18 @@ pub(crate) async fn read_preview_body<R>(
 where
     R: tokio::io::AsyncRead + Unpin + Send,
 {
+    read_preview_body_with_timeout(reader, content_type, cancel, PREVIEW_BODY_IDLE_TIMEOUT).await
+}
+
+async fn read_preview_body_with_timeout<R>(
+    reader: &mut R,
+    content_type: &str,
+    cancel: &CancelFlag,
+    idle_timeout: Duration,
+) -> Result<PreviewBody, String>
+where
+    R: tokio::io::AsyncRead + Unpin + Send,
+{
     use tokio::io::AsyncReadExt;
     let cap = preview_read_cap(content_type)
         .ok_or_else(|| "Preview is unavailable for this content type.".to_string())?
@@ -228,12 +240,17 @@ where
     let mut raw_bytes = Vec::new();
     let mut buffer = vec![0u8; 64 * 1024];
     while raw_bytes.len() <= cap {
-        let read = reader.read(&mut buffer);
         let count = tokio::select! {
             _ = cancel.cancelled() => return Err(cancelled_error()),
-            result = read => result,
-        }
-        .map_err(|e| format!("Failed to read preview body: {}", e))?;
+            result = tokio::time::timeout(idle_timeout, reader.read(&mut buffer)) => match result {
+                Ok(read_result) => read_result
+                    .map_err(|e| format!("Failed to read preview body: {}", e))?,
+                Err(_) => return Err(format!(
+                    "Preview timed out: no data received for {} seconds.",
+                    idle_timeout.as_secs()
+                )),
+            },
+        };
         if count == 0 {
             break;
         }
@@ -479,5 +496,18 @@ mod tests {
             .await
             .expect_err("a failed body read must not return bytes");
         assert!(err.contains("Failed to read preview body"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn stalled_preview_body_times_out_without_hanging() {
+        let err = read_preview_body_with_timeout(
+            &mut PendingReader,
+            "text/plain",
+            &CancelFlag::default(),
+            Duration::from_millis(20),
+        )
+        .await
+        .expect_err("a stalled preview reader must time out");
+        assert!(err.contains("Preview timed out"), "{err}");
     }
 }

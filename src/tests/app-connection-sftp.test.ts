@@ -1105,4 +1105,65 @@ describe("SFTP and R2 field errors", () => {
       "conn-sftp-passphrase-hint",
     );
   });
+
+  it("does not repopulate S3 secrets or inputs when vault locks during disconnect in switchToBookmark", async () => {
+    const { state } = await import("../state.ts");
+    const app = await import("../app-connection.ts");
+    state.connected = true;
+    state.connectionId = "conn-live";
+    showConfirmMock.mockResolvedValueOnce(true);
+    disconnectMock.mockImplementationOnce(async () => {
+      app.setSavedConnectionsLocked(true);
+      state.connected = false;
+      state.connectionId = "";
+      return true;
+    });
+
+    await app.switchToBookmark(
+      "Prod",
+      "https://s3.example.com",
+      "us-east-1",
+      "AKIASECRET",
+      "SUPERSECRET",
+    );
+
+    expect(
+      (document.getElementById("conn-access-key") as HTMLInputElement).value,
+    ).toBe("");
+    expect(
+      (document.getElementById("conn-secret-key") as HTMLInputElement).value,
+    ).toBe("");
+  });
+
+  it("clears previous protocol credentials when toggling protocol radio", async () => {
+    const app = await import("../app-connection.ts");
+    app.wireConnectionScreenExtras();
+    const s3Access = document.getElementById(
+      "conn-access-key",
+    ) as HTMLInputElement;
+    const s3Secret = document.getElementById(
+      "conn-secret-key",
+    ) as HTMLInputElement;
+    const sftpRadio = document.getElementById(
+      "conn-protocol-sftp",
+    ) as HTMLInputElement;
+    const s3Radio = document.getElementById(
+      "conn-protocol-s3",
+    ) as HTMLInputElement;
+    const sftpPassword = document.getElementById(
+      "conn-sftp-password",
+    ) as HTMLInputElement;
+
+    s3Access.value = "AKIA";
+    s3Secret.value = "SECRET";
+    sftpRadio.checked = true;
+    sftpRadio.dispatchEvent(new Event("change"));
+    expect(s3Access.value).toBe("");
+    expect(s3Secret.value).toBe("");
+
+    sftpPassword.value = "ssh-pw";
+    s3Radio.checked = true;
+    s3Radio.dispatchEvent(new Event("change"));
+    expect(sftpPassword.value).toBe("");
+  });
 });

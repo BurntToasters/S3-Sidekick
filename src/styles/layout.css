@@ -274,7 +274,7 @@
 }
 
 .conn-saved-list .bookmark-item--selected {
-  border-color: var(--accent);
+  border-color: var(--accent-fg);
   background: var(--bg-active);
 }
 
@@ -323,15 +323,18 @@
   min-width: 0;
 }
 
-.conn-saved-list .bookmark__provider {
+.bookmark__provider {
   flex-shrink: 0;
   max-width: 45%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  padding: var(--space-0-5) var(--space-1-5);
+  border-radius: var(--radius-full);
+  background: var(--badge-off-bg);
   font-size: var(--text-xs);
   font-weight: 600;
-  color: var(--text-muted);
+  color: var(--badge-off-text);
   letter-spacing: 0.02em;
 }
 

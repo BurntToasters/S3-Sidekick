@@ -8,7 +8,7 @@ import {
   sftpPathFromKey,
 } from "./sftp.ts";
 import { reportSftpCleanupWarning } from "./sftp-commands.ts";
-import { displayLocation } from "./protocol-labels.ts";
+import { displayLocation, sessionProtocol } from "./protocol-labels.ts";
 import { reportSftpConnectionLost } from "./sftp-move.ts";
 import {
   pickDownloadDirectory,
@@ -440,9 +440,11 @@ const trackedQueueListeners: TrackedQueueListener[] = [];
 let recoveredQueue = false;
 let recoveryInFlight: Promise<void> | null = null;
 let conflictApplyAll: "skip" | "replace" | null = null;
+let conflictApplyAllConnectionIdentity: string | null = null;
 const unguardedWriteAuthorizations = new Set<string>();
 /** Connections where the user agreed to replace without copying permissions. */
 const modeChangeAuthorizedConnections = new Set<string>();
+const activeWorkerItems = new Set<TransferItem>();
 let conflictPromptQueue: Promise<void> = Promise.resolve();
 let selectedTransferId: number | null = null;
 let queuePaused = false;
@@ -478,14 +480,20 @@ interface EffectiveTransferSettings {
   bandwidthLimitMbps: number;
 }
 
+function resetTransferPromptPolicies(): void {
+  conflictApplyAll = null;
+  conflictApplyAllConnectionIdentity = null;
+  unguardedWriteAuthorizations.clear();
+  modeChangeAuthorizedConnections.clear();
+}
+
 function resetConflictApplyAllWhenIdle(): void {
   const hasActive = queue.some(
-    (item) => item.status === "queued" || item.status === "uploading",
+    (item) =>
+      (item.status === "queued" || item.status === "uploading") && !item.paused,
   );
   if (!hasActive) {
-    conflictApplyAll = null;
-    unguardedWriteAuthorizations.clear();
-    modeChangeAuthorizedConnections.clear();
+    resetTransferPromptPolicies();
   }
 }
 
@@ -1055,6 +1063,7 @@ function syncOfflineHold(): void {
  * `disconnect()` sets before it closes the backend session.
  */
 function parkRowsForReplacedSession(newConnectionId: string): void {
+  resetTransferPromptPolicies();
   let parked = 0;
   for (const item of queue) {
     if (item.status !== "queued" && item.status !== "uploading") continue;
@@ -1128,7 +1137,9 @@ function shouldRetryError(err: unknown): boolean {
   if (isInvalidLocalGrantError(err)) return true;
   const structured = parseStructuredTransferError(err);
   if (structured) return structured.retryable;
-  const text = normalizeError(err).toLowerCase();
+  const rawText = normalizeError(err).toLowerCase();
+  // Strip quoted keys/paths so filenames like 'timeout.txt' or "503.log" do not match.
+  const text = rawText.replace(/'[^']*'|"[^"]*"/g, " ");
   if (text.includes("cancelled") || text.includes("canceled")) return false;
   if (text.includes("invalid") || text.includes("forbidden")) return false;
   if (text.includes("access denied")) return false;
@@ -1143,14 +1154,14 @@ function shouldRetryError(err: unknown): boolean {
   }
 
   return (
-    text.includes("timeout") ||
-    text.includes("timed out") ||
+    /\btimed?\s*out\b(?![.\w-])/.test(text) ||
+    /\btimeout\b(?![.\w-])/.test(text) ||
     text.includes("connection reset") ||
     text.includes("connection closed") ||
-    text.includes("network") ||
+    /\bnetwork\b(?![.\w-])/.test(text) ||
     text.includes("temporar") ||
-    text.includes("slowdown") ||
-    text.includes("dispatch")
+    /\bslow\s*down\b|\bslowdown\b/.test(text) ||
+    /\bdispatch\b(?![.\w-])/.test(text)
   );
 }
 
@@ -2326,7 +2337,10 @@ export function resumeRecoveredTransfersAfterConnect(): Promise<void> {
   // disconnect() raises the gate before it closes the session and leaves it up
   // until this reconnect. A session that ended that way was not replaced by a
   // live one, so the next connection is not a replacement.
-  if (state.transfersHeldForDisconnect) lastActiveConnectionId = null;
+  if (state.transfersHeldForDisconnect) {
+    lastActiveConnectionId = null;
+    resetTransferPromptPolicies();
+  }
   // A new session replaced the one active transfers were using. Park those
   // rows before releasing the disconnect gate so they cannot fail against a
   // session that no longer exists.
@@ -2707,13 +2721,19 @@ function pauseAllTransfers(): void {
   writeQueueManifest();
 }
 
+function canResumeInCurrentSession(item: TransferItem): boolean {
+  if (!state.connected || !state.connectionIdentity) return false;
+  if (transferProtocolOf(item) !== sessionProtocol(state)) return false;
+  if (!item.connectionIdentity) return false;
+  return item.connectionIdentity === state.connectionIdentity;
+}
+
 function resumeAllTransfers(): void {
   queuePaused = false;
   for (const item of queue) {
-    // A row whose pause cancel has not landed stays cancelling: resume() keeps
-    // pauseCancelInFlight, and the settling cancel requeues it (same order as
-    // togglePauseTransferItem).
-    if (item.paused && resume(item)) {
+    // Only resume paused rows that belong to the current authenticated session
+    // and protocol; unbound legacy rows or other accounts remain paused.
+    if (item.paused && canResumeInCurrentSession(item) && resume(item)) {
       reassignTransferId(item);
     }
   }
@@ -2728,6 +2748,9 @@ function togglePauseTransferItem(id: number): void {
   const item = queue.find((row) => row.id === id);
   if (!item) return;
   if (item.paused) {
+    if (state.connected && !canResumeInCurrentSession(item)) {
+      return;
+    }
     if (resume(item)) {
       reassignTransferId(item);
       void processQueue().catch((err) =>
@@ -3689,9 +3712,12 @@ async function processQueue(): Promise<void> {
 
   function claimNextItem(): TransferItem | null {
     if (queueHeld()) return null;
-    // A queued row being cancelled stays "queued" while its cleanup IPC runs;
-    // claiming it then would run (or prompt for) a transfer the user dropped.
-    const item = queue.find(isClaimable);
+    // A queued row being cancelled stays "queued" while its cleanup IPC runs,
+    // and an item whose previous worker is still unwinding stays owned by it.
+    const item = queue.find(
+      (candidate) =>
+        isClaimable(candidate) && !activeWorkerItems.has(candidate),
+    );
     if (item) claim(item);
     return item ?? null;
   }
@@ -3700,6 +3726,7 @@ async function processQueue(): Promise<void> {
     while (true) {
       const item = claimNextItem();
       if (!item) break;
+      activeWorkerItems.add(item);
 
       if (item.operation === "upload") attemptedUploadThisRun = true;
       if (item.operation === "download") attemptedDownloadThisRun = true;
@@ -3822,6 +3849,8 @@ async function processQueue(): Promise<void> {
             "error",
           );
         }
+      } finally {
+        activeWorkerItems.delete(item);
       }
 
       pruneTerminalHistory();
@@ -3834,7 +3863,10 @@ async function processQueue(): Promise<void> {
   // An enqueue continuation can land after the last worker claimed null but
   // before `processing` is cleared; without this drain loop that item would sit
   // queued until an unrelated pause/resume/online event arrived.
-  while (!queueHeld() && queue.some(isClaimable)) {
+  while (
+    !queueHeld() &&
+    queue.some((row) => isClaimable(row) && !activeWorkerItems.has(row))
+  ) {
     const drain: Promise<void>[] = [];
     for (let i = 0; i < maxConcurrent; i += 1) {
       drain.push(runWorker());
@@ -3843,6 +3875,14 @@ async function processQueue(): Promise<void> {
   }
   processing = false;
   resetConflictApplyAllWhenIdle();
+  if (
+    !queueHeld() &&
+    queue.some((row) => isClaimable(row) && !activeWorkerItems.has(row))
+  ) {
+    void processQueue().catch((err) =>
+      logActivity(`Transfer processing error: ${normalizeError(err)}`, "error"),
+    );
+  }
 
   if (
     onComplete &&
@@ -4751,12 +4791,22 @@ async function resolveConflict(
   }
   if (effectivePolicy === "skip") return "skip";
 
+  if (
+    conflictApplyAll &&
+    conflictApplyAllConnectionIdentity !== (state.connectionIdentity || null)
+  ) {
+    conflictApplyAll = null;
+    conflictApplyAllConnectionIdentity = null;
+  }
   if (conflictApplyAll) {
     return conflictApplyAll === "replace" ? { overwrite: true } : "skip";
   }
 
   return promptForRow(item, async () => {
-    if (conflictApplyAll) {
+    if (
+      conflictApplyAll &&
+      conflictApplyAllConnectionIdentity === (state.connectionIdentity || null)
+    ) {
       return conflictApplyAll === "replace" ? { overwrite: true } : "skip";
     }
 
@@ -4806,6 +4856,7 @@ async function resolveConflict(
       );
       if (applyAll) {
         conflictApplyAll = decision;
+        conflictApplyAllConnectionIdentity = state.connectionIdentity || null;
       }
     }
 

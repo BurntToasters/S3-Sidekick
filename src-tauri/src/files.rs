@@ -206,24 +206,10 @@ fn open_scanned_dir(path: &std::path::Path, expected: &ScannedDirIdentity) -> Re
     Ok(())
 }
 
-pub(crate) fn absolute_path_string(path: &std::path::Path) -> String {
-    if let Ok(canonical) = std::fs::canonicalize(path) {
-        return strip_extended_windows_prefix(&canonical.to_string_lossy());
-    }
-    if path.is_absolute() {
-        return strip_extended_windows_prefix(&path.to_string_lossy());
-    }
-    match std::env::current_dir() {
-        Ok(cwd) => strip_extended_windows_prefix(&cwd.join(path).to_string_lossy()),
-        Err(_) => strip_extended_windows_prefix(&path.to_string_lossy()),
-    }
-}
-
 /// Absolute display path that never resolves a symbolic link.
 ///
-/// `absolute_path_string` canonicalizes, which is right for labels but wrong
-/// for grants: canonicalizing a selected link would silently grant its target
-/// instead of the link the user picked.
+/// Canonicalizing a selected link would silently grant its target instead of
+/// the link the user picked.
 pub(crate) fn absolute_path_string_no_follow(path: &std::path::Path) -> String {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
@@ -286,7 +272,7 @@ fn collect_local_files_from_root(
             return;
         }
         entries.push(LocalFileEntry {
-            file_path: absolute_path_string(root),
+            file_path: absolute_path_string_no_follow(root),
             relative_path: normalize_nfc(&normalize_slashes(std::path::Path::new(label))),
             size: root_meta.len(),
             file_token: String::new(),
@@ -421,7 +407,7 @@ fn collect_local_files_from_root(
                 return;
             }
             entries.push(LocalFileEntry {
-                file_path: absolute_path_string(&path),
+                file_path: absolute_path_string_no_follow(&path),
                 relative_path: normalize_nfc(&normalize_slashes(&rel_with_root)),
                 size: meta.len(),
                 file_token: String::new(),
@@ -557,7 +543,6 @@ pub(crate) async fn list_local_files_recursive(
                 granted.path.display()
             ));
         }
-        granted.reject_symlink()?;
         roots.push(granted);
     }
     tokio::task::spawn_blocking(move || list_local_files_recursive_inner(roots))
@@ -785,6 +770,19 @@ mod tests {
         let err = open_scanned_dir(&link, &expected)
             .expect_err("a final symlink must not be opened as a scanned directory");
         assert!(err.contains("without following links"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_follow_path_string_keeps_symlink_path_instead_of_canonicalizing_target() {
+        let dir = scan_scratch("no-follow-path");
+        let target = dir.join("target.txt");
+        let link = dir.join("alias.txt");
+        std::fs::write(&target, b"ok").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let resolved = absolute_path_string_no_follow(&link);
+        assert!(resolved.ends_with("alias.txt"), "{resolved}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

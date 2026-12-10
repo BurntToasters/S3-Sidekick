@@ -413,11 +413,22 @@ fn open_upload_source_no_follow(path: &Path) -> std::io::Result<File> {
 
     OpenOptions::new()
         .read(true)
-        .custom_flags(no_follow_open_flag())
+        .custom_flags(no_follow_open_flag() | libc::O_NONBLOCK)
         .open(path)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn open_upload_source_no_follow(path: &Path) -> std::io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn open_upload_source_no_follow(path: &Path) -> std::io::Result<File> {
     OpenOptions::new().read(true).open(path)
 }
@@ -884,6 +895,28 @@ mod tests {
         assert!(!drop_entry_is_grantable(&link_meta));
         let target_meta = target.symlink_metadata().unwrap();
         assert!(drop_entry_is_grantable(&target_meta));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn upload_source_open_does_not_block_on_a_fifo() {
+        let dir = scratch_dir("fifo-upload");
+        let fifo = dir.join("pipe.txt");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(made.success(), "mkfifo must create the fixture");
+        let token = mint(GrantPurpose::UploadFile, &fifo, false, Some(0));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(revalidate_upload_source(&token).is_err());
+        });
+        let refused = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("revalidating a FIFO upload source must not block");
+        assert!(refused);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

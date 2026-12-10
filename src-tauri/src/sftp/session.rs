@@ -23,17 +23,23 @@ use std::sync::Arc;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::rawsession::RawSftpSession;
 use russh_sftp::protocol::{FileAttributes, StatusCode};
-use tokio::sync::OnceCell;
+use tokio::sync::Mutex;
 
 use super::connect::{open_listing_channel, ClientHandler};
 use super::fs::{race, CallError};
 use crate::s3::{cancelled_error, require_connection_session, CancelToken, TransferGuard};
 use crate::{lock_s3_state, AppState};
 
-/// The listing channel of a session. `None` inside means the server refused
-/// it, so listings fall back to `SftpSession::read_dir` for the rest of the
-/// session.
-pub(crate) type ListingChannel = OnceCell<Option<Arc<RawSftpSession>>>;
+/// State of the optional second SFTP channel for directory listing.
+/// `Unavailable` means opening refused/failed or the channel closed while the
+/// main session stayed alive; listings fall back to `SftpSession::read_dir`.
+pub(crate) enum ListingChannelState {
+    Unopened,
+    Open(Arc<RawSftpSession>),
+    Unavailable,
+}
+
+pub(crate) type ListingChannel = Mutex<ListingChannelState>;
 
 /// A live SFTP session, stored in `S3State::sftp` while it is the current one.
 pub(crate) struct SftpHandle {
@@ -245,6 +251,9 @@ async fn open_directory<C: DirChannel>(
     path: &str,
     fail: &(dyn Fn(&SftpError) -> CallError + Sync),
 ) -> Result<String, FolderFailure> {
+    if token.is_cancelled() {
+        return Err(FolderFailure::Call(CallError::Cancelled));
+    }
     let mut request = Box::pin({
         let channel = Arc::clone(channel);
         let path = path.to_string();
@@ -299,21 +308,40 @@ pub(super) async fn read_batches<C: DirChannel>(
 }
 
 /// The session's listing channel, opened on first use. A refusal or a failed
-/// init is kept as `None`, so later listings do not retry. A cancel is not kept:
-/// the open is abandoned and the next listing opens again.
+/// init moves the state to `Unavailable`, so later listings do not retry. A
+/// cancel leaves it `Unopened` so the next listing opens again.
 pub(super) async fn listing_channel(
     handle: &SftpHandle,
     token: &CancelToken,
 ) -> Result<Option<Arc<RawSftpSession>>, CallError> {
-    let channel = race(
-        token,
-        handle.listing.get_or_try_init(|| async {
+    let mut guard = race(token, handle.listing.lock()).await?;
+    match &*guard {
+        ListingChannelState::Open(channel) => Ok(Some(Arc::clone(channel))),
+        ListingChannelState::Unavailable => Ok(None),
+        ListingChannelState::Unopened => {
             let opened = race(token, open_listing_channel(&handle.ssh)).await?;
-            Ok::<_, CallError>(opened.ok().map(Arc::new))
-        }),
-    )
-    .await??;
-    Ok(channel.clone())
+            match opened {
+                Ok(raw) => {
+                    let channel = Arc::new(raw);
+                    *guard = ListingChannelState::Open(Arc::clone(&channel));
+                    Ok(Some(channel))
+                }
+                Err(_) => {
+                    *guard = ListingChannelState::Unavailable;
+                    Ok(None)
+                }
+            }
+        }
+    }
+}
+
+/// Downgrade a previously opened listing channel after a non-status channel
+/// failure so later listings go directly to `SftpSession::read_dir`.
+pub(super) async fn mark_listing_channel_unavailable(handle: &SftpHandle) {
+    let mut guard = handle.listing.lock().await;
+    if matches!(*guard, ListingChannelState::Open(_)) {
+        *guard = ListingChannelState::Unavailable;
+    }
 }
 
 /// Message for an SFTP operation that failed because the SSH connection closed.
@@ -832,6 +860,29 @@ mod listing_tests {
     fn a_guard_dropped_without_a_runtime_does_not_panic() {
         let dir = FakeDir::with_batches(Vec::new());
         drop(DirGuard::new(Arc::clone(&dir), "h9".to_string()));
+        assert_eq!(dir.closes(), 0);
+    }
+
+    #[tokio::test]
+    async fn open_directory_with_cancelled_token_returns_cancelled_without_sending_opendir() {
+        let dir = FakeDir::with_batches(Vec::new());
+        let cancel: CancelToken = Arc::new(CancelFlag::default());
+        cancel.cancel();
+        let no_check = |_: &str| Ok(());
+        let fail = |err: &SftpError| CallError::Failed(err.to_string());
+        let result = read_batches(
+            Arc::clone(&dir),
+            &cancel,
+            "/d",
+            Ceiling::Keep(5),
+            &no_check,
+            &fail,
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(FolderFailure::Call(CallError::Cancelled))
+        ));
         assert_eq!(dir.closes(), 0);
     }
 }

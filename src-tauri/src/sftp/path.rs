@@ -71,6 +71,9 @@ pub(crate) fn normalize_remote_path(path: &str) -> Result<String, String> {
 ///
 /// `/` stays `/`. The result must pass [`normalize_remote_path`].
 pub(crate) fn normalize_home_path(raw: &str) -> Result<String, String> {
+    if raw.contains('\u{FFFD}') {
+        return Err("Remote path contains a name that could not be decoded as UTF-8".to_string());
+    }
     let trimmed = raw.trim_end_matches('/');
     let path = if trimmed.is_empty() && raw.starts_with('/') {
         "/"
@@ -682,7 +685,14 @@ mod tests {
 
     #[test]
     fn a_home_path_is_still_refused_when_it_is_not_a_clean_absolute_path() {
-        for raw in ["", "relative/", "/home/../u", "/home/./u/", "/home//u"] {
+        for raw in [
+            "",
+            "relative/",
+            "/home/../u",
+            "/home/./u/",
+            "/home//u",
+            "/home/\u{FFFD}/u",
+        ] {
             assert!(
                 normalize_home_path(raw).is_err(),
                 "home path must be refused: {raw:?}"

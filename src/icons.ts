@@ -70,6 +70,7 @@ import share2 from "lucide-static/icons/share-2.svg?raw";
 import folderInput from "lucide-static/icons/folder-input.svg?raw";
 import unlock from "lucide-static/icons/unlock.svg?raw";
 import fingerprint from "lucide-static/icons/fingerprint.svg?raw";
+import server from "lucide-static/icons/server.svg?raw";
 
 const registry: Record<string, string> = {
   settings,
@@ -145,6 +146,7 @@ const registry: Record<string, string> = {
   "folder-input": folderInput,
   unlock,
   fingerprint,
+  server,
 };
 
 export function getIconHtml(

@@ -24,10 +24,9 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify};
 use zeroize::{Zeroize, Zeroizing};
 
-use super::keyfile::inspect_private_key;
-use super::keyfile::strip_byte_order_mark;
+use super::keyfile::{inspect_private_key, strip_byte_order_mark};
 use super::path::{format_sftp_endpoint, join_remote, normalize_home_path, validate_sftp_host};
-use super::session::SftpHandle;
+use super::session::{ListingChannelState, SftpHandle};
 use super::types::{SftpConnectStep, SftpPrompt};
 use crate::s3::{
     begin_connect_attempt, blocked_ip_kind, connection_identity, install_connection,
@@ -261,8 +260,8 @@ pub(crate) struct PresentedHostKey {
 pub(crate) struct ClientHandler {
     endpoint: String,
     pin: Option<PublicKey>,
-    events: mpsc::Sender<AttemptEvent>,
-    replies: Arc<AsyncMutex<mpsc::Receiver<AttemptReply>>>,
+    events: Option<mpsc::Sender<AttemptEvent>>,
+    replies: Option<Arc<AsyncMutex<mpsc::Receiver<AttemptReply>>>>,
     cancel: CancelToken,
     record: Arc<Mutex<HandshakeRecord>>,
     reply_timeout: Duration,
@@ -404,6 +403,9 @@ impl russh::client::Handler for ClientHandler {
         &mut self,
         server_public_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
+        // Release the attempt channels as soon as handshake verification finishes.
+        let events = self.events.take();
+        let replies_lock = self.replies.take();
         let key = match server_public_key {
             PublicKeyOrCertificate::PublicKey { key, .. } => key,
             PublicKeyOrCertificate::Certificate(_) => {
@@ -431,18 +433,21 @@ impl russh::client::Handler for ClientHandler {
             )));
         }
 
+        let (Some(events), Some(replies_lock)) = (events, replies_lock) else {
+            return Ok(self.refuse(CONNECT_CANCELLED));
+        };
         let offered = AttemptEvent::HostKeyUnknown {
             key_type: presented.key_type.clone(),
             fingerprint_sha256: presented.fingerprint.clone(),
             host_key: presented.host_key.clone(),
         };
-        if self.events.send(offered).await.is_err() {
+        if events.send(offered).await.is_err() {
             return Ok(self.refuse(CONNECT_CANCELLED));
         }
         // The user's decision time does not count against the handshake budget.
         self.clock.pause();
         let wait = {
-            let mut replies = self.replies.lock().await;
+            let mut replies = replies_lock.lock().await;
             tokio::select! {
                 _ = self.cancel.cancelled() => TrustWait::Cancelled,
                 outcome = tokio::time::timeout(self.reply_timeout, replies.recv()) => match outcome {
@@ -454,7 +459,12 @@ impl russh::client::Handler for ClientHandler {
         };
         self.clock.resume();
         match wait {
-            TrustWait::Reply(AttemptReply::TrustHostKey(true)) => Ok(true),
+            TrustWait::Reply(AttemptReply::TrustHostKey(true)) => {
+                // Pin the accepted key so a later SSH rekey verifies key continuity
+                // without needing the single-use handshake prompt channels.
+                self.pin = Some(key.clone());
+                Ok(true)
+            }
             TrustWait::Reply(AttemptReply::TrustHostKey(false)) => {
                 Ok(self.refuse("The host key was not trusted, so the connection was closed."))
             }
@@ -567,7 +577,7 @@ pub(crate) fn check_host_before_resolution(host: &str) -> Result<(), String> {
             host
         ));
     }
-    if is_non_canonical_ipv4(host) || is_hex_ipv4_spelling(host) {
+    if is_non_canonical_ipv4(host) {
         return Err(format!(
             "SFTP host {} is a non-canonical IPv4 literal; use the dotted-quad form.",
             host
@@ -582,27 +592,6 @@ pub(crate) fn check_host_before_resolution(host: &str) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-/// True for a dotted host whose labels are all numeric, with at least one
-/// hexadecimal label (`0x7f.0.0.1`, `0x7f000001`). Resolvers read these as IPv4
-/// addresses, and `is_non_canonical_ipv4` does not classify them.
-fn is_hex_ipv4_spelling(host: &str) -> bool {
-    let host = host.trim_end_matches('.');
-    let mut has_hex_label = false;
-    let all_numeric = host.split('.').all(|label| {
-        match label
-            .strip_prefix("0x")
-            .or_else(|| label.strip_prefix("0X"))
-        {
-            Some(digits) => {
-                has_hex_label = true;
-                digits.bytes().all(|byte| byte.is_ascii_hexdigit())
-            }
-            None => !label.is_empty() && label.bytes().all(|byte| byte.is_ascii_digit()),
-        }
-    });
-    has_hex_label && all_numeric
 }
 
 /// Message for a server key that does not match the saved pin.
@@ -736,21 +725,21 @@ async fn sftp_connect_inner(
     // One pending attempt at a time: this one replaces, and cancels, any older one.
     let superseded = {
         let mut slot = lock_pending()?;
+        // Check under the pending lock so cancel_pending cannot miss a concurrent start.
+        if CANCEL_EPOCH.load(Ordering::SeqCst) != epoch {
+            attempt.token().cancel();
+            return Err(CONNECT_CANCELLED.to_string());
+        }
         slot.replace(PendingAttempt {
             attempt_id: attempt_id.clone(),
             attempt: Arc::clone(&attempt),
             replies: reply_tx,
             events: Arc::clone(&events),
+            awaiting_reply: false,
         })
     };
     if let Some(older) = superseded {
         older.attempt.token().cancel();
-    }
-    // A cancel that arrived while this connect was starting was meant for it.
-    if CANCEL_EPOCH.load(Ordering::SeqCst) != epoch {
-        clear_pending(&attempt_id);
-        attempt.token().cancel();
-        return Err(CONNECT_CANCELLED.to_string());
     }
 
     let task = AttemptTask {
@@ -767,12 +756,15 @@ async fn sftp_connect_inner(
 
 /// The pending attempt the commands can reach: its ID, its state, and the
 /// channels to its task. Only the ID that matches can receive an answer.
-struct PendingAttempt {
+struct PendingSlotEntry<A> {
     attempt_id: String,
-    attempt: Arc<ConnectAttempt>,
+    attempt: A,
     replies: mpsc::Sender<AttemptReply>,
     events: Arc<AsyncMutex<mpsc::Receiver<AttemptEvent>>>,
+    awaiting_reply: bool,
 }
+
+type PendingAttempt = PendingSlotEntry<Arc<ConnectAttempt>>;
 
 /// The one slot holding the pending attempt. Never held across an await, and
 /// never taken while the S3State lock is held.
@@ -813,6 +805,17 @@ pub(crate) fn has_pending_attempt() -> bool {
     lock_pending().map(|slot| slot.is_some()).unwrap_or(false)
 }
 
+fn mark_awaiting_reply(attempt_id: &str) {
+    if let Ok(mut slot) = lock_pending() {
+        if let Some(pending) = slot
+            .as_mut()
+            .filter(|pending| pending.attempt_id == attempt_id)
+        {
+            pending.awaiting_reply = true;
+        }
+    }
+}
+
 /// Wait for the attempt's next step and turn it into the command's result.
 async fn next_step(
     state: &tauri::State<'_, AppState>,
@@ -820,28 +823,42 @@ async fn next_step(
     attempt: &Arc<ConnectAttempt>,
     events: &Arc<AsyncMutex<mpsc::Receiver<AttemptEvent>>>,
 ) -> Result<SftpConnectStep, String> {
-    let event = events.lock().await.recv().await;
+    let cancel = attempt.token();
+    let event = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            clear_pending(attempt_id);
+            return Err(CONNECT_CANCELLED.to_string());
+        }
+        event = async { events.lock().await.recv().await } => event,
+    };
     match event {
         Some(AttemptEvent::HostKeyUnknown {
             key_type,
             fingerprint_sha256,
             host_key,
-        }) => Ok(SftpConnectStep::HostKeyUnknown {
-            attempt_id: attempt_id.to_string(),
-            key_type,
-            fingerprint_sha256,
-            host_key,
-        }),
+        }) => {
+            mark_awaiting_reply(attempt_id);
+            Ok(SftpConnectStep::HostKeyUnknown {
+                attempt_id: attempt_id.to_string(),
+                key_type,
+                fingerprint_sha256,
+                host_key,
+            })
+        }
         Some(AttemptEvent::Prompt {
             name,
             instructions,
             prompts,
-        }) => Ok(SftpConnectStep::Prompt {
-            attempt_id: attempt_id.to_string(),
-            name,
-            instructions,
-            prompts,
-        }),
+        }) => {
+            mark_awaiting_reply(attempt_id);
+            Ok(SftpConnectStep::Prompt {
+                attempt_id: attempt_id.to_string(),
+                name,
+                instructions,
+                prompts,
+            })
+        }
         Some(AttemptEvent::Connected(session)) => {
             finish_connect(state, attempt_id, attempt, *session).await
         }
@@ -876,7 +893,7 @@ async fn finish_connect(
     let hardlink_supported = session.hardlink_supported;
     let handle = Arc::new(SftpHandle {
         sftp: session.sftp,
-        listing: tokio::sync::OnceCell::new(),
+        listing: AsyncMutex::new(ListingChannelState::Unopened),
         ssh: session.ssh,
         endpoint: endpoint.clone(),
         username: username.clone(),
@@ -941,6 +958,32 @@ pub(crate) fn sftp_connect_continue(
     ))
 }
 
+type ContinueTarget<A> = (
+    mpsc::Sender<AttemptReply>,
+    A,
+    Arc<AsyncMutex<mpsc::Receiver<AttemptEvent>>>,
+);
+
+fn take_continue_target<A: Clone>(
+    slot: &mut Option<PendingSlotEntry<A>>,
+    attempt_id: &str,
+) -> Result<ContinueTarget<A>, String> {
+    match slot.as_mut() {
+        Some(pending) if pending.attempt_id == attempt_id => {
+            if !pending.awaiting_reply {
+                return Err("SFTP connect attempt is not waiting for a reply.".to_string());
+            }
+            pending.awaiting_reply = false;
+            Ok((
+                pending.replies.clone(),
+                pending.attempt.clone(),
+                Arc::clone(&pending.events),
+            ))
+        }
+        _ => Err(ATTEMPT_EXPIRED.to_string()),
+    }
+}
+
 async fn sftp_connect_continue_inner(
     state: tauri::State<'_, AppState>,
     attempt_id: String,
@@ -950,22 +993,21 @@ async fn sftp_connect_continue_inner(
     // Wrapped before any check, so every early return wipes the answers.
     let responses = responses.map(Zeroizing::new);
     crate::security::require_s3_access()?;
-    // Only the pending attempt with this exact ID may receive the answer.
+    // Only the pending attempt with this exact ID, while awaiting a reply, may receive the answer.
     let (replies, attempt, events) = {
-        let slot = lock_pending()?;
-        match slot.as_ref() {
-            Some(pending) if pending.attempt_id == attempt_id => (
-                pending.replies.clone(),
-                Arc::clone(&pending.attempt),
-                Arc::clone(&pending.events),
-            ),
-            _ => return Err(ATTEMPT_EXPIRED.to_string()),
-        }
+        let mut slot = lock_pending()?;
+        take_continue_target(&mut slot, &attempt_id)?
     };
     let reply = continue_reply(trust_host_key, responses);
-    if replies.send(reply).await.is_err() {
-        clear_pending(&attempt_id);
-        return Err(ATTEMPT_EXPIRED.to_string());
+    match replies.try_send(reply) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            clear_pending(&attempt_id);
+            return Err(ATTEMPT_EXPIRED.to_string());
+        }
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            return Err("SFTP connect attempt reply queue is full.".to_string());
+        }
     }
     next_step(&state, &attempt_id, &attempt, &events).await
 }
@@ -1001,8 +1043,11 @@ pub(crate) async fn sftp_connect_cancel(attempt_id: String) -> Result<(), String
 /// not yet taken the slot.
 #[tauri::command]
 pub(crate) async fn sftp_connect_cancel_pending() -> Result<(), String> {
-    CANCEL_EPOCH.fetch_add(1, Ordering::SeqCst);
-    let cancelled = lock_pending()?.take();
+    let cancelled = {
+        let mut slot = lock_pending()?;
+        CANCEL_EPOCH.fetch_add(1, Ordering::SeqCst);
+        slot.take()
+    };
     if let Some(pending) = cancelled {
         pending.attempt.token().cancel();
     }
@@ -1085,8 +1130,8 @@ async fn establish_session(
     let handler = ClientHandler {
         endpoint: request.endpoint.clone(),
         pin: request.pin.clone(),
-        events: events.clone(),
-        replies: Arc::clone(replies),
+        events: Some(events.clone()),
+        replies: Some(Arc::clone(replies)),
         cancel: cancel.clone(),
         record: Arc::clone(&record),
         reply_timeout: REPLY_TIMEOUT,
@@ -1345,7 +1390,19 @@ async fn authenticate(
             auth_outcome(AuthMethod::Password, result)
         }
         AuthMethod::Key => {
-            let key = decode_private_key(secrets)?;
+            let key_secrets = SftpSecrets {
+                password: None,
+                private_key: secrets.private_key.clone(),
+                passphrase: secrets.passphrase.clone(),
+            };
+            let key = bounded(
+                cancel,
+                AUTH_TIMEOUT,
+                "decoding the private key",
+                tokio::task::spawn_blocking(move || decode_private_key(&key_secrets)),
+            )
+            .await?
+            .map_err(|_| "Private key decoding failed.".to_string())??;
             let result = bounded(
                 cancel,
                 AUTH_TIMEOUT,
@@ -1401,7 +1458,7 @@ async fn keyboard_interactive(
     )
     .await?
     .map_err(connection_lost)?;
-    for _ in 0..MAX_KEYBOARD_INTERACTIVE_ROUNDS {
+    for round in 0..=MAX_KEYBOARD_INTERACTIVE_ROUNDS {
         match response {
             KeyboardInteractiveAuthResponse::Success => return Ok(()),
             KeyboardInteractiveAuthResponse::Failure {
@@ -1419,6 +1476,11 @@ async fn keyboard_interactive(
                 instructions,
                 prompts,
             } => {
+                if round == MAX_KEYBOARD_INTERACTIVE_ROUNDS {
+                    return Err(
+                        "The server asked for too many keyboard-interactive rounds.".to_string()
+                    );
+                }
                 check_prompt_limits(&name, &instructions, &prompts)?;
                 let mut answers = if prompts.is_empty() {
                     Zeroizing::new(Vec::new())
@@ -1557,7 +1619,7 @@ async fn open_sftp(
     }
     let home = normalize_home_path(&home)
         .map_err(|err| format!("The server returned an unusable home directory: {}", err))?;
-    let hardlink_supported = probe_hardlink(&sftp, &home, cancel).await?;
+    let hardlink_supported = probe_hardlink(ssh, &sftp, &home, cancel).await?;
     Ok((sftp, home, hardlink_supported))
 }
 
@@ -1594,6 +1656,7 @@ pub(crate) async fn open_listing_channel(
 /// refusal, a transport error or a timeout reads as unsupported, which keeps
 /// create-only copies off.
 async fn probe_hardlink(
+    ssh: &russh::client::Handle<ClientHandler>,
     sftp: &SftpSession,
     home: &str,
     cancel: &CancelToken,
@@ -1623,6 +1686,9 @@ async fn probe_hardlink(
         }
         Ok(Err(russh_sftp::client::error::Error::Status(status))) => {
             Ok(status.status_code == russh_sftp::protocol::StatusCode::NoSuchFile)
+        }
+        Ok(Err(_)) | Err(_) if ssh.is_closed() => {
+            Err("The SSH connection closed while probing hardlink support.".to_string())
         }
         Ok(Err(_)) => Ok(false),
         Err(_) if cancel.is_cancelled() => Err(CONNECT_CANCELLED.to_string()),
@@ -2192,8 +2258,8 @@ mod tests {
         let handler = ClientHandler {
             endpoint: "sftp://example.com:22".to_string(),
             pin,
-            events: event_tx,
-            replies: Arc::new(AsyncMutex::new(reply_rx)),
+            events: Some(event_tx),
+            replies: Some(Arc::new(AsyncMutex::new(reply_rx))),
             cancel: Arc::clone(&cancel),
             record: Arc::clone(&record),
             reply_timeout,
@@ -2442,5 +2508,67 @@ mod tests {
         let task = tokio::spawn(async move { h.handler.check_server_key(&key).await });
         cancel.cancel();
         assert_eq!(task.await.expect("joins").ok(), Some(false));
+    }
+
+    #[tokio::test]
+    async fn check_server_key_releases_attempt_channels_after_decision() {
+        let mut h = harness(Some(parse(ED25519_PUBLIC)), Duration::from_secs(5));
+        let key = PublicKeyOrCertificate::from(parse(ED25519_PUBLIC));
+        assert!(h.handler.check_server_key(&key).await.expect("check runs"));
+        assert!(h.handler.events.is_none());
+        assert!(h.handler.replies.is_none());
+    }
+
+    #[tokio::test]
+    async fn trusted_unpinned_host_key_pins_itself_for_rekey_continuity() {
+        let mut h = harness(None, Duration::from_secs(5));
+        let trusted = PublicKeyOrCertificate::from(parse(ED25519_PUBLIC));
+        let replies = h.replies.clone();
+        let mut events = h.events;
+        let task = tokio::spawn(async move {
+            let first = h.handler.check_server_key(&trusted).await.expect("first");
+            let rekey_same = h.handler.check_server_key(&trusted).await.expect("same");
+            let other = PublicKeyOrCertificate::from(parse(OTHER_PUBLIC));
+            let rekey_other = h.handler.check_server_key(&other).await.expect("other");
+            (first, rekey_same, rekey_other, h.handler.events.is_none())
+        });
+        assert!(matches!(
+            events.recv().await,
+            Some(AttemptEvent::HostKeyUnknown { .. })
+        ));
+        replies
+            .send(AttemptReply::TrustHostKey(true))
+            .await
+            .expect("reply sent");
+        let (first, rekey_same, rekey_other, dropped) = task.await.expect("joins");
+        assert!(first);
+        assert!(rekey_same);
+        assert!(!rekey_other);
+        assert!(dropped);
+    }
+
+    #[test]
+    fn awaiting_reply_gate_refuses_premature_and_duplicate_continue_replies() {
+        let (reply_tx, _reply_rx) = mpsc::channel(1);
+        let (_event_tx, event_rx) = mpsc::channel(4);
+        let mut slot = Some(PendingSlotEntry {
+            attempt_id: "attempt-1".to_string(),
+            attempt: (),
+            replies: reply_tx,
+            events: Arc::new(AsyncMutex::new(event_rx)),
+            awaiting_reply: false,
+        });
+        assert!(take_continue_target(&mut slot, "attempt-1").is_err());
+        slot.as_mut().expect("pending").awaiting_reply = true;
+        assert!(take_continue_target(&mut slot, "attempt-1").is_ok());
+        assert!(take_continue_target(&mut slot, "attempt-1").is_err());
+        assert!(take_continue_target(&mut slot, "other").is_err());
+    }
+
+    #[test]
+    fn stale_cancel_epoch_differs_after_cancel_bump() {
+        let before = CANCEL_EPOCH.load(Ordering::SeqCst);
+        let after = CANCEL_EPOCH.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        assert_ne!(before, after);
     }
 }

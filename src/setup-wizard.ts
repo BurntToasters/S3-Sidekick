@@ -550,6 +550,14 @@ export function showSetupWizard(): Promise<SetupResult | null> {
     listen(encBack, "click", onEncBack);
     listen(encSkip, "click", () => void onEncSkip());
     listen(encNext, "click", () => void onEncNext());
+    for (const field of [encPassword, encConfirm]) {
+      listen(field, "keydown", (event) => {
+        if ((event as KeyboardEvent).key === "Enter" && !encNext.disabled) {
+          event.preventDefault();
+          void onEncNext();
+        }
+      });
+    }
     listen(updatesBack, "click", onUpdatesBack);
     listen(updatesNext, "click", onUpdatesNext);
     listen(doneBtn, "click", onDone);

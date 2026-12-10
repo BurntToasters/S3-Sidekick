@@ -112,7 +112,7 @@ import {
 } from "./command-palette.ts";
 import { basename, friendlyError, plural } from "./utils.ts";
 import { setStatus } from "./app-status.ts";
-import { showToast } from "./toast.ts";
+import { clearToasts, showToast } from "./toast.ts";
 import {
   wireLayoutControls,
   wireInspectorControls,
@@ -192,8 +192,10 @@ import { closePalette } from "./command-palette.ts";
 
 import {
   MORE_MENU_ACTION_IDS,
+  closeShareLinkModal,
   currentActionContext,
   getObjectAction,
+  isOfferedFor,
   resolveActionLabel,
   runObjectAction,
   shortcutLabelFor,
@@ -216,11 +218,13 @@ export async function teardownLockedSession(): Promise<void> {
   // Overlays that sit above or beside #lock-view close through their own close
   // paths, so none of them reappears (or stays usable) after unlock (H-09).
   closeCopyMoveDialog();
+  closeShareLinkModal();
   closeLicensesModal();
   closePalette();
   hideContextMenu();
   closeSwitcherMenu();
   closePreview();
+  clearToasts();
   setInspectorOpen(false);
   cancelInlineSavedConnectionEdit();
   setConnectionInputs("", "", "", "");
@@ -270,6 +274,8 @@ export async function clearSessionAfterAutoLock(): Promise<boolean> {
 export async function runManualLockNow(): Promise<void> {
   // Ask before anything is torn down: running transfers stop on lock.
   if (!(await confirmSessionTeardown("Lock now"))) return;
+  cancelPendingConnect();
+  cancelPendingTestConnection();
   // Disconnect first so the backend cancels and drains operations that
   // already cloned the S3 client before encrypted credentials are locked.
   if (state.connected && !(await handleDisconnect())) return;
@@ -278,6 +284,7 @@ export async function runManualLockNow(): Promise<void> {
   cancelPendingConnect();
   cancelPendingTestConnection();
   setConnectionAccessLocked(true);
+  setConnectionUI(false);
   // Same single teardown as auto-lock (H5), then show the locked saved list
   // rather than an empty one.
   await teardownLockedSession();
@@ -613,13 +620,47 @@ function wireAppLifecycle(): void {
 
 /** Preview overlay and batch selection actions. */
 
-/** The fixed More menu, built from the object-actions registry. */
+const BAR_OVERFLOW_ACTIONS: ReadonlyArray<
+  readonly [actionId: string, buttonId: string]
+> = [
+  ["copy-move", "batch-copy-move"],
+  ["rename", "batch-rename"],
+  ["copy-url", "batch-copy-urls"],
+  ["delete", "batch-delete"],
+];
+
+/** The fixed More menu plus any selection-bar buttons hidden by narrow layout. */
 function moreMenuItems(): MenuItem[] {
   const context = currentActionContext();
   const items: MenuItem[] = [];
+  for (const [id, buttonId] of BAR_OVERFLOW_ACTIONS) {
+    const btn = document.getElementById(buttonId) as HTMLButtonElement | null;
+    if (!btn || btn.hidden || window.getComputedStyle(btn).display !== "none") {
+      continue;
+    }
+    const action = getObjectAction(id);
+    if (!action || !isOfferedFor(id, context) || !action.isAvailable(context)) {
+      continue;
+    }
+    const reason = action.disabledReason?.(context) ?? undefined;
+    items.push({
+      label: resolveActionLabel(action, context),
+      action: id,
+      icon: action.icon,
+      danger: action.danger,
+      disabled: context.listingLoading || reason !== undefined,
+      disabledReason: reason,
+    });
+  }
+  const hasOverflowed = items.length > 0;
+  let appendedFixed = false;
   for (const id of MORE_MENU_ACTION_IDS) {
     const action = getObjectAction(id);
     if (!action?.isAvailable(context)) continue;
+    if (hasOverflowed && !appendedFixed) {
+      items.push({ separator: true });
+      appendedFixed = true;
+    }
     items.push({
       label: resolveActionLabel(action, context),
       action: id,

@@ -667,9 +667,20 @@ async function performSftpDelete(
         } else {
           restoreFocusAfterDelete(focusIndex);
         }
+      } else if (!succeeded && !connectionSnapshotChanged(target)) {
+        clearAllSelection();
+        for (const entry of stillListed(pending)) addSelection(entry);
+        updateSelectionUI();
+        renderObjectTable();
       }
     } catch (err) {
       if (await reportSftpConnectionLost(err)) return;
+      if (!succeeded && !connectionSnapshotChanged(target)) {
+        clearAllSelection();
+        for (const entry of pending) addSelection(entry);
+        updateSelectionUI();
+        renderObjectTable();
+      }
       logActivity(
         `Listing refresh after delete failed: ${friendlyError(err)}`,
         "warning",

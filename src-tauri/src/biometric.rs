@@ -1211,7 +1211,7 @@ mod platform {
                 ) {
                     Ok(()) => {
                         if !pcred.is_null() {
-                            CredFree(pcred as *const std::ffi::c_void);
+                            free_credential(pcred);
                         }
                         return Ok(true);
                     }

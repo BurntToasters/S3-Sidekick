@@ -639,12 +639,12 @@ describe("connection module", () => {
 
   it("second connect supersedes the first without overwriting fresh state", async () => {
     const resolvers: Array<(v: typeof CONNECT_RESULT) => void> = [];
-    mockInvoke.mockImplementation(
-      () =>
-        new Promise((resolve) => {
-          resolvers.push(resolve as (v: typeof CONNECT_RESULT) => void);
-        }),
-    );
+    mockInvoke.mockImplementation((cmd) => {
+      if (cmd === "disconnect") return Promise.resolve(true);
+      return new Promise((resolve) => {
+        resolvers.push(resolve as (v: typeof CONNECT_RESULT) => void);
+      });
+    });
     const connection = await import("../connection.ts");
     const { state } = await import("../state.ts");
     resetState(state);
@@ -675,6 +675,9 @@ describe("connection module", () => {
       },
     });
     await expect(first).rejects.toThrow("superseded");
+    expect(mockInvoke).toHaveBeenCalledWith("disconnect", {
+      connectionId: "conn-stale",
+    });
     expect(state.connectionId).toBe("conn-fresh");
     expect(state.endpoint).toBe("https://b.example.com");
   });
@@ -1789,5 +1792,36 @@ describe("SFTP connection flow and state", () => {
       await expect(connection.loadConnection()).resolves.toBeNull();
       expect(connection.getConnectionLoadError()).toContain("corrupt");
     }
+  });
+
+  it("releases minted backend S3 session if connect() is superseded or locked in flight", async () => {
+    const connection = await import("../connection.ts");
+    let resolveConnect!: (value: unknown) => void;
+    mockInvoke.mockImplementation((cmd) => {
+      if (cmd === "connect") {
+        return new Promise((resolve) => {
+          resolveConnect = resolve;
+        });
+      }
+      return Promise.resolve(undefined);
+    });
+
+    const pending = connection.connect(
+      "https://s3.example.com",
+      "us-east-1",
+      "AKIA1",
+      "secret1",
+    );
+    connection.setConnectionAccessLocked(true);
+    resolveConnect({
+      region: "us-east-1",
+      connection_id: "leaked-conn-id",
+      connection_identity: "ident-1",
+    });
+
+    await expect(pending).rejects.toThrow("superseded");
+    expect(mockInvoke).toHaveBeenCalledWith("disconnect", {
+      connectionId: "leaked-conn-id",
+    });
   });
 });

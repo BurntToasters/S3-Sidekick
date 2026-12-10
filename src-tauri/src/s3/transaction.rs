@@ -1066,13 +1066,14 @@ pub(super) async fn delete_unversioned_receipts_checked(
     validate_unversioned_receipt_fingerprints(receipts)?;
 
     for receipt in receipts {
+        let dest_version = immutable_version_id(receipt.destination_version_id.as_deref());
         match current_source_identity_matches(
             client,
             dst_bucket,
             &receipt.destination_key,
             &receipt.destination_etag,
-            None,
-            None,
+            dest_version,
+            dest_version,
             &receipt.destination_fingerprint,
             &receipt.destination_acl_fingerprint,
             &receipt.destination_tag_fingerprint,
@@ -1163,13 +1164,14 @@ pub(super) async fn delete_unversioned_receipts_checked(
         }
         // Revalidate the paired destination again under the same lease before
         // each deletion, so a conflict cannot leave a partial move.
+        let dest_version = immutable_version_id(receipt.destination_version_id.as_deref());
         match current_source_identity_matches(
             client,
             dst_bucket,
             &receipt.destination_key,
             &receipt.destination_etag,
-            None,
-            None,
+            dest_version,
+            dest_version,
             &receipt.destination_fingerprint,
             &receipt.destination_acl_fingerprint,
             &receipt.destination_tag_fingerprint,

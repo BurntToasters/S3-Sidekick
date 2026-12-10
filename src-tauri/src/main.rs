@@ -1232,19 +1232,24 @@ pub(crate) fn validate_destination_path_allow_overwrite_parsed(
 /// bind one validated component; every other grant answers for its exact path
 /// only. This keeps an upload-folder or reveal grant from becoming an
 /// existence oracle for sibling names.
-#[tauri::command(async)]
-fn path_exists(token: String, name: Option<String>) -> Result<bool, String> {
-    let child = name
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    let granted = match child {
-        Some(child) => {
-            path_authority::resolve(&token, path_authority::GrantUse::WriteDownload, Some(child))?
-        }
-        None => path_authority::authorize(&token, path_authority::GrantUse::QueryPath)?,
-    };
-    Ok(granted.path.exists())
+#[tauri::command]
+async fn path_exists(token: String, name: Option<String>) -> Result<bool, String> {
+    security::run_blocking(move || {
+        let child = name
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let granted = match child {
+            Some(child) => path_authority::resolve(
+                &token,
+                path_authority::GrantUse::WriteDownload,
+                Some(child),
+            )?,
+            None => path_authority::authorize(&token, path_authority::GrantUse::QueryPath)?,
+        };
+        Ok(granted.path.exists())
+    })
+    .await
 }
 
 /// Resolve a download destination grant into the exact file path.
@@ -2166,14 +2171,21 @@ fn write_export_text(path: &Path, text: &str, app_data: Option<&Path>) -> Result
 /// The save dialog already asked about replacing an existing file, so a grant
 /// carries that consent; the renderer cannot nominate a path or bypass the
 /// extension/reserved-name guards.
-#[tauri::command(async)]
-fn export_text_file(app: tauri::AppHandle, token: String, text: String) -> Result<(), String> {
-    let granted = path_authority::authorize(&token, path_authority::GrantUse::ExportText)?;
-    if granted.is_dir {
-        return Err("Export destination must be a file, not a folder.".to_string());
-    }
-    let app_data = resolved_app_data_dir(&app)?;
-    write_export_text(&granted.path, &text, Some(app_data.as_path()))
+#[tauri::command]
+async fn export_text_file(
+    app: tauri::AppHandle,
+    token: String,
+    text: String,
+) -> Result<(), String> {
+    security::run_blocking(move || {
+        let granted = path_authority::authorize(&token, path_authority::GrantUse::ExportText)?;
+        if granted.is_dir {
+            return Err("Export destination must be a file, not a folder.".to_string());
+        }
+        let app_data = resolved_app_data_dir(&app)?;
+        write_export_text(&granted.path, &text, Some(app_data.as_path()))
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -2513,31 +2525,34 @@ fn sweep_unreferenced_download_leases<R: tauri::Runtime, M: tauri::Manager<R>>(
     Ok(())
 }
 
-#[tauri::command(async)]
-fn get_available_disk_bytes(token: String) -> Result<u64, String> {
-    // Free space is only reported for a path the user already granted; the
-    // command cannot be used to probe arbitrary volumes. The grant is spent
-    // exactly as issued: there is no child-name argument here.
-    let parsed = path_authority::authorize(&token, path_authority::GrantUse::QueryPath)?.path;
-    // A file or a not-yet-created destination reports the free space of its
-    // containing directory; a directory reports its own volume.
-    let target = if parsed.is_dir() {
-        parsed
-    } else {
-        parsed
-            .parent()
-            .ok_or_else(|| format!("Path has no parent directory: {}", parsed.display()))?
-            .to_path_buf()
-    };
+#[tauri::command]
+async fn get_available_disk_bytes(token: String) -> Result<u64, String> {
+    security::run_blocking(move || {
+        // Free space is only reported for a path the user already granted; the
+        // command cannot be used to probe arbitrary volumes. The grant is spent
+        // exactly as issued: there is no child-name argument here.
+        let parsed = path_authority::authorize(&token, path_authority::GrantUse::QueryPath)?.path;
+        // A file or a not-yet-created destination reports the free space of its
+        // containing directory; a directory reports its own volume.
+        let target = if parsed.is_dir() {
+            parsed
+        } else {
+            parsed
+                .parent()
+                .ok_or_else(|| format!("Path has no parent directory: {}", parsed.display()))?
+                .to_path_buf()
+        };
 
-    if !target.exists() || !target.is_dir() {
-        return Err(format!(
-            "Directory for disk space check does not exist: {}",
-            target.display()
-        ));
-    }
+        if !target.exists() || !target.is_dir() {
+            return Err(format!(
+                "Directory for disk space check does not exist: {}",
+                target.display()
+            ));
+        }
 
-    fs2::available_space(&target).map_err(|e| e.to_string())
+        fs2::available_space(&target).map_err(|e| e.to_string())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -4405,15 +4420,16 @@ mod tests {
         assert!(err.contains("grant"), "unexpected error: {}", err);
     }
 
-    #[test]
-    fn path_exists_requires_a_grant() {
+    #[tokio::test]
+    async fn path_exists_requires_a_grant() {
         let err = path_exists("C:\\tmp\\probe.txt".to_string(), None)
+            .await
             .expect_err("a raw path must not be probeable");
         assert!(err.contains("grant"), "unexpected error: {}", err);
     }
 
-    #[test]
-    fn path_exists_child_queries_bind_only_to_a_download_destination() {
+    #[tokio::test]
+    async fn path_exists_child_queries_bind_only_to_a_download_destination() {
         let dir = scratch_dir("query-child");
         let child = dir.join("probe.txt");
         std::fs::write(&child, b"x").unwrap();
@@ -4422,9 +4438,11 @@ mod tests {
             path_authority::mint(path_authority::GrantPurpose::UploadRoot, &dir, true, None);
         // An upload grant is not a free-space or child-existence oracle (M8).
         let err = path_exists(upload_root.clone(), None)
+            .await
             .expect_err("an upload-root grant must not answer a path query");
         assert!(err.contains("cannot be used"), "unexpected error: {}", err);
         let err = path_exists(upload_root, Some("probe.txt".to_string()))
+            .await
             .expect_err("an upload-root grant must not become a child oracle");
         assert!(err.contains("cannot be used"), "unexpected error: {}", err);
 
@@ -4434,10 +4452,20 @@ mod tests {
             true,
             None,
         );
-        assert!(path_exists(download_dir.clone(), Some("probe.txt".to_string())).unwrap());
-        assert!(!path_exists(download_dir.clone(), Some("missing.txt".to_string())).unwrap());
         assert!(
-            path_exists(download_dir, Some("../escape".to_string())).is_err(),
+            path_exists(download_dir.clone(), Some("probe.txt".to_string()))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !path_exists(download_dir.clone(), Some("missing.txt".to_string()))
+                .await
+                .unwrap()
+        );
+        assert!(
+            path_exists(download_dir, Some("../escape".to_string()))
+                .await
+                .is_err(),
             "a download destination must still reject path traversal"
         );
 

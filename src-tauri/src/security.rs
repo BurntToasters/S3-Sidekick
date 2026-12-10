@@ -2929,19 +2929,27 @@ fn unlock_security_inner<R: tauri::Runtime, M: tauri::Manager<R>>(
     // credential store must never turn a correct password into a failed unlock.
     // The cleanup journal is retained so the operation retries later.
     let _ = crate::biometric::recover_pending_biometric_cleanup(app);
-
-    // Must precede the rekey below: a migration reads every managed file and
-    // checkpoint, so any file an earlier version left in plaintext has to be
-    // adopted before that read happens.
-    if let Err(err) = adopt_legacy_plaintext_files(app, &mut config) {
-        let _ = set_unlocked_key(None, 0);
-        return Err(err);
+    // Re-read config immediately so flags cleared or migrated during recovery are
+    // visible before adoption and Argon2id rekey persist or inspect them.
+    if let Ok(mut recovered) = load_security_config(app) {
+        normalize_legacy_lock_timeout(&mut recovered);
+        config = recovered;
     }
 
     let mut cleanup_warning = None;
-    if config.kdf == KdfAlgorithm::Pbkdf2 {
-        cleanup_warning =
-            lazily_rekey_to_argon2id(app, &mut config, &password, &key, timeout_secs)?;
+    if config.encryption_enabled {
+        // Must precede the rekey below: a migration reads every managed file and
+        // checkpoint, so any file an earlier version left in plaintext has to be
+        // adopted before that read happens.
+        if let Err(err) = adopt_legacy_plaintext_files(app, &mut config) {
+            let _ = set_unlocked_key(None, 0);
+            return Err(err);
+        }
+
+        if config.kdf == KdfAlgorithm::Pbkdf2 {
+            cleanup_warning =
+                lazily_rekey_to_argon2id(app, &mut config, &password, &key, timeout_secs)?;
+        }
     }
     // Upgrade a configuration written before the policy tag existed, and
     // re-sign after adoption or credential cleanup changed the legacy flags.
@@ -6561,5 +6569,32 @@ mod tests {
         retirement_required.store(false, std::sync::atomic::Ordering::Release);
         assert!(check_s3_access_state(true, true, &retirement_required).is_ok());
         assert!(check_s3_access_state(false, false, &retirement_required).is_ok());
+    }
+
+    #[test]
+    fn normalization_after_config_reload_preserves_zero_legacy_timeout_upgrade() {
+        let mut reloaded = SecurityConfig {
+            initialized: true,
+            encryption_enabled: true,
+            salt: String::new(),
+            verifier: String::new(),
+            lock_timeout_minutes: 0,
+            pbkdf2_iterations: PBKDF2_ITERATIONS,
+            kdf: KdfAlgorithm::Pbkdf2,
+            argon2_memory_kib: ARGON2_MEMORY_KIB,
+            argon2_iterations: ARGON2_ITERATIONS,
+            argon2_parallelism: ARGON2_PARALLELISM,
+            policy_schema: 1,
+            biometric_enrolled: false,
+            legacy_plaintext_adopted: false,
+            legacy_plaintext_adoption_proof: String::new(),
+            policy_mac: String::new(),
+        };
+        normalize_legacy_lock_timeout(&mut reloaded);
+        assert_eq!(reloaded.lock_timeout_minutes, DEFAULT_LOCK_TIMEOUT_MINUTES);
+        reloaded.encryption_enabled = false;
+        reloaded.lock_timeout_minutes = 0;
+        normalize_legacy_lock_timeout(&mut reloaded);
+        assert_eq!(reloaded.lock_timeout_minutes, 0);
     }
 }

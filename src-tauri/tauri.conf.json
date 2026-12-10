@@ -31,7 +31,7 @@
   "bundle": {
     "active": true,
     "category": "Utility",
-    "shortDescription": "Desktop client for S3-compatible object storage",
+    "shortDescription": "Desktop client for S3-compatible object storage and SFTP servers",
     "targets": [
       "dmg",
       "app",

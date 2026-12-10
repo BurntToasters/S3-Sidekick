@@ -27,7 +27,9 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use russh_sftp::client::error::Error as SftpError;
@@ -35,8 +37,8 @@ use russh_sftp::protocol::{FileAttributes, StatusCode};
 
 use super::path::{join_remote, normalize_remote_path, split_parent};
 use super::session::{
-    listing_channel, map_sftp_error, read_batches, require_session, Accumulator, Ceiling,
-    FolderFailure, Listed, SftpHandle, SFTP_CONNECTION_LOST,
+    listing_channel, map_sftp_error, mark_listing_channel_unavailable, read_batches,
+    require_session, Accumulator, Ceiling, FolderFailure, Listed, SftpHandle, SFTP_CONNECTION_LOST,
 };
 use super::types::{
     SftpDeleteFailure, SftpDeleteResult, SftpEntry, SftpEntryKind, SftpListResponse,
@@ -63,6 +65,26 @@ pub(super) const MAX_NAME_BYTES: usize = 255;
 
 /// Random backup names tried before an overwrite is refused.
 const BACKUP_NAME_ATTEMPTS: usize = 8;
+
+const BEST_EFFORT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Remove a leftover temp or backup path with a bounded wait; on timeout, shut
+/// down the stuck SSH transport so future calls fail cleanly instead of hanging.
+pub(super) async fn best_effort_remove_file(handle: &SftpHandle, path: &str) -> bool {
+    match tokio::time::timeout(
+        BEST_EFFORT_CLEANUP_TIMEOUT,
+        handle.sftp.remove_file(path.to_string()),
+    )
+    .await
+    {
+        Ok(Ok(())) => true,
+        Ok(Err(_)) => false,
+        Err(_) => {
+            handle.shutdown.cancel();
+            false
+        }
+    }
+}
 
 const S_IFMT: u32 = 0o170_000;
 const S_IFDIR: u32 = 0o040_000;
@@ -373,12 +395,8 @@ async fn sftp_rename_inner(
         .await?;
         // The new target is in place, so a failed removal leaves only the hidden
         // backup behind. The user is told, because it still holds the replaced content.
-        let warning = handle
-            .sftp
-            .remove_file(backup_path.clone())
-            .await
-            .err()
-            .map(|_| leftover_backup_warning(&to, &backup_path));
+        let warning = (!best_effort_remove_file(handle, &backup_path).await)
+            .then(|| leftover_backup_warning(&to, &backup_path));
         return Ok(SftpRenameOutcome { warning });
     }
     match call(
@@ -701,7 +719,7 @@ async fn sftp_delete_dir_inner(
                 &token,
                 &context,
                 &folder,
-                Ceiling::Refuse(MAX_PREFIX_TRANSACTION_OBJECTS),
+                Ceiling::Refuse(MAX_PREFIX_TRANSACTION_OBJECTS.saturating_sub(nodes.len())),
                 &|_: &str| Ok(()),
             )
             .await
@@ -997,6 +1015,27 @@ where
         .map_err(|err| classify(handle, context, &err))
 }
 
+async fn read_folder_fallback(
+    handle: &SftpHandle,
+    token: &CancelToken,
+    path: &str,
+    ceiling: Ceiling,
+    check: &(dyn Fn(&str) -> Result<(), String> + Sync),
+    fail: &(dyn Fn(&SftpError) -> CallError + Sync),
+) -> Result<Listed<FileAttributes>, FolderFailure> {
+    let dir = race(token, handle.sftp.read_dir(path.to_string()))
+        .await
+        .map_err(FolderFailure::Call)?
+        .map_err(|err| FolderFailure::Call(fail(&err)))?;
+    let mut acc = Accumulator::new(ceiling);
+    acc.push(
+        dir.map(|entry| (entry.file_name(), entry.metadata()))
+            .collect(),
+        check,
+    )?;
+    Ok(acc.finish())
+}
+
 /// Read one folder. The listing channel does the reads when the server accepted
 /// it. Otherwise `SftpSession::read_dir` does, and its entries go through the same
 /// accumulator, so the ceiling and the name check behave the same either way.
@@ -1008,25 +1047,27 @@ pub(super) async fn read_folder(
     ceiling: Ceiling,
     check: &(dyn Fn(&str) -> Result<(), String> + Sync),
 ) -> Result<Listed<FileAttributes>, FolderFailure> {
-    let fail = |err: &SftpError| classify(handle, context, err);
+    let channel_broken = AtomicBool::new(false);
+    let fail = |err: &SftpError| {
+        if !matches!(err, SftpError::Status(_)) {
+            channel_broken.store(true, Ordering::Relaxed);
+        }
+        classify(handle, context, err)
+    };
     match listing_channel(handle, token)
         .await
         .map_err(FolderFailure::Call)?
     {
-        Some(channel) => read_batches(channel, token, path, ceiling, check, &fail).await,
-        None => {
-            let dir = race(token, handle.sftp.read_dir(path.to_string()))
-                .await
-                .map_err(FolderFailure::Call)?
-                .map_err(|err| FolderFailure::Call(fail(&err)))?;
-            let mut acc = Accumulator::new(ceiling);
-            acc.push(
-                dir.map(|entry| (entry.file_name(), entry.metadata()))
-                    .collect(),
-                check,
-            )?;
-            Ok(acc.finish())
-        }
+        Some(channel) => match read_batches(channel, token, path, ceiling, check, &fail).await {
+            Err(FolderFailure::Call(CallError::Failed(_)))
+                if !handle.is_lost() && channel_broken.load(Ordering::Relaxed) =>
+            {
+                mark_listing_channel_unavailable(handle).await;
+                read_folder_fallback(handle, token, path, ceiling, check, &fail).await
+            }
+            other => other,
+        },
+        None => read_folder_fallback(handle, token, path, ceiling, check, &fail).await,
     }
 }
 
@@ -1256,6 +1297,8 @@ fn guess_content_type(name: &str) -> &'static str {
         "gif" => "image/gif",
         "svg" => "image/svg+xml",
         "webp" => "image/webp",
+        "avif" => "image/avif",
+        "bmp" => "image/bmp",
         "ico" => "image/x-icon",
         "pdf" => "application/pdf",
         "zip" => "application/zip",
@@ -1339,7 +1382,8 @@ mod tests {
         assert_eq!(guess_content_type("notes.txt"), "text/plain");
         assert_eq!(guess_content_type("archive.tar.gz"), "application/gzip");
         assert_eq!(guess_content_type("README"), "application/octet-stream");
-        assert_eq!(guess_content_type("bundle.bmp"), "application/octet-stream");
+        assert_eq!(guess_content_type("bundle.bmp"), "image/bmp");
+        assert_eq!(guess_content_type("photo.AVIF"), "image/avif");
         assert_eq!(guess_content_type(".png"), "image/png");
     }
 

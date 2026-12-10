@@ -20,22 +20,29 @@ const excludedRootNames = new Set([
   ".flatpak-source",
   ".git",
   ".github",
+  "blob-report",
   "coverage",
   "dist",
   "flatpak-build",
   "flatpak-repo",
   "node_modules",
+  "playwright-report",
   "release",
   "release-artifacts",
   "semantic-review",
   "target",
+  "test-results",
 ]);
 
-function run(command, args, { capture = false, cwd = root } = {}) {
+function run(
+  command,
+  args,
+  { capture = false, cwd = root, environment = process.env } = {},
+) {
   const result = spawnSync(command, args, {
     cwd,
     encoding: capture ? "utf8" : undefined,
-    env: withoutSecretEnvironment(process.env),
+    env: withoutSecretEnvironment(environment),
     stdio: capture ? ["ignore", "pipe", "pipe"] : "inherit",
   });
   if (result.error) throw result.error;
@@ -117,13 +124,14 @@ function installFlatpakDependencies(
     cacheDirectory,
   ];
   try {
-    execute(process.execPath, baseArguments, { cwd: directory });
+    execute(process.execPath, baseArguments, { cwd: directory, environment });
     fs.rmSync(path.join(directory, "node_modules"), {
       force: true,
       recursive: true,
     });
     execute(process.execPath, [...baseArguments, "--offline"], {
       cwd: directory,
+      environment,
     });
     return path.join(directory, "node_modules");
   } finally {
@@ -151,16 +159,20 @@ function stageFlatpakSource(
         recursive: true,
       });
     }
-    installDependencies(stagedSource, { execute });
+    installDependencies(stagedSource, { environment, execute });
     const cargoConfigDir = path.join(stagedSource, ".cargo");
     fs.mkdirSync(cargoConfigDir, { recursive: true });
-    execute("cargo", [
-      "vendor",
-      "--locked",
-      "--manifest-path",
-      path.join(stagedSource, "src-tauri", "Cargo.toml"),
-      path.join(stagedSource, "vendor"),
-    ]);
+    execute(
+      "cargo",
+      [
+        "vendor",
+        "--locked",
+        "--manifest-path",
+        path.join(stagedSource, "src-tauri", "Cargo.toml"),
+        path.join(stagedSource, "vendor"),
+      ],
+      { environment },
+    );
     fs.writeFileSync(
       path.join(cargoConfigDir, "config.toml"),
       '[source.crates-io]\nreplace-with = "vendored-sources"\n\n[source.vendored-sources]\ndirectory = "vendor"\n\n[net]\noffline = true\n',

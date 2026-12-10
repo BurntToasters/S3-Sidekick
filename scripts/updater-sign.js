@@ -44,6 +44,21 @@ function signerArgs(artifact, appVersion) {
   return ["signer", "sign", "--app-version", version, artifact];
 }
 
+function updaterSearchDirs(targetRootPath = targetRoot) {
+  const dirs = [path.join(targetRootPath, "release", "bundle")];
+  try {
+    for (const entry of fs.readdirSync(targetRootPath, {
+      withFileTypes: true,
+    })) {
+      if (!entry.isDirectory()) continue;
+      dirs.push(path.join(targetRootPath, entry.name, "release", "bundle"));
+    }
+  } catch {
+    // Missing target/ surfaces as no artifacts found below.
+  }
+  return dirs;
+}
+
 function walk(directory) {
   if (!fs.existsSync(directory)) return [];
   const files = [];
@@ -53,6 +68,13 @@ function walk(directory) {
     else if (entry.isFile()) files.push(fullPath);
   }
   return files;
+}
+
+function artifactMatchesVersion(name, releaseVersion) {
+  const versions = name.match(
+    /\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?/g,
+  );
+  return !versions || versions.some((value) => value === releaseVersion);
 }
 
 function isUpdaterArtifact(filePath) {
@@ -85,7 +107,13 @@ function signUpdaterArtifacts({
 } = {}) {
   const version = appVersion ?? readAppVersion();
   assertSigningCredential(environment);
-  const artifacts = walk(targetRootPath).filter(isUpdaterArtifact);
+  const artifacts = updaterSearchDirs(targetRootPath)
+    .flatMap((directory) => walk(directory))
+    .filter(
+      (filePath) =>
+        isUpdaterArtifact(filePath) &&
+        artifactMatchesVersion(path.basename(filePath), version),
+    );
   if (artifacts.length === 0) {
     throw new Error(`No updater artifacts found under ${targetRootPath}.`);
   }

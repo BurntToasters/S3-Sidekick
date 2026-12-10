@@ -9,9 +9,11 @@ import {
 import {
   captureConnectionSnapshot,
   connectionSnapshotChanged,
+  isConnectionAccessLocked,
   type ConnectionSnapshot,
 } from "./connection.ts";
 import { state } from "./state.ts";
+import { SECURITY_LOCKED_EVENT } from "./security.ts";
 import { protocolLabels, sessionProtocol } from "./protocol-labels.ts";
 import {
   enqueuePaths,
@@ -126,6 +128,7 @@ function handleNativeDropEvent(payload: {
     !escapedNativeDrop &&
     paths.length > 0 &&
     state.connected &&
+    !isConnectionAccessLocked() &&
     Boolean(state.currentBucket) &&
     !document.body.classList.contains("modal-open");
   escapedNativeDrop = false;
@@ -187,6 +190,12 @@ function installNativeDropTracker(): void {
           if (overlay && !(overlay as HTMLElement).hidden) {
             escapedNativeDrop = true;
           }
+        });
+        window.addEventListener("blur", () => {
+          escapedNativeDrop = false;
+        });
+        window.addEventListener(SECURITY_LOCKED_EVENT, () => {
+          escapedNativeDrop = false;
         });
       }
     } catch {

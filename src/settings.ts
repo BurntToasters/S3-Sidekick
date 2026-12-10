@@ -430,6 +430,21 @@ function searchableText(item: HTMLElement): {
   };
 }
 
+/** Collapsed advanced disclosures stay searchable; hidden OS/encryption blocks do not. */
+function isSettingSearchable(item: HTMLElement, panel: HTMLElement): boolean {
+  let cur: HTMLElement | null = item;
+  while (cur && cur !== panel) {
+    if (
+      !cur.classList.contains("advanced-group") &&
+      (cur.hidden || cur.style.display === "none")
+    ) {
+      return false;
+    }
+    cur = cur.parentElement;
+  }
+  return true;
+}
+
 export function updateSettingsSearch(query: string): void {
   const searchPanel = document.querySelector<HTMLElement>(
     '[data-settings-panel="__search"]',
@@ -482,6 +497,7 @@ export function updateSettingsSearch(query: string): void {
     );
     const matched: HTMLElement[] = [];
     for (const item of items) {
+      if (!isSettingSearchable(item, panel)) continue;
       const text = searchableText(item);
       if (
         text.label.includes(trimmed) ||
@@ -794,7 +810,15 @@ export function populateSettingsModal(): void {
   if (updaterUnsupported)
     updaterUnsupported.style.display = supported ? "none" : "";
   const updateStatus = document.getElementById("settings-update-status");
-  if (updateStatus) updateStatus.textContent = "";
+  if (updateStatus) {
+    updateStatus.textContent = "";
+    updateStatus.dataset.tone = "";
+  }
+  const saveError = document.getElementById("settings-save-error");
+  if (saveError) {
+    saveError.textContent = "";
+    saveError.hidden = true;
+  }
 
   void refreshBookmarkListUI();
   void refreshSecuritySettingsUI();
@@ -1196,6 +1220,11 @@ function closeSettingsWithoutPrompt(): void {
   applyAppearance(state.lastPersistedSettings);
   state.currentSettings = { ...state.lastPersistedSettings };
   setUpdateChannel(state.lastPersistedSettings.updateChannel);
+  const saveError = document.getElementById("settings-save-error");
+  if (saveError) {
+    saveError.textContent = "";
+    saveError.hidden = true;
+  }
   document.getElementById("settings-overlay")?.classList.remove("active");
 }
 

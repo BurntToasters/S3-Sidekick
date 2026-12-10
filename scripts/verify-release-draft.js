@@ -128,13 +128,19 @@ export function assertDraftReleaseShape({
   ) {
     throw new Error(`Release ${tag} does not target HEAD ${headCommit}.`);
   }
+  const required = requiredDraftAssetNames();
+  const requiredSet = new Set(required);
   const present = new Set(assetNames);
-  const missing = requiredDraftAssetNames().filter(
-    (name) => !present.has(name),
-  );
+  const missing = required.filter((name) => !present.has(name));
   if (missing.length > 0) {
     throw new Error(
       `Draft ${tag} is missing required assets: ${missing.join(", ")}.`,
+    );
+  }
+  const unexpected = assetNames.filter((name) => !requiredSet.has(name));
+  if (unexpected.length > 0) {
+    throw new Error(
+      `Draft ${tag} contains unexpected assets: ${unexpected.join(", ")}.`,
     );
   }
   return true;

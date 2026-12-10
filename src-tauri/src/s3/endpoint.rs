@@ -130,8 +130,8 @@ pub(super) fn infer_region_from_host(host: &str) -> Option<String> {
     }
 
     let do_suffix = ".digitaloceanspaces.com";
-    if host.ends_with(do_suffix) {
-        let prefix = host.trim_end_matches(do_suffix).trim_end_matches('.');
+    if let Some(prefix) = host.strip_suffix(do_suffix) {
+        let prefix = prefix.trim_end_matches('.');
         if !prefix.is_empty() {
             return prefix.rsplit('.').next().map(|s| s.to_string());
         }
@@ -688,11 +688,10 @@ pub(super) fn normalize_endpoint(raw: &str) -> Result<(String, Option<String>), 
         }
         bucket_hint = Some(bucket);
         endpoint
-    } else if host_lower.ends_with(do_suffix) {
-        let prefix = host_lower.trim_end_matches(do_suffix);
+    } else if let Some(prefix) = host_lower.strip_suffix(do_suffix) {
         let parts: Vec<&str> = prefix.split('.').collect();
         if parts.len() >= 2 {
-            let host_bucket = parts[0].to_string();
+            let host_bucket = parts[..parts.len() - 1].join(".");
             if let Some(path_bucket) = bucket_hint.as_ref() {
                 if path_bucket != &host_bucket {
                     return Err(format!(
@@ -1162,5 +1161,18 @@ mod tests {
             "a later lookup that rebinds to metadata must be checked again"
         );
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn digitalocean_spaces_normalization_preserves_dotted_buckets_and_region_suffix() {
+        let (endpoint, bucket) =
+            normalize_endpoint("https://my.dotted.space.nyc3.digitaloceanspaces.com")
+                .expect("valid DO Spaces virtual host");
+        assert_eq!(endpoint, "https://nyc3.digitaloceanspaces.com");
+        assert_eq!(bucket.as_deref(), Some("my.dotted.space"));
+        assert_eq!(
+            infer_region_from_host("my.dotted.space.sfo3.digitaloceanspaces.com"),
+            Some("sfo3".to_string())
+        );
     }
 }

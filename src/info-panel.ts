@@ -412,13 +412,19 @@ function sftpNotesHtml(notes: string[]): string {
     .join("");
 }
 
+/** Formats an SFTP mtime (seconds since Unix epoch), refusing out-of-range dates. */
+export function mtimeToIso(mtime: number | null): string {
+  if (mtime === null || !Number.isFinite(mtime)) return "—";
+  const ms = mtime * 1000;
+  // JS Date accepts ±8.64e15 ms from the epoch; anything outside throws RangeError.
+  if (!Number.isFinite(ms) || Math.abs(ms) > 8.64e15) return "—";
+  return formatDate(new Date(ms).toISOString());
+}
+
 function sftpDetailsHtml(stat: SftpEntry, path: string): string {
   const sizeText =
     stat.kind === "dir" || stat.size === null ? "—" : formatSize(stat.size);
-  const modifiedText =
-    stat.mtime === null
-      ? "—"
-      : formatDate(new Date(stat.mtime * 1000).toISOString());
+  const modifiedText = mtimeToIso(stat.mtime);
   const notes = [
     stat.kind === "symlink"
       ? "Symbolic link. Links are shown but not followed."

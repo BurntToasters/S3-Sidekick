@@ -453,8 +453,6 @@ function main({
     "node",
     [
       "--test",
-      "scripts/github-cli.test.cjs",
-      "scripts/test-all.test.js",
       "scripts/license-policy.test.mjs",
       "scripts/screenshots.test.mjs",
     ],

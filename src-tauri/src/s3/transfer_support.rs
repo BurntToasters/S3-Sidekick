@@ -395,13 +395,6 @@ pub(super) async fn sha256_opened_file(
     Ok(hasher.finalize().to_vec())
 }
 
-pub(super) async fn sha256_file(path: &Path, cancel: &CancelToken) -> Result<Vec<u8>, String> {
-    let mut file = tokio::fs::File::open(path)
-        .await
-        .map_err(|e| format!("Failed to open file for checksum: {}", e))?;
-    sha256_opened_file(&mut file, cancel).await
-}
-
 pub(super) fn expected_checksum_from_head(
     head: &aws_sdk_s3::operation::head_object::HeadObjectOutput,
 ) -> Option<ExpectedChecksum> {
@@ -450,11 +443,7 @@ pub(super) async fn expected_download_checksum(
         .filter(|value| !value.is_empty())
     {
         request = request.if_match(etag);
-    } else if let Some(version_id) = initial_head
-        .version_id()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
+    } else if let Some(version_id) = immutable_version_id(initial_head.version_id()) {
         // Version-pinned provider without an ETag (M6): read the checksum for
         // the same immutable generation instead of an unpinned current object.
         request = request.version_id(version_id);
@@ -485,15 +474,13 @@ pub(super) async fn expected_download_checksum(
     })
 }
 
-pub(super) async fn verify_file_checksum(
-    path: &Path,
+pub(super) fn verify_sha256_digest(
+    digest: &[u8],
     expected: &ExpectedChecksum,
-    cancel: &CancelToken,
 ) -> Result<(), String> {
-    let digest = sha256_file(path, cancel).await?;
     match expected {
         ExpectedChecksum::Hex(hex) => {
-            let actual = digest_to_hex(&digest);
+            let actual = digest_to_hex(digest);
             if actual != *hex {
                 return Err(encode_transfer_error(
                     "checksum_mismatch",
@@ -508,7 +495,7 @@ pub(super) async fn verify_file_checksum(
             Ok(())
         }
         ExpectedChecksum::Base64(b64) => {
-            let actual = digest_to_base64(&digest);
+            let actual = digest_to_base64(digest);
             if actual != *b64 {
                 return Err(encode_transfer_error(
                     "checksum_mismatch",

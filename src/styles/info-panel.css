@@ -33,7 +33,7 @@
 
 .info-tab--active {
   color: var(--accent-fg);
-  border-bottom-color: var(--accent);
+  border-bottom-color: var(--accent-fg);
 }
 
 /* Paths and ETags wrap at slashes and long tokens instead of breaking mid-word.

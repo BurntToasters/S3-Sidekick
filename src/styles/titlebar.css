@@ -50,7 +50,9 @@ body.titlebar-custom .header__actions {
 }
 
 body.titlebar-custom .header__actions .btn,
-body.titlebar-custom .titlebar-win-controls {
+body.titlebar-custom .titlebar-win-controls,
+body.titlebar-custom .conn-switcher,
+body.titlebar-custom .conn-switcher__menu {
   -webkit-app-region: no-drag;
 }
 

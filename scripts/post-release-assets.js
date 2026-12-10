@@ -17,11 +17,7 @@ const BUILD_ONLY_DIRECTORIES = [
   "msi",
   "nsis",
 ];
-const BUILD_ONLY_FILES = [
-  "builder-debug.yml",
-  "builder-effective-config.yaml",
-  ".build-session.json",
-];
+const BUILD_ONLY_FILES = ["builder-debug.yml", "builder-effective-config.yaml"];
 const CLI_FLAG = "--finalize-release-assets";
 
 function removePath(targetPath) {

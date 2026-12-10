@@ -459,7 +459,10 @@ export function syncSelectionBar(): void {
   // Delete follows the selection even while the bar is hidden: a run that
   // ends with an empty selection must not leave Delete disabled behind it.
   syncDeleteButton(context);
-  if (!actions || actions.hidden || context.total === 0) return;
+  if (!actions || actions.hidden || context.total === 0) {
+    clearBarDisabledReasons(context);
+    return;
+  }
 
   for (const [id, buttonId] of Object.entries(BAR_BUTTON_BY_ACTION)) {
     const entry = getObjectAction(id);
@@ -574,6 +577,27 @@ function setBarDisabledReason(
   }
 }
 
+/** Restore bar buttons when selection clears so stale lossy reasons never linger. */
+function clearBarDisabledReasons(context: ObjectActionContext): void {
+  const copyUrls = document.getElementById(
+    "batch-copy-urls",
+  ) as HTMLButtonElement | null;
+  if (
+    copyUrls &&
+    !isSftpContext(context) &&
+    copyUrls.dataset.sftpHidden === "true"
+  ) {
+    copyUrls.hidden = false;
+    delete copyUrls.dataset.sftpHidden;
+  }
+  for (const buttonId of Object.values(BAR_BUTTON_BY_ACTION)) {
+    const button = document.getElementById(
+      buttonId,
+    ) as HTMLButtonElement | null;
+    if (button) setBarDisabledReason(button, null);
+  }
+}
+
 /** SFTP has no server-side copy, so the bar drops Copy URLs; reasons come from the registry. */
 function syncSftpBarState(context: ObjectActionContext): void {
   const sftp = isSftpContext(context);
@@ -622,10 +646,17 @@ function formatExpiration(seconds: number): string {
   return withUnit(Math.round(seconds / 86400), "day");
 }
 
+let activeShareLinkClose: (() => void) | null = null;
+
+export function closeShareLinkModal(): void {
+  activeShareLinkClose?.();
+}
+
 function closeShareLinkDialog(
   overlay: HTMLElement,
   opener: HTMLElement | null,
 ): void {
+  activeShareLinkClose = null;
   overlay.remove();
   syncModalLayerState();
   if (opener && document.contains(opener)) opener.focus();
@@ -713,6 +744,7 @@ export function openShareLinkDialog(): void {
     document.removeEventListener(CONNECTION_RESET_EVENT, handleConnectionReset);
     closeShareLinkDialog(overlay, opener);
   };
+  activeShareLinkClose = close;
   function handleConnectionReset(): void {
     close();
   }

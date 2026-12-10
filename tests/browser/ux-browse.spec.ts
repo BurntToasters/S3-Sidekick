@@ -513,6 +513,28 @@ test.describe("browse table, keyboard and location bar", () => {
       "layout-test-bucket",
     );
   });
+
+  test("virtualized bucket list scrolls past bucket 103 to the final bucket", async ({
+    page,
+  }) => {
+    const buckets = Array.from({ length: 400 }, (_, i) => ({
+      name: `bucket-${String(i).padStart(3, "0")}`,
+    }));
+    await openMockListing(page, { buckets, objectCount: 0 });
+
+    const sidebarScroll = page.locator("#bucket-list").locator("..");
+    await sidebarScroll.evaluate((el) => {
+      el.scrollTop = el.scrollHeight;
+      el.dispatchEvent(new Event("scroll"));
+    });
+
+    const tail = page.locator('[data-bucket="bucket-399"]');
+    await expect(tail).toBeVisible();
+    await tail.click();
+    await expect(page.locator("#location-omnibar-browse")).toContainText(
+      "bucket-399",
+    );
+  });
 });
 
 /**

@@ -228,7 +228,7 @@ export function handleBucketContextMenu(e: MouseEvent): void {
       { label: labels.openAction, action: "open-bucket" },
       { label: labels.copyNameAction, action: "copy-bucket-name" },
     ];
-    if (isAwsEndpoint(state.endpoint)) {
+    if (sessionProtocol(state) !== "sftp" && isAwsEndpoint(state.endpoint)) {
       menuItems.push({ label: "Copy bucket ARN", action: "copy-bucket-arn" });
     }
     menuItems.push({ separator: true });

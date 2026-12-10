@@ -1293,4 +1293,96 @@ describe("copy/move over SFTP", () => {
     expect(state.selectedKeys.has("home/demo/other.txt")).toBe(true);
     expect(document.getElementById("status")?.textContent).toBe("Connected.");
   });
+
+  it("allows cross-bucket copy to the same destination key and scopes S3 recents by connectionIdentity", async () => {
+    localStorage.setItem(
+      "s3-sidekick.recent-copy-move-destinations.v1",
+      JSON.stringify([
+        {
+          protocol: "s3",
+          bucket: "other-acct-bucket",
+          path: "secret/",
+          connectionIdentity: "ident-other",
+        },
+        {
+          protocol: "s3",
+          bucket: "bucket-b",
+          path: "shared/",
+          connectionIdentity: "ident-1",
+        },
+      ]),
+    );
+    const { state } = await import("../state.ts");
+    state.protocol = "s3";
+    state.connectionId = "conn-1";
+    state.connectionIdentity = "ident-1";
+    state.currentBucket = "bucket-a";
+    state.currentPrefix = "docs/";
+    state.buckets = [
+      { name: "bucket-a", creation_date: "" },
+      { name: "bucket-b", creation_date: "" },
+    ];
+    state.selectedKeys.clear();
+    state.selectedKeys.add("docs/file.txt");
+
+    const { openCopyMoveDialog } = await import("../app-copy-move.ts");
+    openCopyMoveDialog();
+
+    const recents = Array.from(
+      document.querySelectorAll<HTMLButtonElement>(".copy-move-recent-item"),
+    ).map((b) => b.textContent);
+    expect(recents).toEqual(["bucket-b/shared/"]);
+
+    const bucketSelect = document.getElementById(
+      "copy-move-bucket",
+    ) as HTMLSelectElement;
+    bucketSelect.value = "bucket-b";
+    bucketSelect.dispatchEvent(new Event("change"));
+    (document.getElementById("copy-move-path") as HTMLInputElement).value =
+      "docs/file.txt";
+    (
+      document.getElementById("copy-move-copy-btn") as HTMLButtonElement
+    ).click();
+
+    await vi.waitFor(() => {
+      expect(mockEnqueueCopyMoveEntries).toHaveBeenCalledWith(
+        [
+          expect.objectContaining({
+            sourceBucket: "bucket-a",
+            sourceKey: "docs/file.txt",
+            destinationBucket: "bucket-b",
+            destinationKey: "docs/file.txt",
+          }),
+        ],
+        expect.anything(),
+      );
+    });
+  });
+
+  it("preserves root '/' when clicking an SFTP root recent destination", async () => {
+    localStorage.setItem(
+      "s3-sidekick.recent-copy-move-destinations.v1",
+      JSON.stringify([
+        { protocol: "sftp", bucket: "files.example.test", path: "" },
+      ]),
+    );
+    const { state } = await import("../state.ts");
+    state.protocol = "sftp";
+    state.endpoint = "sftp://files.example.test:22";
+    state.currentBucket = "files.example.test";
+    state.currentPrefix = "home/demo/";
+    state.selectedKeys.clear();
+    state.selectedKeys.add("home/demo/report.txt");
+
+    const { openCopyMoveDialog } = await import("../app-copy-move.ts");
+    openCopyMoveDialog();
+    const recentBtn = document.querySelector(
+      ".copy-move-recent-item",
+    ) as HTMLButtonElement;
+    expect(recentBtn.textContent).toBe("files.example.test/");
+    recentBtn.click();
+    expect(
+      (document.getElementById("copy-move-path") as HTMLInputElement).value,
+    ).toBe("/");
+  });
 });

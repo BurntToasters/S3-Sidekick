@@ -66,7 +66,7 @@ pub(crate) const UNSUPPORTED_KEY_FORMAT_MESSAGE: &str =
 /// key, which hides it) and whether the key is encrypted. Refuses PuTTY files,
 /// RSA keys, and anything that is not an OpenSSH or PKCS#8 private key.
 pub(crate) fn inspect_private_key(text: &str) -> Result<(String, bool), String> {
-    let text = text.trim_start_matches('\u{feff}');
+    let text = strip_byte_order_mark(text);
     if text.trim_start().starts_with("PuTTY-User-Key-File-") {
         return Err(PPK_MESSAGE.to_string());
     }
@@ -124,7 +124,7 @@ pub(crate) fn read_private_key_file(path: &Path) -> Result<SshPrivateKeyInfo, St
         .unwrap_or_default();
     let before = std::fs::symlink_metadata(path)
         .map_err(|_| "The selected key file could not be read.".to_string())?;
-    if before.file_type().is_symlink() {
+    if metadata_is_link_or_reparse(&before) {
         return Err("The selected key is a symbolic link. Select the key file itself.".to_string());
     }
     if !before.is_file() {
@@ -193,8 +193,8 @@ pub(crate) async fn pick_ssh_private_key(
 ) -> Result<Option<SshPrivateKeyInfo>, String> {
     use tauri::Manager;
     use tauri_plugin_dialog::DialogExt;
-    let start_dir = ssh_key_start_dir(app.path().home_dir().ok());
     let picked = security::run_blocking(move || {
+        let start_dir = ssh_key_start_dir(app.path().home_dir().ok());
         let mut dialog = app.dialog().file().set_title("Select SSH private key");
         if let Some(directory) = start_dir {
             dialog = dialog.set_directory(directory);
@@ -222,7 +222,7 @@ fn is_supported_algorithm(algorithm: &str) -> bool {
 }
 
 /// The PEM body between the BEGIN and END lines of `label`, base64-decoded.
-fn pem_body(text: &str, label: &str) -> Result<Vec<u8>, String> {
+fn pem_body(text: &str, label: &str) -> Result<Zeroizing<Vec<u8>>, String> {
     let begin = format!("-----BEGIN {}-----", label);
     let end = format!("-----END {}-----", label);
     let start = text
@@ -233,15 +233,17 @@ fn pem_body(text: &str, label: &str) -> Result<Vec<u8>, String> {
     let stop = rest
         .find(&end)
         .ok_or_else(|| DAMAGED_KEY_MESSAGE.to_string())?;
-    let body: String = rest
-        .get(..stop)
-        .unwrap_or_default()
-        .lines()
-        .map(str::trim)
-        // Headers such as `Proc-Type:` are not base64.
-        .filter(|line| !line.is_empty() && !line.contains(':'))
-        .collect();
+    let body = Zeroizing::new(
+        rest.get(..stop)
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            // Headers such as `Proc-Type:` are not base64.
+            .filter(|line| !line.is_empty() && !line.contains(':'))
+            .collect::<String>(),
+    );
     B64.decode(body.as_bytes())
+        .map(Zeroizing::new)
         .map_err(|_| DAMAGED_KEY_MESSAGE.to_string())
 }
 
@@ -320,6 +322,7 @@ fn inspect_pkcs8(text: &str) -> Result<(String, bool), String> {
     if algorithm == "ssh-rsa" {
         return Err(RSA_KEY_MESSAGE.to_string());
     }
+    russh::keys::decode_secret_key(text, None).map_err(|_| DAMAGED_KEY_MESSAGE.to_string())?;
     Ok((algorithm.to_string(), false))
 }
 
@@ -780,5 +783,22 @@ LteiRWwXABXTzJM8n+MBzAv/TNXUAokXAA==
             .expect("reading a FIFO must not block");
         assert!(refused);
         std::fs::remove_dir_all(&dir).expect("remove scratch dir");
+    }
+
+    #[test]
+    fn truncated_pkcs8_with_valid_header_is_refused() {
+        // SEQUENCE { INTEGER 0, SEQUENCE { OID Ed25519 }, short OCTET STRING "bad" }
+        let der: &[u8] = &[
+            0x30, 0x0f, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x03,
+            0x01, 0x01, 0xff,
+        ];
+        let damaged_pkcs8 = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+            B64.encode(der)
+        );
+        assert_eq!(
+            inspect_private_key(&damaged_pkcs8),
+            Err(DAMAGED_KEY_MESSAGE.to_string())
+        );
     }
 }

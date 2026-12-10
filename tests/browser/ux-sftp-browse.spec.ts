@@ -1188,4 +1188,32 @@ test.describe("SFTP saved connection editor layout", () => {
     expect(fits).toBe(true);
     await expect(page.locator("#bookmark-edit-reset-hostkey")).toBeVisible();
   });
+
+  test("SFTP sidebar context menu omits Copy bucket ARN on an AWS host (H16)", async ({
+    page,
+  }) => {
+    const awsHost = "sftp.us-east-1.amazonaws.com";
+    await installLayoutTauriMock(page, {
+      sftp: { hostKey: "unknown", homePath: HOME, files: seedFiles() },
+    });
+    await page.goto("/");
+    await page.getByRole("radio", { name: "SFTP", exact: true }).check();
+    await page.locator("#conn-sftp-host").fill(awsHost);
+    await page.locator("#conn-sftp-username").fill("demo");
+    await page.locator("#conn-sftp-password").fill(PASSWORD);
+    await page.locator("#connect-btn").click();
+    await page.getByRole("button", { name: "Trust and connect" }).click();
+    await expect(fileRow(page, "notes.txt")).toBeVisible();
+
+    const sidebarItem = page.locator("#bucket-list .list__item-btn").first();
+    await expect(sidebarItem).toBeVisible();
+    await sidebarItem.click({ button: "right" });
+
+    const menu = page.locator(".context-menu");
+    await expect(menu).toBeVisible();
+    await expect(menu).toContainText("Copy host name");
+    await expect(
+      menu.locator('[role="menuitem"]', { hasText: "Copy bucket ARN" }),
+    ).toHaveCount(0);
+  });
 });

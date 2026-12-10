@@ -3,7 +3,7 @@
     "chromium",
     "webkit"
   ],
-  "testCount": 1080,
+  "testCount": 1090,
   "specs": {
     "a01-lock-security.spec.ts": 6,
     "first-run.spec.ts": 4,
@@ -14,7 +14,7 @@
     "unguarded-write.spec.ts": 2,
     "ux-async-errors.spec.ts": 4,
     "ux-browse-keyboard.spec.ts": 32,
-    "ux-browse.spec.ts": 54,
+    "ux-browse.spec.ts": 56,
     "ux-connection.spec.ts": 102,
     "ux-custom-titlebar.spec.ts": 8,
     "ux-deferred-location.spec.ts": 14,
@@ -35,16 +35,16 @@
     "ux-security-panel.spec.ts": 14,
     "ux-selection-safety.spec.ts": 8,
     "ux-settings-p3a.spec.ts": 32,
-    "ux-settings.spec.ts": 46,
-    "ux-setup-wizard.spec.ts": 12,
-    "ux-sftp-browse.spec.ts": 62,
+    "ux-settings.spec.ts": 48,
+    "ux-setup-wizard.spec.ts": 14,
+    "ux-sftp-browse.spec.ts": 64,
     "ux-sftp-connect.spec.ts": 52,
     "ux-sftp-delete-cancel.spec.ts": 8,
     "ux-sftp-transfers.spec.ts": 36,
     "ux-theme-tokens.spec.ts": 56,
-    "ux-toolbar-actions.spec.ts": 16,
+    "ux-toolbar-actions.spec.ts": 18,
     "ux-transfer-engine.spec.ts": 16,
     "ux-visual-tour.spec.ts": 112
   },
-  "titlesSha256": "2ecd047da8ea401661d37000b3ec1bfde3481f19f15e8219e8569e3977da296e"
+  "titlesSha256": "50fd6e9ba9739ea1aa956feb61c9b9d6968adc2eb39af0bbb0cd6bc4ec652b44"
 }

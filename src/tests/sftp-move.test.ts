@@ -283,4 +283,10 @@ describe("planSftpMove edge cases", () => {
       /not a valid remote path/,
     );
   });
+
+  it("refuses a source whose ancestor folder contains U+FFFD", () => {
+    expect(
+      planSftpMove(["/home/bad\uFFFD/a.txt"], "/home/archive").refusal,
+    ).toBe(SFTP_LOSSY_REASON);
+  });
 });

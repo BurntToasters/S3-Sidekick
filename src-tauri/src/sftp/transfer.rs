@@ -36,6 +36,7 @@
 //! - A checkpoint records bytes that are not on disk. The scratch is fsynced before a checkpoint
 //!   records its length.
 
+use std::future::Future;
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -48,11 +49,11 @@ use tauri::Emitter;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use super::fs::{
-    already_exists, call, free_backup_path, is_dir, is_symlink, kind_of, leftover_backup_warning,
-    settle, validated_path, CallError, LEASE_NAMESPACE, MAX_NAME_BYTES,
+    already_exists, best_effort_remove_file, call, free_backup_path, is_dir, is_symlink, kind_of,
+    leftover_backup_warning, settle, validated_path, CallError, LEASE_NAMESPACE, MAX_NAME_BYTES,
 };
 use super::path::{join_remote, split_parent};
-use super::session::{map_sftp_error, require_session, RegisteredSftp, SftpHandle};
+use super::session::{map_sftp_error, require_session, RegisteredSftp, SftpFailure, SftpHandle};
 use super::types::{SftpEntryKind, SftpUploadOutcome};
 use crate::s3::{
     acquire_transfer_storage_cancellable, cancelled_error, clamp_bandwidth_limit_bps,
@@ -68,6 +69,7 @@ const PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(100);
 const CHECKPOINT_STEP_BYTES: u64 = 16 * 1024 * 1024;
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(3);
 const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const BEST_EFFORT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 const TEMP_NONCE_ATTEMPTS: usize = 8;
 /// Mode of the temp file while it holds the bytes of an overwrite, so the new content is never
 /// readable by more users than the file it replaces.
@@ -319,14 +321,23 @@ pub(crate) async fn sftp_download_inner<R: tauri::Runtime>(
     }
     // The destination is a file the user picked, or one backend-validated name inside a folder
     // they picked. The webview never supplies an absolute path.
-    let destination =
-        crate::resolve_download_destination(&destination_token, destination_name.as_deref())?;
-    if overwrite {
-        crate::validate_destination_path_allow_overwrite_parsed(&destination)?;
-    } else {
-        crate::validate_destination_path_parsed(&destination)?;
-    }
-    crate::validate_user_write_target(&app, &destination)?;
+    let destination = {
+        let app = app.clone();
+        crate::security::run_blocking(move || {
+            let destination = crate::resolve_download_destination(
+                &destination_token,
+                destination_name.as_deref(),
+            )?;
+            if overwrite {
+                crate::validate_destination_path_allow_overwrite_parsed(&destination)?;
+            } else {
+                crate::validate_destination_path_parsed(&destination)?;
+            }
+            crate::validate_user_write_target(&app, &destination)?;
+            Ok(destination)
+        })
+        .await?
+    };
     // Derived here, never accepted from the caller: see `download_object`.
     let temp = crate::download_temp_path(&destination);
     if temp == destination {
@@ -725,7 +736,7 @@ async fn create_temp(
 /// Remove a temp file after a failed transfer. Best effort: a dead transport cannot be told, and
 /// the name is hidden and unique.
 async fn discard_temp(handle: &SftpHandle, temp: &str) {
-    let _ = handle.sftp.remove_file(temp.to_string()).await;
+    let _ = best_effort_remove_file(handle, temp).await;
 }
 
 /// The progress payload. Its shape matches the S3 events, so the webview reads one form for both
@@ -900,12 +911,8 @@ async fn commit_create_only(
             Ok(true) => {
                 // The target now holds the complete bytes; the temp name is a second link to them.
                 // A failed removal leaves that second name, so the user is told where it is.
-                let warning = handle
-                    .sftp
-                    .remove_file(temp.to_string())
-                    .await
-                    .err()
-                    .map(|_| leftover_temp_warning(path, temp));
+                let warning = (!best_effort_remove_file(handle, temp).await)
+                    .then(|| leftover_temp_warning(path, temp));
                 return Ok(warning);
             }
             Ok(false) => {}
@@ -939,13 +946,26 @@ async fn commit_create_only(
         Err(CallError::NotFound) => {}
         Err(err) => return Err(err.into_message(path)),
     }
-    settle(
+    if let Err(err) = settle(
         handle,
         context,
         handle.sftp.rename(temp.to_string(), path.to_string()),
     )
     .await
-    .map_err(|err| rename_message(err, path))?;
+    {
+        if !handle.is_lost()
+            && settle(
+                handle,
+                context,
+                handle.sftp.symlink_metadata(path.to_string()),
+            )
+            .await
+            .is_ok()
+        {
+            return Err(already_exists(path));
+        }
+        return Err(rename_message(err, path));
+    }
     Ok(None)
 }
 
@@ -965,6 +985,8 @@ async fn commit_overwrite(
     context: &str,
     path: &str,
     temp: &str,
+    expected_mode: ExpectedTargetMode,
+    allow_mode_change: bool,
 ) -> Result<Option<String>, String> {
     let existing = match settle(
         handle,
@@ -988,6 +1010,7 @@ async fn commit_overwrite(
         return Ok(None);
     };
     replaceable(&target, path)?;
+    verify_expected_target_mode(path, expected_mode, target.permissions, allow_mode_change)?;
     let backup = free_backup_path(handle, token, context, path).await?;
     settle(
         handle,
@@ -1006,12 +1029,8 @@ async fn commit_overwrite(
         Ok(()) => {
             // The new target is in place, so a failed removal leaves only the hidden backup. It
             // still holds the replaced content, so the user is told.
-            let warning = handle
-                .sftp
-                .remove_file(backup.clone())
-                .await
-                .err()
-                .map(|_| leftover_backup_warning(path, &backup));
+            let warning = (!best_effort_remove_file(handle, &backup).await)
+                .then(|| leftover_backup_warning(path, &backup));
             Ok(warning)
         }
         Err(err) => {
@@ -1052,39 +1071,98 @@ fn mode_copy_refused(path: &str, detail: &str) -> String {
 /// A refused copy fails the upload unless `allow_mode_change` is set. The opt-in commits the new
 /// bytes with the temp's private mode, because the target's bits could not be copied. A lost
 /// session still fails, since the commit cannot be trusted over a dead transport.
+async fn race_io_or_sftp<T, E: SftpFailure>(
+    handle: &SftpHandle,
+    token: &CancelToken,
+    context: &str,
+    future: impl Future<Output = Result<T, E>>,
+) -> Result<T, String> {
+    tokio::select! {
+        biased;
+        _ = token.cancelled() => Err(cancelled_error()),
+        outcome = future => outcome.map_err(|err| map_sftp_error(handle, context, err)),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExpectedTargetMode {
+    Missing,
+    Mode(Option<u32>),
+    AllowedToChange,
+}
+
+fn verify_expected_target_mode(
+    path: &str,
+    expected_mode: ExpectedTargetMode,
+    current_permissions: Option<u32>,
+    allow_mode_change: bool,
+) -> Result<(), String> {
+    if allow_mode_change {
+        return Ok(());
+    }
+    match expected_mode {
+        ExpectedTargetMode::AllowedToChange => Ok(()),
+        ExpectedTargetMode::Missing => Err(mode_copy_refused(
+            path,
+            "a file appeared at the destination during upload",
+        )),
+        ExpectedTargetMode::Mode(expected) => {
+            let current = current_permissions.map(|mode| mode & KEPT_MODE_BITS);
+            if current != expected {
+                return Err(mode_copy_refused(
+                    path,
+                    "the destination permissions changed during upload",
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Copy the existing target's permissions onto the open temp file before commit.
+///
+/// A refused copy fails the upload unless `allow_mode_change` is set. Returns
+/// the observed target state so `commit_overwrite` can confirm permissions did
+/// not drift (or appear on a previously missing target) unless the user opted
+/// into replacing without keeping permissions.
 async fn keep_target_mode(
     handle: &SftpHandle,
+    token: &CancelToken,
     context: &str,
     path: &str,
     remote: &RemoteFile,
     allow_mode_change: bool,
-) -> Result<(), String> {
-    let target = match settle(
+) -> Result<ExpectedTargetMode, String> {
+    let target = match call(
         handle,
+        token,
         context,
         handle.sftp.symlink_metadata(path.to_string()),
     )
     .await
     {
         Ok(attrs) => attrs,
-        Err(CallError::NotFound) => return Ok(()),
+        Err(CallError::NotFound) => return Ok(ExpectedTargetMode::Missing),
         Err(err) => return Err(err.into_message(path)),
     };
     replaceable(&target, path)?;
     let Some(mode) = target.permissions.map(|mode| mode & KEPT_MODE_BITS) else {
-        return Ok(());
+        return Ok(ExpectedTargetMode::Mode(None));
     };
-    let Err(err) = remote
-        .set_metadata(FileAttributes {
+    let outcome = tokio::select! {
+        biased;
+        _ = token.cancelled() => return Err(cancelled_error()),
+        outcome = remote.set_metadata(FileAttributes {
             permissions: Some(mode),
             ..FileAttributes::empty()
-        })
-        .await
-    else {
-        return Ok(());
+        }) => outcome,
+    };
+    let Err(err) = outcome else {
+        return Ok(ExpectedTargetMode::Mode(Some(mode)));
     };
     let message = map_sftp_error(handle, context, err);
-    mode_copy_outcome(path, message, handle.is_lost(), allow_mode_change)
+    mode_copy_outcome(path, message, handle.is_lost(), allow_mode_change)?;
+    Ok(ExpectedTargetMode::AllowedToChange)
 }
 
 /// Outcome of a permission copy the server refused. A lost session keeps the lost-connection
@@ -1105,8 +1183,9 @@ fn mode_copy_outcome(
     Ok(())
 }
 
-/// Make the temp file durable, check its size, and publish it. Any error here leaves the target
-/// as it was; the caller removes the temp.
+/// Make the temp file durable, check its size, and publish it. Pre-commit steps race `token`
+/// so a cancel cleans up the temp and never publishes; once commit begins, `settle` runs without
+/// cancelling.
 async fn finish_upload(
     handle: &SftpHandle,
     token: &CancelToken,
@@ -1121,23 +1200,17 @@ async fn finish_upload(
     if token.is_cancelled() {
         return Err(cancelled_error());
     }
-    remote
-        .flush()
-        .await
-        .map_err(|err| map_sftp_error(handle, context, err))?;
-    if overwrite {
-        keep_target_mode(handle, context, path, &remote, allow_mode_change).await?;
-    }
-    remote
-        .sync_all()
-        .await
-        .map_err(|err| map_sftp_error(handle, context, err))?;
-    remote
-        .close()
-        .await
-        .map_err(|err| map_sftp_error(handle, context, err))?;
-    let attrs = settle(
+    race_io_or_sftp(handle, token, context, remote.flush()).await?;
+    race_io_or_sftp(handle, token, context, remote.sync_all()).await?;
+    let expected_mode = if overwrite {
+        keep_target_mode(handle, token, context, path, &remote, allow_mode_change).await?
+    } else {
+        ExpectedTargetMode::AllowedToChange
+    };
+    race_io_or_sftp(handle, token, context, remote.close()).await?;
+    let attrs = call(
         handle,
+        token,
         context,
         handle.sftp.symlink_metadata(temp.to_string()),
     )
@@ -1151,7 +1224,16 @@ async fn finish_upload(
         ));
     }
     if overwrite {
-        commit_overwrite(handle, token, context, path, temp).await
+        commit_overwrite(
+            handle,
+            token,
+            context,
+            path,
+            temp,
+            expected_mode,
+            allow_mode_change,
+        )
+        .await
     } else {
         commit_create_only(handle, context, path, temp).await
     }
@@ -1547,7 +1629,7 @@ async fn download_body<R: tauri::Runtime>(
         .await
         .map_err(fail)?;
     // The open handle pins the inode. Its metadata must match the measurement, or the file moved.
-    let opened = settle(handle, context, remote_file.metadata())
+    let opened = call(handle, token, context, remote_file.metadata())
         .await
         .map_err(fail)?;
     if remote_identity_of(&opened, path) != Ok(remote) {
@@ -1622,7 +1704,7 @@ async fn download_body<R: tauri::Runtime>(
 
     // The file must still be the one measured, through the handle and by path. Growth past the
     // measured size shows up here, not in the bytes already read.
-    let after_handle = settle(handle, context, remote_file.metadata())
+    let after_handle = call(handle, token, context, remote_file.metadata())
         .await
         .map_err(fail)?;
     if remote_identity_of(&after_handle, path) != Ok(remote) {
@@ -1634,7 +1716,12 @@ async fn download_body<R: tauri::Runtime>(
     if after_path != remote {
         return Err(Stop::Changed(CHANGED_DURING_DOWNLOAD.to_string()));
     }
-    let _ = remote_file.close().await;
+    if tokio::time::timeout(BEST_EFFORT_CLEANUP_TIMEOUT, remote_file.close())
+        .await
+        .is_err()
+    {
+        handle.shutdown.cancel();
+    }
 
     local
         .flush()
@@ -2163,5 +2250,37 @@ mod tests {
         assert!(!temp_starts_private(true, false, false));
         // A create-only upload replaces nothing, so the server default applies.
         assert!(!temp_starts_private(false, false, true));
+    }
+
+    #[test]
+    fn commit_overwrite_refuses_destination_mode_drift_unless_allowed() {
+        assert!(verify_expected_target_mode(
+            "/home/u/f.txt",
+            ExpectedTargetMode::Mode(Some(0o600)),
+            Some(0o100600),
+            false,
+        )
+        .is_ok());
+        assert!(verify_expected_target_mode(
+            "/home/u/f.txt",
+            ExpectedTargetMode::Mode(Some(0o644)),
+            Some(0o100600),
+            false,
+        )
+        .is_err());
+        assert!(verify_expected_target_mode(
+            "/home/u/f.txt",
+            ExpectedTargetMode::Missing,
+            Some(0o100600),
+            false,
+        )
+        .is_err());
+        assert!(verify_expected_target_mode(
+            "/home/u/f.txt",
+            ExpectedTargetMode::Missing,
+            Some(0o100600),
+            true,
+        )
+        .is_ok());
     }
 }

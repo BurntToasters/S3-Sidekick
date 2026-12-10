@@ -41,7 +41,9 @@ Run `npm run test:e2e:cargo-security` to resolve all target dependencies with `-
 
 Three RustSec advisories reached the 0.13.0 graph: RUSTSEC-2026-0620 in `curve25519-dalek` 5.0.0 (the Ed25519 code under `russh`), RUSTSEC-2026-0592 in `url` 2.5.8 (S3 SDK and updater), and RUSTSEC-2026-0594 in `cookie` 0.18.2 (Tauri). The lockfile selects `curve25519-dalek` 5.1.0, `url` 2.5.9 with `form_urlencoded` 1.2.3, and `cookie` 0.18.3, each published more than 72 hours before selection.
 
-These four crates were moved with a targeted `cargo update -p`, not the full `npm run u`. By 2026-12-02 the `pin-project-lite` maintainer had yanked every release from 0.2.11 to 0.2.18 (macro parsing that accepted unsound input) and published 0.2.19 that day. A full re-resolve then has no usable `pin-project-lite` inside the age window, so `cargo-safe-update.mjs` stops. The lock keeps the yanked 0.2.17, which still builds; `cargo audit` reports a yanked crate as a warning, not a vulnerability. Run the full `npm run u` again once 0.2.19 is older than 72 hours, which moves `pin-project-lite` and the rest of the crate graph through the normal filter.
+These four crates were moved with a targeted `cargo update -p`, not the full `npm run u`. By 2026-12-02 the `pin-project-lite` maintainer had yanked every release from 0.2.11 to 0.2.18 (macro parsing that accepted unsound input) and published 0.2.19 that day. Once 0.2.19 cleared the 72-hour quarantine, `cargo-safe-update.mjs` resolved `pin-project-lite` to 0.2.19 alongside `rustls` 0.23.48.
+
+Following the 2026-12-06 advisories on `serde_json` (`RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`, `RUSTSEC-2026-0659`) and the yanking of `serde` 1.0.229, `src-tauri/Cargo.toml` moved `serde` to `=1.0.230` and `serde_json` to `=1.0.157` using one-shot `--allow-young` overrides (`serde@1.0.230`, `serde_core@1.0.230`, `serde_derive@1.0.230`, `serde_json@1.0.157`).
 
 The npm side went through `npm run u` and moved `cross-spawn` to 7.1.2 and `ws` to 8.23.1 (dev dependencies, critical and high), which had failed `npm audit --audit-level=high` in CI.
 

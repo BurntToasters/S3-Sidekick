@@ -2528,4 +2528,52 @@ describe("settings search reaches the SFTP security notes (L-23)", () => {
       expect(text, `query "${query}"`).toContain("sftp");
     }
   });
+
+  it("excludes hidden updater-unsupported and hidden security blocks from search results (H14)", async () => {
+    document.body.innerHTML = `
+      <div id="settings-overlay" class="modal-overlay active">
+        <div class="settings-tabs">
+          <button class="settings-tab" data-settings-tab="about">About</button>
+          <button class="settings-tab" data-settings-tab="security">Security</button>
+          <button class="settings-tab" data-settings-tab="transfers">Transfers</button>
+        </div>
+        <div class="settings-panel" data-settings-panel="about">
+          <div id="updater-unsupported" style="display: none">
+            <div class="setting-item">
+              <span class="setting-note">DEB and RPM packages are retired.</span>
+            </div>
+          </div>
+        </div>
+        <div class="settings-panel" data-settings-panel="security" hidden>
+          <section class="settings-group">
+            <h3 class="setting-section">Vault</h3>
+            <div id="security-lock-settings" class="setting-item" hidden>
+              <label for="security-lock-timeout">Auto-lock after inactivity</label>
+            </div>
+          </section>
+        </div>
+        <div class="settings-panel" data-settings-panel="transfers" hidden>
+          <div class="advanced-group" id="transfers-advanced" hidden>
+            <div class="setting-item"><label>Retry attempts</label></div>
+          </div>
+        </div>
+        <div class="settings-panel" data-settings-panel="__search" hidden>
+          <p class="settings-search-empty" hidden>No matching settings</p>
+        </div>
+      </div>`;
+    const settings = await import("../settings.ts");
+
+    settings.updateSettingsSearch("deb");
+    expect(document.querySelectorAll(".settings-search-group")).toHaveLength(0);
+    expect(
+      (document.querySelector(".settings-search-empty") as HTMLElement).hidden,
+    ).toBe(false);
+
+    settings.updateSettingsSearch("auto-lock");
+    expect(document.querySelectorAll(".settings-search-group")).toHaveLength(0);
+
+    // Collapsed advanced disclosures stay searchable.
+    settings.updateSettingsSearch("retry");
+    expect(document.querySelectorAll(".settings-search-group")).toHaveLength(1);
+  });
 });

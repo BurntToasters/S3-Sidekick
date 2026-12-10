@@ -6,10 +6,13 @@ import path from "node:path";
 import test from "node:test";
 import { assertSkipCheckAllowed, parseReleaseArgs } from "./run-release.js";
 import {
+  assertDraftReleaseShape,
   requiredDraftAssetNames,
   requiredDraftInstallerNames,
   requiredDraftManifestNames,
 } from "./verify-release-draft.js";
+import { collectManifestArtifactRefs } from "./validate-updater-live.js";
+import { commandRequiresShell } from "./npm-safe-update.mjs";
 import {
   assertStableReleaseOverridesAllowed,
   isStableReleaseVersion,
@@ -20,7 +23,10 @@ import {
 } from "./release-draft-metadata.cjs";
 import { getCleanTargets } from "./dist-tools.js";
 import { shouldStage } from "./flatpak-bundle.js";
-import { isMirrorableReleaseEntry } from "./post-release-assets.js";
+import {
+  finalizeReleaseAssets,
+  isMirrorableReleaseEntry,
+} from "./post-release-assets.js";
 import { assertNoSignatureSkips } from "./release-signature-gate.cjs";
 import {
   assertLiveAssetsMatchReceipt,
@@ -836,4 +842,113 @@ test("development config cannot use the production updater feed", () => {
   assert.deepEqual(dev.plugins.updater.endpoints, []);
   assert.equal(dev.bundle.createUpdaterArtifacts, false);
   assert.equal(dev.identifier, "run.rosie.dev.s3-sidekick");
+});
+
+test("release:mirror preserves .build-session.json without mirroring it", () => {
+  const tempRoot = fs.mkdtempSync(
+    path.join(os.tmpdir(), "s3sk-mirror-session-"),
+  );
+  const releaseDir = path.join(tempRoot, "release");
+  const mirrorDir = path.join(tempRoot, "mirror");
+  try {
+    fs.mkdirSync(releaseDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(releaseDir, ".build-session.json"),
+      '{"version":"0.13.0"}\n',
+    );
+    fs.writeFileSync(
+      path.join(releaseDir, "builder-debug.yml"),
+      "debug: true\n",
+    );
+    fs.writeFileSync(
+      path.join(releaseDir, "S3-Sidekick-macOS.dmg"),
+      "dmg-bytes",
+    );
+
+    const result = finalizeReleaseAssets({
+      releaseDir,
+      environment: { AFTER_PACK_LOC: mirrorDir },
+      logger: { error: () => {} },
+      version: "0.13.0",
+    });
+
+    assert.equal(result.mirrored, true);
+    assert.equal(
+      fs.existsSync(path.join(releaseDir, ".build-session.json")),
+      true,
+    );
+    assert.equal(
+      fs.existsSync(path.join(releaseDir, "builder-debug.yml")),
+      false,
+    );
+    assert.equal(
+      fs.existsSync(path.join(mirrorDir, ".build-session.json")),
+      false,
+    );
+    assert.equal(
+      fs.existsSync(path.join(mirrorDir, "S3-Sidekick-macOS.dmg")),
+      true,
+    );
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("vi.js avoids shell wrapping for Node and git paths with spaces", () => {
+  assert.equal(
+    commandRequiresShell("C:\\Program Files\\nodejs\\node.exe", "win32"),
+    false,
+  );
+  assert.equal(commandRequiresShell("git", "win32"), false);
+  assert.equal(commandRequiresShell("npm.cmd", "win32"), true);
+  assert.equal(commandRequiresShell("npm.cmd", "darwin"), false);
+  const viSource = fs.readFileSync(
+    path.join(process.cwd(), "scripts", "vi.js"),
+    "utf8",
+  );
+  assert.match(viSource, /commandRequiresShell\(cmd\)/);
+  assert.doesNotMatch(viSource, /shell:\s*process\.platform\s*===\s*"win32"/);
+});
+
+test("draft shape rejects unexpected extra assets and live updater rejects signature conflicts", () => {
+  const required = requiredDraftAssetNames();
+  assert.throws(
+    () =>
+      assertDraftReleaseShape({
+        release: { draft: true, prerelease: false },
+        assetNames: [...required, "S3-Sidekick-Linux-x64.deb"],
+        version: "0.13.0",
+      }),
+    /unexpected assets.*S3-Sidekick-Linux-x64\.deb/,
+  );
+
+  const manifestA = JSON.stringify({
+    version: "0.13.0",
+    platforms: {
+      "darwin-x86_64": {
+        url: "https://github.com/BurntToasters/S3-Sidekick/releases/download/v0.13.0/S3-Sidekick-macOS.app.tar.gz",
+        signature: "sig-one",
+      },
+    },
+  });
+  const manifestB = JSON.stringify({
+    version: "0.13.0",
+    platforms: {
+      "darwin-aarch64": {
+        url: "https://github.com/BurntToasters/S3-Sidekick/releases/download/v0.13.0/S3-Sidekick-macOS.app.tar.gz",
+        signature: "sig-two",
+      },
+    },
+  });
+  assert.throws(
+    () => collectManifestArtifactRefs([manifestA, manifestB]),
+    /conflicting signatures/,
+  );
+});
+
+test("Flatpak staging excludes test-results and report artifacts", () => {
+  const root = process.cwd();
+  for (const name of ["test-results", "playwright-report", "blob-report"]) {
+    assert.equal(shouldStage(path.join(root, name)), false, name);
+  }
 });

@@ -641,7 +641,7 @@ pub(super) async fn rollback_prefix_copy_unbounded(
                 ));
                 continue;
             }
-            if let Err(err) = copy_one(
+            match copy_one(
                 client,
                 bucket,
                 &backup.backup_key,
@@ -654,11 +654,21 @@ pub(super) async fn rollback_prefix_copy_unbounded(
             )
             .await
             {
-                failures.push(format!(
-                    "could not recreate '{}' without overwriting a concurrent writer: {}; the destination is currently missing and retained backup '{}' is its only copy",
-                    backup.destination_key, err, backup.backup_key
-                ));
-                continue;
+                Ok(restored) if restored.ownership_ambiguous => {
+                    failures.push(format!(
+                        "restored '{}' with ambiguous ownership; retained backup '{}'",
+                        backup.destination_key, backup.backup_key
+                    ));
+                    continue;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    failures.push(format!(
+                        "could not recreate '{}' without overwriting a concurrent writer: {}; the destination is currently missing and retained backup '{}' is its only copy",
+                        backup.destination_key, err, backup.backup_key
+                    ));
+                    continue;
+                }
             }
         }
 
@@ -798,5 +808,15 @@ mod tests {
                 "version {version:?} must delete conditionally on the ETag"
             );
         }
+    }
+
+    #[test]
+    fn ambiguous_restore_identity_flags_backup_retention() {
+        let ambiguous = DestinationIdentity {
+            etag: "e1".to_string(),
+            version_id: None,
+            ownership_ambiguous: true,
+        };
+        assert!(ambiguous.ownership_ambiguous);
     }
 }

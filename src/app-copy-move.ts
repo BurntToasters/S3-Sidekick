@@ -57,6 +57,8 @@ interface RecentCopyMoveDestination {
   bucket: string;
   /// Destination location: a prefix, or "" for the bucket root.
   path: string;
+  /// Scopes S3 recents to the account/endpoint identity that saved them.
+  connectionIdentity?: string;
 }
 
 /// The folder a destination path points into. Recents store locations only,
@@ -126,10 +128,21 @@ function readStoredRecentDestinations(): RecentCopyMoveDestination[] {
         String((entry as { path?: unknown }).path ?? ""),
       );
       if (!bucket) continue;
-      const key = `${protocol}\n${bucket}\n${path}`;
+      const rawIdentity = (entry as { connectionIdentity?: unknown })
+        .connectionIdentity;
+      const connectionIdentity =
+        typeof rawIdentity === "string" && rawIdentity.trim().length > 0
+          ? rawIdentity.trim()
+          : undefined;
+      const key = `${protocol}\n${connectionIdentity ?? ""}\n${bucket}\n${path}`;
       if (seen.has(key)) continue;
       seen.add(key);
-      rows.push({ protocol, bucket, path });
+      rows.push({
+        protocol,
+        bucket,
+        path,
+        ...(connectionIdentity ? { connectionIdentity } : {}),
+      });
     }
     return rows;
   } catch {
@@ -137,15 +150,19 @@ function readStoredRecentDestinations(): RecentCopyMoveDestination[] {
   }
 }
 
-/** Recents for one dialog: S3 entries for S3, and only this host's for SFTP. */
+/** Recents for one dialog: current account's S3 entries, or only this SFTP host's. */
 function recentDestinationsFor(
   protocol: RecentProtocol,
   host: string,
+  connectionIdentity = "",
 ): RecentCopyMoveDestination[] {
   return readStoredRecentDestinations()
     .filter((entry) =>
       protocol === "s3"
-        ? entry.protocol === "s3"
+        ? entry.protocol === "s3" &&
+          (!entry.connectionIdentity ||
+            !connectionIdentity ||
+            entry.connectionIdentity === connectionIdentity)
         : entry.protocol === "sftp" && entry.bucket === host,
     )
     .slice(0, RECENT_DESTINATION_LIMIT);
@@ -168,22 +185,27 @@ function rememberCopyMoveDestination(
   protocol: RecentProtocol,
   bucket: string,
   location: string,
+  connectionIdentity?: string,
 ): void {
   const normalizedBucket = bucket.trim();
   const normalizedPath = destinationLocation(location);
+  const trimmedIdentity = connectionIdentity?.trim() ?? "";
+  const normalizedIdentity = trimmedIdentity ? trimmedIdentity : undefined;
   if (!normalizedBucket) return;
   const current = readStoredRecentDestinations().filter(
     (entry) =>
       !(
         entry.protocol === protocol &&
         entry.bucket === normalizedBucket &&
-        entry.path === normalizedPath
+        entry.path === normalizedPath &&
+        (entry.connectionIdentity ?? undefined) === normalizedIdentity
       ),
   );
   current.unshift({
     protocol,
     bucket: normalizedBucket,
     path: normalizedPath,
+    ...(normalizedIdentity ? { connectionIdentity: normalizedIdentity } : {}),
   });
   writeRecentCopyMoveDestinations(current);
 }
@@ -312,8 +334,8 @@ export function openCopyMoveDialog(): void {
   /// Fill the path input from a destination location (a browsed folder or a
   /// recent entry) in the shape the current mode expects.
   function pathForLocation(location: string): string {
-    // An SFTP move names a destination folder; each item keeps its own name.
-    if (sftp) return location;
+    // An SFTP move names a destination folder; keep "/" distinct from empty.
+    if (sftp) return location === "" ? "/" : location;
     if (isSingleFile) return location + basename(fileKeys[0]);
     if (isSingleFolder) return location + singleFolderName + "/";
     return location;
@@ -322,8 +344,8 @@ export function openCopyMoveDialog(): void {
   /// Returns the inline error when the destination would copy an item onto
   /// itself (or a folder into its own subtree), or null when it is allowed.
   function findSelfDestinationError(dstPath: string): string | null {
-    // The SFTP move plan reports the same refusals with the remote paths.
-    if (sftp) return null;
+    // Cross-bucket S3 copy/move to the same key/prefix is valid; only block same-bucket self-targets.
+    if (sftp || bucketSelect.value !== sourceSnap.bucket) return null;
     if (isSingleFile) {
       return dstPath === fileKeys[0] ? SELF_COPY_MESSAGE : null;
     }
@@ -430,7 +452,11 @@ export function openCopyMoveDialog(): void {
 
   function renderRecentDestinations(): void {
     if (!recentWrap || !recentList) return;
-    const recent = recentDestinationsFor(sftp ? "sftp" : "s3", recentHost);
+    const recent = recentDestinationsFor(
+      sftp ? "sftp" : "s3",
+      recentHost,
+      sourceSnap.connectionIdentity,
+    );
     if (recent.length === 0) {
       recentWrap.hidden = true;
       recentList.innerHTML = "";
@@ -469,8 +495,12 @@ export function openCopyMoveDialog(): void {
   renderRecentDestinations();
 
   let loadFolderSeq = 0;
-  const isBrowseStale = (seq: number): boolean =>
-    seq !== loadFolderSeq || dialogGeneration !== copyMoveDialogGeneration;
+  const isBrowseStale = (seq: number, expectedBucket?: string): boolean =>
+    seq !== loadFolderSeq ||
+    dialogGeneration !== copyMoveDialogGeneration ||
+    (!sftp &&
+      expectedBucket !== undefined &&
+      bucketSelect.value !== expectedBucket);
 
   interface FolderPage {
     prefixes: string[];
@@ -546,7 +576,12 @@ export function openCopyMoveDialog(): void {
     }
   }
 
-  function renderLoadMore(prefix: string, token: string, seq: number): void {
+  function renderLoadMore(
+    prefix: string,
+    token: string,
+    seq: number,
+    expectedBucket: string,
+  ): void {
     const more = document.createElement("button");
     more.type = "button";
     more.className = "btn btn--ghost copy-move-browser-more";
@@ -556,12 +591,13 @@ export function openCopyMoveDialog(): void {
       void (async () => {
         try {
           const page = await fetchFolderPage(prefix, token);
-          if (isBrowseStale(seq)) return;
+          if (isBrowseStale(seq, expectedBucket)) return;
           more.remove();
           renderFolderRows(prefix, page.prefixes);
-          if (page.truncated) renderMoreFolders(prefix, page.nextToken, seq);
+          if (page.truncated)
+            renderMoreFolders(prefix, page.nextToken, seq, expectedBucket);
         } catch (err) {
-          if (isBrowseStale(seq)) return;
+          if (isBrowseStale(seq, expectedBucket)) return;
           // The button stays, so clicking it again is the retry.
           more.disabled = false;
           setStatus(`Could not load more folders: ${friendlyError(err)}`, 5000);
@@ -583,9 +619,14 @@ export function openCopyMoveDialog(): void {
   }
 
   /// Continues a truncated folder listing: Load more for S3, the cap note for SFTP.
-  function renderMoreFolders(prefix: string, token: string, seq: number): void {
+  function renderMoreFolders(
+    prefix: string,
+    token: string,
+    seq: number,
+    expectedBucket: string,
+  ): void {
     if (sftp) renderFolderCapNote();
-    else renderLoadMore(prefix, token, seq);
+    else renderLoadMore(prefix, token, seq, expectedBucket);
   }
 
   function renderFolderError(message: string, retry: () => void): void {
@@ -605,6 +646,7 @@ export function openCopyMoveDialog(): void {
 
   async function loadFolders(prefix: string): Promise<void> {
     const seq = ++loadFolderSeq;
+    const expectedBucket = bucketSelect.value;
     browserList.innerHTML = "";
     browserList.insertAdjacentHTML(
       "beforeend",
@@ -614,7 +656,7 @@ export function openCopyMoveDialog(): void {
 
     try {
       const page = await fetchFolderPage(prefix, "");
-      if (isBrowseStale(seq)) return;
+      if (isBrowseStale(seq, expectedBucket)) return;
       browserList.innerHTML = "";
       if (page.prefixes.length === 0 && !page.truncated) {
         browserList.insertAdjacentHTML(
@@ -624,9 +666,10 @@ export function openCopyMoveDialog(): void {
         return;
       }
       renderFolderRows(prefix, page.prefixes);
-      if (page.truncated) renderMoreFolders(prefix, page.nextToken, seq);
+      if (page.truncated)
+        renderMoreFolders(prefix, page.nextToken, seq, expectedBucket);
     } catch (err) {
-      if (isBrowseStale(seq)) return;
+      if (isBrowseStale(seq, expectedBucket)) return;
       browserList.innerHTML = "";
       renderFolderError(`Failed to load folders: ${friendlyError(err)}`, () => {
         void loadFolders(prefix);
@@ -679,6 +722,14 @@ export function openCopyMoveDialog(): void {
   };
 
   bucketSelect.onchange = () => {
+    const typedPath = pathInput.value.trim();
+    const resolvedPath =
+      isSingleFile && typedPath.endsWith("/")
+        ? typedPath + basename(fileKeys[0])
+        : typedPath;
+    showDestinationError(
+      resolvedPath ? findSelfDestinationError(resolvedPath) : null,
+    );
     renderRecentDestinations();
     if (!browserPanel.hidden) void loadFolders("");
   };
@@ -1082,6 +1133,7 @@ export function openCopyMoveDialog(): void {
           : isSingleFolder
             ? destinationLocation(destinationPrefix.replace(/\/+$/, ""))
             : destinationPrefix,
+        sourceSnap.connectionIdentity,
       );
       const skippedTotal = skippedFiles + skippedFolders;
       const skippedLabel =

@@ -3656,4 +3656,116 @@ describe("transfer audit 0.13.0 queue fixes", () => {
     expect(order[0]).toContain("first.txt");
     expect(order[1]).toContain("second.txt");
   });
+
+  it("resets conflictApplyAll when only paused rows remain so the next batch prompts again", async () => {
+    const resumeAll = document.createElement("button");
+    resumeAll.id = "transfer-resume-all";
+    document.body.append(resumeAll);
+    const transfers = await loadTransfersModule();
+    const { state } = await import("../state.ts");
+    state.currentSettings.conflictPolicy = "ask";
+    state.currentSettings.maxConcurrentTransfers = 1;
+
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "load_transfer_manifest") return EMPTY_HYDRATION;
+      if (cmd === "transfer_checkpoint_gc") return 0;
+      if (cmd === "object_exists") return true;
+      if (cmd === "head_object") return { content_length: 0 };
+      return undefined;
+    });
+    // Batch 1: confirm replace AND apply-to-all across two queued files.
+    mockShowConfirm.mockResolvedValue(true);
+
+    await transfers.initTransferQueueUI();
+    state.currentBucket = "bucket-a";
+    transfers.enqueuePaths(
+      [
+        uploadSelection("C:\\tmp\\batch1-a.txt"),
+        uploadSelection("C:\\tmp\\batch1-b.txt"),
+      ],
+      "uploads/",
+    );
+    await vi.waitFor(() => {
+      const done = Array.from(
+        document.querySelectorAll<HTMLElement>("#transfer-list .transfer-item"),
+      ).filter((row) => row.textContent?.includes("Completed"));
+      expect(done).toHaveLength(2);
+    });
+
+    // Enqueue a row for another account and pause it before adding a fresh batch.
+    state.currentSettings.maxConcurrentTransfers = 0;
+    state.connectionIdentity = "other-ident";
+    transfers.enqueuePaths([uploadSelection("C:\\tmp\\other-acct.txt")], "p/");
+    await flushMicrotasks(2);
+    const otherRow = Array.from(
+      document.querySelectorAll<HTMLElement>("#transfer-list .transfer-item"),
+    ).find((row) => row.textContent?.includes("other-acct.txt"));
+    otherRow?.querySelector<HTMLButtonElement>(".transfer-pause")?.click();
+    await vi.waitFor(() =>
+      expect(otherRow?.textContent ?? "").toContain("Paused"),
+    );
+
+    // Switch back and queue a fresh upload: conflict prompt must appear again.
+    state.currentSettings.maxConcurrentTransfers = 1;
+    state.connectionIdentity = "test-identity";
+    const callsBeforeBatch2 = mockShowConfirm.mock.calls.length;
+    mockShowConfirm.mockResolvedValue(false);
+    transfers.enqueuePaths(
+      [uploadSelection("C:\\tmp\\batch2.txt")],
+      "uploads/",
+    );
+    await vi.waitFor(() =>
+      expect(mockShowConfirm.mock.calls.length).toBeGreaterThan(
+        callsBeforeBatch2,
+      ),
+    );
+    // Resume All only unpauses matching identity/protocol, leaving other-ident paused.
+    resumeAll.click();
+    await flushMicrotasks(4);
+    expect(
+      Array.from(document.querySelectorAll(".transfer-item")).some(
+        (row) =>
+          row.textContent?.includes("other-acct.txt") &&
+          row.textContent?.includes("Paused"),
+      ),
+    ).toBe(true);
+    resumeAll.remove();
+  });
+
+  it("does not treat error keywords inside quoted filenames as transient retries", async () => {
+    const transfers = await loadTransfersModule();
+    const { state } = await import("../state.ts");
+    state.currentBucket = "bucket-a";
+    state.currentSettings.transferRetryAttempts = 2;
+    let calls = 0;
+    mockInvoke.mockImplementation(async (cmd) => {
+      if (cmd === "load_transfer_manifest") return EMPTY_HYDRATION;
+      if (cmd === "transfer_checkpoint_gc") return 0;
+      if (cmd === "object_exists") return false;
+      if (cmd === "head_object") return { content_length: 10 };
+      if (cmd === "download_object") {
+        calls += 1;
+        throw new Error(
+          "NoSuchKey: object 'archive/timeout.txt' does not exist",
+        );
+      }
+      return undefined;
+    });
+
+    await transfers.initTransferQueueUI();
+    transfers.enqueueDownloads([
+      {
+        bucket: "bucket-a",
+        key: "archive/timeout.txt",
+        destination: "C:\\tmp\\timeout.txt",
+        destinationToken: "grant",
+      },
+    ]);
+    await vi.waitFor(() =>
+      expect(
+        document.getElementById("transfer-list")?.textContent ?? "",
+      ).toContain("Failed"),
+    );
+    expect(calls).toBe(1);
+  });
 });

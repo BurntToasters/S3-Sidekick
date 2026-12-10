@@ -208,10 +208,16 @@ pub(crate) async fn upload_object(
     validate_bucket_name(&bucket)?;
     validate_mutating_key(&key, "Object key")?;
     // The upload source is the exact file the native picker or the native drop
-    // granted. Re-check it now and keep the opened handle: the file may have
-    // been replaced by a symlink, become unreadable, or changed size since the
-    // picker closed, and reopening the path later would race that check.
-    let source = crate::path_authority::revalidate_upload_source(&upload_token)?;
+    // granted. Re-check it off the async runtime and keep the opened handle: the
+    // file may have been replaced by a symlink, become unreadable, or changed size
+    // since the picker closed, and reopening the path later would race that check.
+    let source = {
+        let upload_token = upload_token.clone();
+        crate::security::run_blocking(move || {
+            crate::path_authority::revalidate_upload_source(&upload_token)
+        })
+        .await?
+    };
     let file_size = source.size;
     let mut file = tokio::fs::File::from_std(source.file);
     let provider = client.provider();
@@ -869,9 +875,20 @@ pub(super) async fn upload_multipart<R: tauri::Runtime>(
     let mut ambiguous_history = false;
     const COMPLETE_ATTEMPTS: u32 = 3;
     for attempt in 1..=COMPLETE_ATTEMPTS {
-        // Cancellation before the request is constructed is unambiguous: no
-        // completion reached the service, so the upload can be aborted safely.
+        // Cancellation before the first request is unambiguous; once a prior
+        // attempt may have reached the service, record the pending upload ID
+        // rather than aborting a potentially live completion.
         if cancel.is_cancelled() {
+            if ambiguous_history {
+                return Err(record_pending_completion(
+                    app,
+                    bucket,
+                    key,
+                    &upload_id,
+                    &last_complete_error,
+                )
+                .await);
+            }
             abort_multipart_upload_bounded(client, bucket, key, &upload_id).await;
             return Err(cancelled_error());
         }

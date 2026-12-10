@@ -1,7 +1,7 @@
 # AppStream screenshots
 
 Capture version: 0.13.0
-Captured: 2026-12-03
+Captured: 2026-12-09
 
 | File                 | Viewport | Source state                     |
 | -------------------- | -------- | -------------------------------- |
@@ -10,7 +10,7 @@ Captured: 2026-12-03
 | `settings-dark.png`  | 1280x800 | Settings / Transfers, dark theme |
 
 The AppStream metadata points at `main` for stable versions and at the
-`next-X.Y.0` branch for beta versions, because that branch is the first to
+`next-X.Y.Z` branch for beta versions, because that branch is the first to
 contain newly captured files. `npm run sync-version` rewrites the branch
 segment and `scripts/screenshots.test.js` enforces it.
 

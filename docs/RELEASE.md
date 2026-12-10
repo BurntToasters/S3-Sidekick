@@ -85,8 +85,9 @@ records the working-tree SHA-256 at suite start and end; a tree that changes
 during `test:all` cannot produce a proof. It does not run the Ubuntu Playwright,
 MinIO, full-stack, or SFTP jobs; `npm run test:all:full` chains those
 (Playwright plus verifier, Docker-backed MinIO, the WebDriver full-stack suite,
-and the Docker-backed OpenSSH SFTP suite) for a
-developer or release host that has the full toolchain. Release commands do not
+and the Docker-backed OpenSSH SFTP suite) for a Linux developer or release host
+that has the full toolchain (`test:e2e:fullstack` requires Linux `tauri-driver`
+and `WebKitWebDriver`). Release commands do not
 query GitHub Actions status or require a completed CI run. CI remains an
 independent quality gate.
 
@@ -259,8 +260,9 @@ The updater Minisign public key lives in `src-tauri/tauri.conf.json`
    still trust the old key and cannot verify the new manifests, so publish one
    transition release signed with the old key only after deciding how users on
    older versions update; do not rotate silently mid-stream.
-3. Re-run `release:sign:updater` for the draft after the key change and verify
-   with `release:verify:draft`. Published releases are never re-signed.
+3. Re-run `release:sign:updater` and `release:sign:gpg` for the draft after the
+   key change so manifests and detached signatures match, then verify with
+   `release:verify:draft`. Published releases are never re-signed.
 4. Remove the retired private key from every host and rotate the
    `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` value. Record the rotation date and the
    first release signed with the new key in the release checklist.
@@ -290,8 +292,11 @@ terminal prompt.
 manifest from the repo root, and the manifest sets no epoch. Wiring it needs a manifest
 `build-options.env` entry for the staged copy, which is not implemented.
 
-The Flatpak manifest (`run.rosie.s3-sidekick.yml`) bootstraps the pinned Rust
-toolchain with `curl https://sh.rustup.rs | sh`. This rustup-init bootstrap is
+The Flatpak manifest (`run.rosie.s3-sidekick.yml`) grants `--share=network` to
+the build module so the pinned npm CLI (`npm@12.2.1`) and Rust bootstrap can run;
+Cargo and npm dependency resolution itself remains offline via `--locked`,
+vendored Cargo sources, and `npm_config_offline=true`. It bootstraps the pinned
+Rust toolchain with `curl https://sh.rustup.rs | sh`. This rustup-init bootstrap is
 unpinned: no SHA-256 digest is recorded in the repository, so the script is
 trusted over TLS only. Record a digest for `rustup-init` only after obtaining it
 from a trusted source out of band, then verify it in the manifest before `sh`.

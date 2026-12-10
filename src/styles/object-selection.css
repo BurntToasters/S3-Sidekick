@@ -22,7 +22,7 @@
 .object-row--selected,
 .object-table .object-row--selected:hover {
   background: var(--bg-active);
-  box-shadow: inset 3px 0 0 var(--accent);
+  box-shadow: inset 3px 0 0 var(--accent-fg);
   transition: box-shadow var(--transition-smooth);
 }
 
@@ -32,7 +32,7 @@
 }
 
 .object-panel--dragover {
-  outline: 2px dashed var(--accent);
+  outline: 2px dashed var(--accent-fg);
   outline-offset: -4px;
 }
 
@@ -75,7 +75,7 @@
    neutral info strip. */
 .batch-toolbar[data-selection-state="selected"] {
   background: var(--bg-active);
-  box-shadow: inset 2px 0 0 var(--accent);
+  box-shadow: inset 2px 0 0 var(--accent-fg);
 }
 
 .batch-toolbar[data-selection-state="selected"] .batch-toolbar__count {

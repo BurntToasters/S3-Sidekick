@@ -9,6 +9,7 @@ import {
   refreshBuckets,
   currentConnectionGeneration,
   finishConnecting,
+  isConnectionAccessLocked,
   cancelSftpConnectInFlight,
   CONNECTION_MEMORY_STORAGE_KEY,
   connectionMemoryKey,
@@ -540,14 +541,29 @@ function setProtocolRadiosDisabled(disabled: boolean): void {
   }
 }
 
-/** Switching protocol drops the picked key: it belonged to the other view. */
+/** Switching protocol drops secrets and picked keys from the previous tab. */
 function handleProtocolChange(): void {
+  const nextProtocol = currentFormProtocol();
   sftpFormKey = null;
-  const passphrase = formInput("conn-sftp-passphrase");
-  if (passphrase) passphrase.value = "";
+  if (nextProtocol === "s3") {
+    for (const id of ["conn-sftp-password", "conn-sftp-passphrase"]) {
+      const input = formInput(id);
+      if (input) input.value = "";
+    }
+  } else {
+    for (const id of [
+      "conn-access-key",
+      "conn-secret-key",
+      "conn-session-token",
+    ]) {
+      const input = formInput(id);
+      if (input) input.value = "";
+    }
+    resetSecretRevealState();
+  }
   renderSftpKeyStatus();
   setConnectionFormError(null);
-  applyProtocolLayout(currentFormProtocol());
+  applyProtocolLayout(nextProtocol);
   updateBookmarkBtn();
 }
 
@@ -788,6 +804,7 @@ async function pinSftpBookmarkHostKey(
   username: string,
   hostKey: string,
 ): Promise<void> {
+  if (isSavedConnectionsLocked() || isConnectionAccessLocked()) return;
   const bookmark = getBookmarks().find(
     (b) =>
       b.protocol === "sftp" &&
@@ -796,6 +813,7 @@ async function pinSftpBookmarkHostKey(
   );
   if (!bookmark || bookmark.sftp?.host_key) return;
   try {
+    if (isSavedConnectionsLocked() || isConnectionAccessLocked()) return;
     await updateBookmark(bookmark, { sftp: { host_key: hostKey } });
   } catch (err) {
     logActivity(
@@ -1193,10 +1211,25 @@ export function wireConnectionSwitcher(): void {
       closeSwitcherMenu();
       return;
     }
-    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    if (
+      event.key !== "ArrowDown" &&
+      event.key !== "ArrowUp" &&
+      event.key !== "Home" &&
+      event.key !== "End"
+    ) {
+      return;
+    }
     event.preventDefault();
     const items = enabledItems();
     if (items.length === 0) return;
+    if (event.key === "Home") {
+      items[0]?.focus();
+      return;
+    }
+    if (event.key === "End") {
+      items[items.length - 1]?.focus();
+      return;
+    }
     const current = items.indexOf(document.activeElement as HTMLElement);
     const delta = event.key === "ArrowDown" ? 1 : -1;
     const next =
@@ -1443,8 +1476,9 @@ export function editSavedConnectionInline(bookmark: Bookmark): void {
   void (async () => {
     if (!(await confirmSessionTeardown("Editing a saved connection"))) return;
     if (!(await handleDisconnect())) return;
+    if (isSavedConnectionsLocked() || isConnectionAccessLocked()) return;
     applySavedConnectionEdit(bookmark);
-  })();
+  })().catch((err) => reportAsyncActionFailure("Edit saved connection", err));
 }
 
 function applySavedConnectionEdit(bookmark: Bookmark): void {
@@ -1613,10 +1647,10 @@ export function refreshSavedConnectionsList(): void {
 }
 
 export function focusConnectionScreen(): void {
-  const endpoint = document.getElementById(
-    "conn-endpoint",
-  ) as HTMLInputElement | null;
-  endpoint?.focus();
+  const targetId =
+    currentFormProtocol() === "sftp" ? "conn-sftp-host" : "conn-endpoint";
+  const field = document.getElementById(targetId) as HTMLInputElement | null;
+  field?.focus();
 }
 
 /**
@@ -1923,6 +1957,7 @@ export async function switchToBookmark(
   if (state.connected) {
     if (!(await confirmSessionTeardown("Switching connections"))) return;
     if (!(await handleDisconnect())) return;
+    if (isSavedConnectionsLocked() || isConnectionAccessLocked()) return;
   }
   // Supersede instead of dropping: a rapid second click updates inputs and
   // starts a newer connect generation that wins via generation guards.
@@ -1961,6 +1996,7 @@ async function switchToSftpBookmark(bookmark: Bookmark): Promise<void> {
   if (state.connected) {
     if (!(await confirmSessionTeardown("Switching connections"))) return;
     if (!(await handleDisconnect())) return;
+    if (isSavedConnectionsLocked() || isConnectionAccessLocked()) return;
   }
   setSftpConnectionInputs(
     values.auth === "key"
@@ -2940,6 +2976,7 @@ export async function handleTestConnection(): Promise<void> {
     return;
   }
 
+  setConnectionFormError(null);
   testConnectionInFlight = true;
   dom.connectBtn.disabled = true;
   setTestButtonBusy(true);
@@ -2990,6 +3027,7 @@ export async function handleTestConnection(): Promise<void> {
   } catch (err) {
     if (attempt.cancelled) return;
     const message = `Connection test failed: ${friendlyError(err)}`;
+    setConnectionFormError(message);
     setStatus(message, 8000);
     logActivity(message, "error");
   } finally {
@@ -3026,6 +3064,7 @@ async function handleSftpTestConnection(): Promise<void> {
     return;
   }
   const endpoint = formatSftpEndpoint(form.host, Number(form.port));
+  setConnectionFormError(null);
   testConnectionInFlight = true;
   dom.connectBtn.disabled = true;
   setTestButtonBusy(true);
@@ -3195,7 +3234,9 @@ export function wireConnectionScreenExtras(): void {
   wireConnectionSwitcher();
 
   document.getElementById("conn-test-btn")?.addEventListener("click", () => {
-    void handleTestConnection();
+    void handleTestConnection().catch((err) =>
+      reportAsyncActionFailure("Test connection", err),
+    );
   });
 
   // SFTP form: the protocol switch, the auth method, the key picker, the
@@ -3215,13 +3256,17 @@ export function wireConnectionScreenExtras(): void {
   formElement<HTMLButtonElement>("conn-sftp-key-choose")?.addEventListener(
     "click",
     () => {
-      void chooseSftpKey();
+      void chooseSftpKey().catch((err) =>
+        reportAsyncActionFailure("Choose SSH key", err),
+      );
     },
   );
   formElement<HTMLButtonElement>("conn-sftp-reset-hostkey")?.addEventListener(
     "click",
     () => {
-      void resetSftpHostKey();
+      void resetSftpHostKey().catch((err) =>
+        reportAsyncActionFailure("Reset host key", err),
+      );
     },
   );
   for (const [toggleId, inputId] of [
@@ -3408,6 +3453,16 @@ async function saveInlineBookmarkEdit(
   inlineEditSaving = true;
   setConnectionFormDisabled(true);
   try {
+    const stillSaved = getBookmarks().some(
+      (b) =>
+        b.endpoint === target.endpoint && b.access_key === target.access_key,
+    );
+    if (!stillSaved) {
+      setStatus("That saved connection is no longer saved.", 5000);
+      setInlineEditBookmark(null);
+      updateBookmarkBtn();
+      return;
+    }
     const updated = await updateBookmark(
       { endpoint: target.endpoint, access_key: target.access_key },
       patch,
@@ -3682,6 +3737,18 @@ async function saveInlineSftpEdit(
   inlineEditSaving = true;
   setConnectionFormDisabled(true);
   try {
+    const stillSaved = getBookmarks().some(
+      (b) =>
+        b.protocol === "sftp" &&
+        b.endpoint === target.endpoint &&
+        b.access_key === target.access_key,
+    );
+    if (!stillSaved) {
+      setStatus("That saved connection is no longer saved.", 5000);
+      setInlineEditBookmark(null);
+      updateBookmarkBtn();
+      return;
+    }
     const updated = await updateBookmark(
       { endpoint: target.endpoint, access_key: target.access_key },
       patch,

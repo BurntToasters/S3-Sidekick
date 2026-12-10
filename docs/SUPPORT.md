@@ -41,7 +41,7 @@ The message "Authentication failed. This server does not accept Password sign-in
 
 ### Preview is not available for a file
 
-SFTP does not store a content type, so the app decides from the file extension. A file with no extension or an unknown one is shown as text only when its first 1 MiB is valid UTF-8 without NUL bytes. Binary files and files with a known binary extension, such as `.zip`, `.pdf`, or `.png`, have no text preview. Download the file to open it.
+SFTP does not store a content type, so the app decides from the file extension. Common image extensions (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.avif`, `.bmp`, `.svg`, and `.ico`) preview as images up to 16 MiB. A file with no extension or an unknown one is shown as text only when its first 1 MiB is valid UTF-8 without NUL bytes. Binary files and files with a known non-image binary extension, such as `.zip`, `.pdf`, or `.exe`, have no preview. Download the file to open it.
 
 ### Upload refused: the server would not copy permissions
 

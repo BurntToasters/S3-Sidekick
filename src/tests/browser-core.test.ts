@@ -997,4 +997,29 @@ describe("browser core rendering and selection", () => {
       .catch(() => undefined);
     expect(seen.length).toBeGreaterThan(0);
   });
+
+  it("renders scroll spacers for > 250 buckets so scrolling reaches tail buckets (H15)", async () => {
+    const scrollWrap = document.createElement("div");
+    const list = document.getElementById("bucket-list") as HTMLElement;
+    list.replaceWith(scrollWrap);
+    scrollWrap.appendChild(list);
+
+    const browser = await import("../browser.ts");
+    const { state } = await import("../state.ts");
+    state.buckets = Array.from({ length: 400 }, (_, i) => ({
+      name: `bucket-${String(i).padStart(3, "0")}`,
+      creation_date: "",
+    }));
+    browser.renderBucketList();
+
+    expect(list.querySelector('[data-bucket="bucket-000"]')).not.toBeNull();
+    expect(list.querySelector('[data-bucket="bucket-399"]')).toBeNull();
+
+    // Simulate scrolling down to the end of the bucket list.
+    scrollWrap.scrollTop = 32 * 350;
+    scrollWrap.dispatchEvent(new Event("scroll"));
+
+    expect(list.querySelector<HTMLElement>(".list__spacer")).not.toBeNull();
+    expect(list.querySelector('[data-bucket="bucket-399"]')).not.toBeNull();
+  });
 });

@@ -455,4 +455,51 @@ describe("selection bar sync", () => {
     state.selectedKeys.clear();
     state.protocol = "s3";
   });
+
+  it("clears stale bar disabled reasons when selection clears before switching back to S3 (H17)", () => {
+    document.body.innerHTML = `
+      <div id="batch-toolbar-actions">
+        <button id="batch-download" title="Download">Download</button>
+        <button id="batch-copy-move" title="Copy / move"><span class="batch-toolbar__label">Copy / move</span></button>
+        <button id="batch-rename" title="Rename"><span class="batch-toolbar__label">Rename</span></button>
+        <button id="batch-copy-urls" title="Copy URLs"><span class="batch-toolbar__label">Copy URLs</span></button>
+        <button id="batch-delete" title="Delete"><span class="batch-toolbar__label">Delete</span></button>
+        <button id="batch-deselect" title="Deselect"><span class="batch-toolbar__label">Deselect</span></button>
+      </div>
+    `;
+    state.protocol = "sftp";
+    state.objects = [
+      {
+        key: "home/demo/bad\uFFFD.txt",
+        size: 1,
+        last_modified: "",
+        is_folder: false,
+        name_lossy: true,
+      },
+    ];
+    state.selectedKeys.add("home/demo/bad\uFFFD.txt");
+    syncSelectionBar();
+    const moveBtn = document.getElementById(
+      "batch-copy-move",
+    ) as HTMLButtonElement;
+    const copyUrls = document.getElementById(
+      "batch-copy-urls",
+    ) as HTMLButtonElement;
+    expect(moveBtn.disabled).toBe(true);
+    expect(copyUrls.hidden).toBe(true);
+
+    // Deselect hides the bar while leaving SFTP, then switches to S3.
+    const actions = document.getElementById(
+      "batch-toolbar-actions",
+    ) as HTMLElement;
+    state.selectedKeys.clear();
+    actions.hidden = true;
+    state.protocol = "s3";
+    syncSelectionBar();
+
+    expect(moveBtn.disabled).toBe(false);
+    expect(moveBtn.title).toBe("Move to\u2026");
+    expect(copyUrls.hidden).toBe(false);
+    state.objects = [];
+  });
 });
