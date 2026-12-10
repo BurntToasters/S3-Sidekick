@@ -631,7 +631,9 @@ else { const release = {id:1,name:${JSON.stringify(pkg.version)},tag_name:${JSON
     "stable-forbidden-override-flag",
     () => {},
     /refuses|beta recovery/i,
-    { FORCE_UPLOAD: "1" },
+    // FORCE_UPLOAD is allowed on stable (draft target bypass only), so this
+    // case uses an override stable still forbids.
+    { ALLOW_ASSET_REPLACE: "1" },
   );
 
   await liveCase("valid-minisign");
