@@ -1872,4 +1872,31 @@ describe("SFTP connection flow and state", () => {
       connectionId: "leaked-conn-id",
     });
   });
+
+  it("fails snapshots closed during a tab transition or after a failed restore", async () => {
+    const {
+      state,
+      beginTabTransition,
+      endTabTransition,
+      setTabLocationBlocked,
+    } = await import("../state.ts");
+    state.connected = true;
+    state.connectionId = "conn-1";
+    state.connectionIdentity = "ident-1";
+    state.currentBucket = "bucket-a";
+    const connection = await import("../connection.ts");
+
+    expect(connection.captureConnectionSnapshot()).toMatchObject({
+      bucket: "bucket-a",
+    });
+
+    const token = beginTabTransition();
+    expect(() => connection.captureConnectionSnapshot()).toThrow();
+    endTabTransition(token);
+
+    setTabLocationBlocked(true);
+    expect(() => connection.captureConnectionSnapshot()).toThrow();
+    setTabLocationBlocked(false);
+    expect(() => connection.captureConnectionSnapshot()).not.toThrow();
+  });
 });

@@ -207,13 +207,21 @@ export function setActiveTab(id: string): boolean {
   return true;
 }
 
-export function bindActiveTab(identity: TabIdentity): void {
-  const current = getActiveTab();
+/** Bind one exact tab, not whichever tab happens to be active when a connect returns. */
+export function bindTab(id: string, identity: TabIdentity): void {
+  const current = findTab(id);
+  if (current === undefined) {
+    return;
+  }
   const next = copyIdentity(identity);
   const view = sameIdentity(current.identity, next) ? current.view : null;
   // A connected tab shows its identity, so an earlier form draft is stale.
-  replaceTab(current.id, { ...current, identity: next, view, draft: null });
+  replaceTab(id, { ...current, identity: next, view, draft: null });
   notifyTabsChanged();
+}
+
+export function bindActiveTab(identity: TabIdentity): void {
+  bindTab(getActiveTab().id, identity);
 }
 
 export function setTabView(id: string, view: TabView | null): void {

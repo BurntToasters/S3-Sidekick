@@ -40,6 +40,12 @@ export interface LayoutMockOptions {
   settings?: Record<string, unknown>;
   /** Prefixes rendered in the root listing. */
   prefixes?: string[];
+  /**
+   * Per-bucket responses. The same listing is returned for every prefix in
+   * that bucket, so specs can prove a stale tab does not show another
+   * bucket's objects.
+   */
+  listObjectsByBucket?: Record<string, MockListOverride>;
   /** Responses for delimiter-less destination existence/listing probes. */
   listObjectsByPrefix?: Record<string, MockListOverride>;
   /** Persisted bookmark rows returned by the mock backend. */
@@ -93,6 +99,8 @@ export interface LayoutMockOptions {
   platform?: "linux" | "macos" | "windows";
   /** Hold a biometric unlock until `releaseMockBiometric` is called. */
   holdBiometric?: boolean;
+  /** Grants returned by `take_dropped_upload_grants`, drained once like the native queue. */
+  dropUploadFiles?: Array<{ name: string; size?: number }>;
   /** The last saved connection `load_connection` returns. Absent means nothing saved. */
   savedConnection?: Record<string, unknown>;
   /**
@@ -302,6 +310,7 @@ interface LayoutMockInit {
   createOnlyCapabilities: CreateOnlyCapabilities;
   settings: Record<string, unknown>;
   prefixes: string[];
+  listObjectsByBucket: Record<string, MockListOverride>;
   listObjectsByPrefix: Record<string, MockListOverride>;
   bookmarks: unknown[];
   bookmarkBackup: unknown[];
@@ -320,6 +329,7 @@ interface LayoutMockInit {
   autoLockAfterMs: number;
   platform: string;
   holdBiometric: boolean;
+  dropUploadFiles: Array<{ name: string; size?: number }>;
   savedConnectionJson: string;
   appVersion: string;
 }
@@ -354,6 +364,7 @@ export async function installLayoutTauriMock(
     settings: options.settings ?? {},
     prefixes:
       options.prefixes ?? ((options.objectCount ?? 12) > 0 ? ["archive/"] : []),
+    listObjectsByBucket: options.listObjectsByBucket ?? {},
     listObjectsByPrefix: options.listObjectsByPrefix ?? {},
     bookmarks: options.bookmarks ?? [],
     bookmarkBackup: options.bookmarkBackup ?? options.bookmarks ?? [],
@@ -381,6 +392,7 @@ export async function installLayoutTauriMock(
     autoLockAfterMs: options.autoLockAfterMs ?? 0,
     platform: options.platform ?? "linux",
     holdBiometric: options.holdBiometric ?? false,
+    dropUploadFiles: options.dropUploadFiles ?? [],
     savedConnectionJson: options.savedConnection
       ? JSON.stringify(options.savedConnection)
       : "",
@@ -395,6 +407,7 @@ export async function installLayoutTauriMock(
       createOnlyCapabilities,
       settings,
       prefixes,
+      listObjectsByBucket,
       listObjectsByPrefix,
       bookmarks,
       bookmarkBackup,
@@ -413,6 +426,7 @@ export async function installLayoutTauriMock(
       autoLockAfterMs,
       platform,
       holdBiometric,
+      dropUploadFiles,
       savedConnectionJson,
       appVersion,
     }: LayoutMockInit) => {
@@ -468,16 +482,25 @@ export async function installLayoutTauriMock(
         releaseBiometric: undefined as (() => void) | undefined,
         biometricReleased: false,
         holdListings,
-        heldListings: [] as (() => void)[],
+        heldListings: [] as Array<{ release: (error?: string) => void }>,
+        listingRules: [] as Array<{
+          bucket: string | null;
+          prefix: string | null;
+        }>,
         releaseCopies: [] as (() => void)[],
         setCommandError: undefined as
           ((command: string, error: string | null) => void) | undefined,
+        addDroppedUploadFiles: undefined as
+          ((files: Array<{ name: string; size?: number }>) => void) | undefined,
         emit: undefined as
           ((event: string, payload: unknown) => void) | undefined,
       };
       // Tests assert against the raw arguments. Artifact writers redact secret
       // fields when they persist the log (see saveArtifact in helpers.ts).
       testState.readCallLog = () => testState.callLog;
+      testState.addDroppedUploadFiles = (files) => {
+        droppedUploadFilesLeft.push(...files);
+      };
       const recordCall = (
         command: string,
         args: Record<string, unknown> | null,
@@ -507,6 +530,7 @@ export async function installLayoutTauriMock(
       const PENDING_CANCEL_TTL_MS = 30_000;
       const runningTransfers = new Map<number, (reason: Error) => void>();
       const pendingCancels = new Map<number, number>();
+      let droppedUploadFilesLeft = [...dropUploadFiles];
       let copyFailuresLeft = copyFailures;
       let disconnectFailuresLeft = disconnectFailures;
       let disconnectHeld = holdDisconnect;
@@ -755,10 +779,48 @@ export async function installLayoutTauriMock(
                 testState.releaseListing = resolve;
               });
             }
+            {
+              // A one-shot rule owned by the helper holds or fails the next
+              // listing for one bucket/prefix, so a spec can control a single
+              // tab's response while another tab keeps listing.
+              const bucket = String(args.bucket ?? "");
+              const prefix = String(args.prefix ?? "");
+              const ruleIndex = testState.listingRules.findIndex(
+                (rule) =>
+                  (rule.bucket === null || rule.bucket === bucket) &&
+                  (rule.prefix === null || rule.prefix === prefix),
+              );
+              const rule =
+                ruleIndex >= 0
+                  ? testState.listingRules.splice(ruleIndex, 1)[0]
+                  : undefined;
+              if (rule !== undefined) {
+                await new Promise<void>((resolve, reject) => {
+                  testState.heldListings.push({
+                    release: (error?: string) =>
+                      error === undefined
+                        ? resolve()
+                        : reject(new Error(error)),
+                  });
+                });
+              }
+            }
             if (testState.holdListings) {
               await new Promise<void>((resolve) => {
-                testState.heldListings.push(resolve);
+                testState.heldListings.push({ release: () => resolve() });
               });
+            }
+            {
+              const bucketOverride =
+                listObjectsByBucket[String(args.bucket ?? "")];
+              if (bucketOverride) {
+                return {
+                  objects: bucketOverride.objects ?? [],
+                  prefixes: bucketOverride.prefixes ?? [],
+                  truncated: false,
+                  next_continuation_token: "",
+                };
+              }
             }
             if (String(args.delimiter ?? "") === "") {
               const override = listObjectsByPrefix[String(args.prefix ?? "")];
@@ -787,6 +849,19 @@ export async function installLayoutTauriMock(
           case "object_exists":
           case "path_exists":
             return false;
+          case "pick_upload_files":
+            // A cancelled picker resolves with no grants, never null.
+            return [];
+          case "take_dropped_upload_grants":
+            return droppedUploadFilesLeft.splice(0).map((file, index) => ({
+              token: `dropped-file-${index}-${file.name}`,
+              path: `/tmp/${file.name}`,
+              name: file.name,
+              isDir: false,
+              size: file.size ?? 1,
+              directoryToken: null,
+              directoryPath: null,
+            }));
           case "head_object":
             // Every field of the native HeadObjectResponse. The inspector
             // iterates `metadata`, so omitting it fails the docked pane load.
@@ -1801,16 +1876,96 @@ export async function setMockListingHold(
       window as typeof window & {
         __S3_LAYOUT_TEST__?: {
           holdListings: boolean;
-          heldListings: (() => void)[];
+          heldListings: Array<{ release: (error?: string) => void }>;
         };
       }
     ).__S3_LAYOUT_TEST__;
     if (!state) return;
     state.holdListings = value;
     if (!value) {
-      for (const release of state.heldListings.splice(0)) release();
+      for (const held of state.heldListings.splice(0)) held.release();
     }
   }, hold);
+}
+
+/** Match one bucket/prefix listing; omitted fields match any value. */
+export interface MockListingMatch {
+  bucket?: string;
+  prefix?: string;
+}
+
+/**
+ * Hold the next listing that matches `match` until `releaseHeldListings` runs.
+ * Other listings (another tab, another folder) keep answering.
+ */
+export async function holdNextListing(
+  page: Page,
+  match: MockListingMatch = {},
+): Promise<void> {
+  await page.evaluate(
+    (rule) => {
+      (
+        window as typeof window & {
+          __S3_LAYOUT_TEST__: {
+            listingRules: Array<{
+              bucket: string | null;
+              prefix: string | null;
+            }>;
+          };
+        }
+      ).__S3_LAYOUT_TEST__.listingRules.push(rule);
+    },
+    { bucket: match.bucket ?? null, prefix: match.prefix ?? null },
+  );
+}
+
+/**
+ * Add native drop grants for a later `take_dropped_upload_grants` call. The
+ * mock drains its queue, so a spec that simulates more than one drop adds a
+ * fresh grant before each drop.
+ */
+export async function grantMockDroppedUploadFiles(
+  page: Page,
+  files: Array<{ name: string; size?: number }>,
+): Promise<void> {
+  await page.evaluate((grants) => {
+    const state = (
+      window as typeof window & {
+        __S3_LAYOUT_TEST__?: {
+          addDroppedUploadFiles?: (
+            files: Array<{ name: string; size?: number }>,
+          ) => void;
+        };
+      }
+    ).__S3_LAYOUT_TEST__;
+    state?.addDroppedUploadFiles?.(grants);
+  }, files);
+}
+
+/**
+ * Release every held listing, optionally as a failure, then let the released
+ * continuations run one event-loop turn so callers can inspect their follow-up
+ * IPC. This is a turn, not a timeout: no clock decides the result.
+ */
+export async function releaseHeldListings(
+  page: Page,
+  error?: string,
+): Promise<void> {
+  await page.evaluate((message) => {
+    const state = (
+      window as typeof window & {
+        __S3_LAYOUT_TEST__?: {
+          heldListings: Array<{ release: (error?: string) => void }>;
+        };
+      }
+    ).__S3_LAYOUT_TEST__;
+    for (const held of state?.heldListings.splice(0) ?? []) {
+      held.release(message ?? undefined);
+    }
+  }, error ?? null);
+  await page.evaluate(
+    () => new Promise<void>((resolve) => setTimeout(resolve, 0)),
+  );
 }
 
 export async function releaseMockBiometric(page: Page): Promise<void> {

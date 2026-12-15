@@ -25,11 +25,18 @@ const out = path.join(root, "test-results", "release-assets-e2e");
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "s3sk-assets-"));
 const home = path.join(scratch, "gpg");
 const fixture = path.join(scratch, "checkout");
+const stableFixture = path.join(scratch, "checkout-stable");
 const baseline = path.join(scratch, "baseline");
 const bin = path.join(scratch, "bin");
 const pkg = JSON.parse(
   fs.readFileSync(path.join(root, "package.json"), "utf8"),
 );
+// Stable-only release gates must be exercised with a stable package version
+// even when the real checkout is a beta. The fixture copy is disposable; the
+// real package.json and the beta fixture are never rewritten.
+const stableVersion = /-beta\.\d+$/.test(pkg.version)
+  ? pkg.version.replace(/-beta\.\d+$/, "")
+  : pkg.version;
 const checks = [];
 let error = null;
 let liveBaseline = "";
@@ -112,6 +119,7 @@ async function cliCase(
   mutate = () => {},
   expectedError = undefined,
   env = {},
+  { fixtureRoot = fixture } = {},
 ) {
   const assets = path.join(scratch, name);
   fs.cpSync(baseline, assets, { recursive: true });
@@ -124,9 +132,9 @@ async function cliCase(
     );
     const result = await runChild(
       process.execPath,
-      [path.join(fixture, "scripts", `verify-release-${mode}.js`)],
+      [path.join(fixtureRoot, "scripts", `verify-release-${mode}.js`)],
       {
-        cwd: fixture,
+        cwd: fixtureRoot,
         timeoutMs: 120_000,
         env: {
           ...environment,
@@ -333,6 +341,11 @@ try {
     path.join(fixture, "src-tauri", "tauri.conf.json"),
     JSON.stringify({ plugins: { updater: { pubkey: updaterPublic } } }),
   );
+  fs.cpSync(fixture, stableFixture, { recursive: true });
+  fs.writeFileSync(
+    path.join(stableFixture, "package.json"),
+    JSON.stringify({ ...pkg, version: stableVersion }),
+  );
   const updaterByTarget = {
     "windows-x86_64": "S3-Sidekick-Windows-x64.exe",
     "windows-aarch64": "S3-Sidekick-Windows-arm64.exe",
@@ -398,6 +411,47 @@ try {
       );
     fs.writeFileSync(path.join(baseline, name), `${rows.join("\n")}\n`);
   }
+  const checksumEntries = (name) =>
+    fs
+      .readFileSync(path.join(baseline, name), "utf8")
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((line) => line.match(/^[a-f0-9]{64} {2}(.+)$/i)?.[1])
+      .filter(Boolean);
+  const normalTargets = [
+    "windows-x86_64",
+    "windows-aarch64",
+    "darwin-x86_64",
+    "darwin-aarch64",
+    "linux-x86_64",
+  ];
+  const normalCoverage = new Set(
+    normalTargets.flatMap((target) =>
+      checksumEntries(`SHA256SUMS-${target}.txt`),
+    ),
+  );
+  const normalMissing = [
+    ...requiredDraftInstallerNames(),
+    ...Object.values(updaterByTarget).map((name) => `${name}.sig`),
+    ...requiredDraftManifestNames().filter((name) => !name.includes("-beta-")),
+  ].filter((name) => !normalCoverage.has(name));
+  record(
+    "normal checksums cover every installer, updater signature, and normal manifest",
+    normalMissing.length === 0,
+    { missing: normalMissing },
+  );
+  const betaChecksumOffenders = betaTargets.flatMap((target) => {
+    const manifest = `latest-${target}.json`;
+    const entries = checksumEntries(`SHA256SUMS-${target}.txt`);
+    return entries.length === 1 && entries[0] === manifest
+      ? []
+      : [{ target, entries }];
+  });
+  record(
+    "beta checksums contain only their beta manifest",
+    betaChecksumOffenders.length === 0,
+    { offenders: betaChecksumOffenders },
+  );
   for (const name of fs
     .readdirSync(baseline)
     .filter((name) => !name.endsWith(".sig")))
@@ -626,6 +680,7 @@ else { const release = {id:1,name:${JSON.stringify(pkg.version)},tag_name:${JSON
     () => {},
     /non-canonical|GitHub targets/i,
     { GH_REPO_OWNER: "not-the-release-owner" },
+    { fixtureRoot: stableFixture },
   );
   await cliCase(
     "stable-forbidden-override-flag",
@@ -634,6 +689,7 @@ else { const release = {id:1,name:${JSON.stringify(pkg.version)},tag_name:${JSON
     // FORCE_UPLOAD is allowed on stable (draft target bypass only), so this
     // case uses an override stable still forbids.
     { ALLOW_ASSET_REPLACE: "1" },
+    { fixtureRoot: stableFixture },
   );
 
   await liveCase("valid-minisign");
@@ -738,7 +794,7 @@ else { const release = {id:1,name:${JSON.stringify(pkg.version)},tag_name:${JSON
   fs.rmSync(scratch, { recursive: true, force: true });
   fs.mkdirSync(out, { recursive: true });
   const passed =
-    !error && checks.length === 48 && checks.every((check) => check.passed);
+    !error && checks.length === 50 && checks.every((check) => check.passed);
   fs.writeFileSync(
     path.join(out, "report.json"),
     `${JSON.stringify(
@@ -750,7 +806,7 @@ else { const release = {id:1,name:${JSON.stringify(pkg.version)},tag_name:${JSON
         fixture:
           "copied production CLIs; real GPG signing-subkey and Minisign verification; fake GitHub transport; local HTTP live-feed fixture",
         checkCount: checks.length,
-        expectedCheckCount: 48,
+        expectedCheckCount: 50,
         error,
         checks,
       },

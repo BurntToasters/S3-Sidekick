@@ -31,6 +31,44 @@
  * 24. A tab showing the connect form loses what the user typed when they switch away and back.
  * 25. The form a tab brings back holds a secret key, password, passphrase, session token or private key.
  *
+ * Beta 1 workspace audit (added before the regression tests below):
+ *
+ * 26. While a delayed B to A restore is still listing A's root, an upload shortcut or a native file drop
+ *     reaches the still-current B bucket and folder.
+ * 27. A failed A root restore re-renders B's objects under A, and leaving A stores B's location in A, so
+ *     returning opens B instead of retrying A.
+ * 28. A stale A root response that resolves after B was fully restored continues into A's folder listing
+ *     even though B is the active tab.
+ * 29. Closing a tab whose form has a revealed secret and session token, then disconnecting the live tab,
+ *     leaves those credentials in the shared form or web storage and leaves the reveal toggles on.
+ * 30. A cross-server connect whose old-session disconnect is delayed binds the session to whichever tab is
+ *     clicked during the wait instead of the tab that started the connect.
+ * 31. A successful native connect followed by a failed list_buckets leaves the form disabled or the tabs
+ *     blocked, with no visible error.
+ * 32. A same-session SFTP tab restore that hits "SFTP connection lost" shows a navigation error instead of
+ *     disconnecting and offering the reconnect form.
+ * 33. A cross-server saved reconnect restores only the bucket/folder and drops the tab's filters, sort, and
+ *     back/forward history.
+ * 34. A restore commits its bucket root, then the nonempty folder listing fails. The failure clears every
+ *     intermediate destination (no root crumb or rows), but Ctrl+U or a drop can still reach the root
+ *     picker/upload behind that empty surface, and a folder chosen manually after the Retry row is not kept
+ *     when the tab is left and restored.
+ * 35. While A's stale root restore is held, a fully restored B is still reported inactive, so B's upload
+ *     shortcut does nothing.
+ * 36. Cancelling a held connect does not release connection work, so a new tab cannot open before the old
+ *     response arrives, which then publishes or tears down a session under that new tab.
+ *
+ * Beta 1 coverage (one line per item above):
+ * 26, 27. "a delayed B to A restore blocks upload and a failed root keeps B out of A"
+ * 28, 35. "a stale A root response after B is restored does not navigate A again"
+ * 29. "closing a drafted tab and disconnecting the live tab clears revealed secrets"
+ * 30. "a connect whose teardown is delayed binds its initiator, not a tab clicked meanwhile"
+ * 31. "a failed bucket list after connect leaves the form editable, the error visible, and tabs usable"
+ * 32. "an SFTP lost connection during a same-session tab restore disconnects and offers reconnect"
+ * 33. "a cross-server saved reconnect restores filters, sort, and back/forward history"
+ * 34. "a failed folder restore blocks root upload and keeps a manually chosen folder"
+ * 36. "a cancelled held connect does not publish into a new tab"
+ *
  * Coverage (one line per item above; test titles are in this file):
  * 1. "+ and the switcher New item open a New tab without disconnecting the live session"
  * 2. "+ and the switcher New item open a New tab without disconnecting the live session"
@@ -79,9 +117,13 @@ import {
 import {
   MOCK_SFTP_SERVER_KEY,
   connectMockListing,
+  grantMockDroppedUploadFiles,
+  holdNextListing,
   installLayoutTauriMock,
   openMockListing,
   readMockCallLog,
+  releaseHeldListings,
+  releaseMockDisconnect,
   setMockCommandError,
   setMockListingHold,
   type LayoutMockOptions,
@@ -205,6 +247,64 @@ async function enterArchive(page: Page): Promise<void> {
   await expect(archiveCrumb(page)).toBeVisible();
 }
 
+/** Open a bucket from the sidebar and wait for its listing panel. */
+async function enterBucket(page: Page, name: string): Promise<void> {
+  await page.locator("#bucket-list .list__item-btn", { hasText: name }).click();
+  await expect(page.locator("#object-panel")).toBeVisible();
+}
+
+/** Open a folder row by its trailing-slash S3 prefix. */
+async function enterFolder(page: Page, prefix: string): Promise<void> {
+  await page.locator(`.object-row--folder[data-prefix="${prefix}"]`).focus();
+  await page.keyboard.press("Enter");
+  const leaf = prefix.replace(/\/$/, "").split("/").pop() ?? prefix;
+  await expect(
+    page.locator(".breadcrumb__segment", { hasText: leaf }),
+  ).toBeVisible();
+}
+
+/** Emit a native drag-and-drop event through the mocked Tauri event bus. */
+async function emitDragDrop(
+  page: Page,
+  event: "tauri://drag-enter" | "tauri://drag-drop" | "tauri://drag-leave",
+  payload: Record<string, unknown>,
+): Promise<void> {
+  await page.evaluate(
+    ({ eventName, eventPayload }) =>
+      (
+        window as unknown as {
+          __TAURI_INTERNALS__: {
+            invoke: (command: string, args: object) => Promise<unknown>;
+          };
+        }
+      ).__TAURI_INTERNALS__.invoke("plugin:event|emit", {
+        event: eventName,
+        payload: eventPayload,
+      }),
+    { eventName: event, eventPayload: payload },
+  );
+}
+
+/** Queue one failing SFTP response, as a server that just dropped the link. */
+async function failNextSftp(
+  page: Page,
+  command: string,
+  message: string,
+): Promise<void> {
+  await page.evaluate(
+    ([cmd, text]) => {
+      (
+        window as unknown as {
+          __S3_SFTP_MOCK__: {
+            failNext: (name: string, error: string) => void;
+          };
+        }
+      ).__S3_SFTP_MOCK__.failNext(cmd, text);
+    },
+    [command, message] as const,
+  );
+}
+
 async function startCopyOfFirstFile(page: Page): Promise<void> {
   await openCopyMoveFromRow(page, page.locator(FILE_ROW).first());
   await page.locator("#copy-move-path").fill("destination/");
@@ -245,6 +345,63 @@ async function setConnectGate(page: Page, hold: boolean): Promise<void> {
       window as unknown as { __CONNECT_GATE__: { hold: boolean } }
     ).__CONNECT_GATE__.hold = value;
   }, hold);
+}
+
+/**
+ * Hold the next `connect` response until `releaseHeldConnect`. The gate records
+ * that it is holding, so a test can cancel while the invoke is still pending.
+ */
+async function installReleasableConnectGate(page: Page): Promise<void> {
+  await page.addInitScript(() => {
+    const gate: {
+      hold: boolean;
+      held: boolean;
+      release: (() => void) | null;
+    } = { hold: true, held: false, release: null };
+    (
+      window as unknown as { __CONNECT_RELEASE_GATE__: typeof gate }
+    ).__CONNECT_RELEASE_GATE__ = gate;
+    const internals = (
+      window as unknown as {
+        __TAURI_INTERNALS__: {
+          invoke: (command: string, args: unknown) => Promise<unknown>;
+        };
+      }
+    ).__TAURI_INTERNALS__;
+    const original = internals.invoke;
+    internals.invoke = async (command: string, args: unknown) => {
+      const result = await original(command, args);
+      if (command !== "connect" || !gate.hold) return result;
+      gate.hold = false;
+      gate.held = true;
+      await new Promise<void>((resolve) => {
+        gate.release = resolve;
+      });
+      return result;
+    };
+  });
+}
+
+async function connectIsHeld(page: Page): Promise<boolean> {
+  return page.evaluate(
+    () =>
+      (
+        window as unknown as {
+          __CONNECT_RELEASE_GATE__?: { held: boolean };
+        }
+      ).__CONNECT_RELEASE_GATE__?.held === true,
+  );
+}
+
+async function releaseHeldConnect(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    const gate = (
+      window as unknown as {
+        __CONNECT_RELEASE_GATE__?: { release: (() => void) | null };
+      }
+    ).__CONNECT_RELEASE_GATE__;
+    gate?.release?.();
+  });
 }
 
 test.describe("workspace tabs", () => {
@@ -1292,6 +1449,672 @@ test.describe("workspace tabs", () => {
       testInfo,
       ARTIFACT_SUITE,
       "unsettled-tab-keeps-folder",
+      await readMockCallLog(page),
+    );
+  });
+
+  test("a delayed B to A restore blocks upload and a failed root keeps B out of A", async ({
+    page,
+  }, testInfo) => {
+    await openMockListing(page, {
+      bookmarks: [PRODUCTION],
+      buckets: [{ name: "one" }, { name: "two" }],
+      objectCount: 0,
+      dropUploadFiles: [{ name: "dropped.txt", size: 12 }],
+      listObjectsByBucket: {
+        one: {
+          objects: [
+            {
+              key: "a-only.txt",
+              size: 16,
+              last_modified: "2025-01-01T12:00:00.000Z",
+              is_folder: false,
+            },
+          ],
+          prefixes: ["A/"],
+        },
+        two: {
+          objects: [
+            {
+              key: "b-only.txt",
+              size: 32,
+              last_modified: "2025-01-01T12:00:00.000Z",
+              is_folder: false,
+            },
+          ],
+          prefixes: ["B/"],
+        },
+      },
+    });
+    await expect(page.locator("#object-tbody")).toContainText("a-only.txt");
+    await enterFolder(page, "A/");
+
+    // B joins the one live session and settles at two/B/.
+    await openNewTab(page);
+    await joinLiveSession(page);
+    await enterBucket(page, "two");
+    await expect(page.locator("#object-tbody")).toContainText("b-only.txt");
+    await enterFolder(page, "B/");
+    await expect(page.locator("#object-tbody")).toContainText("b-only.txt");
+
+    // Prove the native drop event path reaches the app before relying on it.
+    await emitDragDrop(page, "tauri://drag-enter", {
+      paths: ["/tmp/dropped.txt"],
+      position: { x: 1, y: 1 },
+    });
+    await expect(page.locator("#drop-zone-overlay")).toBeVisible();
+    await emitDragDrop(page, "tauri://drag-leave", {
+      paths: [],
+      position: { x: 0, y: 0 },
+    });
+    await expect(page.locator("#drop-zone-overlay")).toBeHidden();
+
+    // Hold A's root listing: the browser still owns B's bucket and folder.
+    await holdNextListing(page, { bucket: "one", prefix: "" });
+    const listings = await callCount(page, "list_objects");
+    await tabSelect(page, 0).click();
+    await expect.poll(() => callCount(page, "list_objects")).toBe(listings + 1);
+
+    const uploads = await callCount(page, "pick_upload_files");
+    await page.evaluate(() =>
+      (document.activeElement as HTMLElement | null)?.blur(),
+    );
+    await page.keyboard.press("Control+u");
+    await emitDragDrop(page, "tauri://drag-drop", {
+      paths: ["/tmp/dropped.txt"],
+      position: { x: 1, y: 1 },
+    });
+    await page.evaluate(
+      () => new Promise<void>((resolve) => setTimeout(resolve, 0)),
+    );
+    expect(await callCount(page, "pick_upload_files")).toBe(uploads);
+
+    // The held root fails: A must not expose B or capture B as its own view.
+    await releaseHeldListings(page, "Mock root listing failed");
+    await expect(page.locator("#status")).toContainText(
+      "Mock root listing failed",
+    );
+    await expect(
+      page.locator(".breadcrumb__segment", { hasText: "two" }),
+    ).toHaveCount(0);
+    await expect(page.locator("#object-tbody")).not.toContainText("b-only.txt");
+
+    await tabSelect(page, 1).click();
+    await expect(tabSelect(page, 1)).toHaveAttribute("aria-selected", "true");
+    await expect(
+      page.locator(".breadcrumb__segment", { hasText: "two" }),
+    ).toBeVisible();
+    await expect(page.locator("#object-tbody")).toContainText("b-only.txt");
+
+    // Returning to A retries A's own location; B must not have been saved into it.
+    await tabSelect(page, 0).click();
+    await expect(tabSelect(page, 0)).toHaveAttribute("aria-selected", "true");
+    await expect(
+      page.locator(".breadcrumb__segment", { hasText: "one" }),
+    ).toBeVisible();
+    await expect(page.locator("#object-tbody")).toContainText("a-only.txt");
+    await expect(page.locator("#object-tbody")).not.toContainText("b-only.txt");
+
+    // A drop that reached B would have queued an upload under B/ by now.
+    const droppedLeak = (await readMockCallLog(page)).filter(
+      (call) =>
+        ["object_exists", "head_object", "upload_object"].includes(
+          call.command,
+        ) && JSON.stringify(call.args).includes("dropped.txt"),
+    );
+    expect(droppedLeak).toEqual([]);
+    await expect(page.locator("#transfer-list")).not.toContainText(
+      "dropped.txt",
+    );
+
+    await saveArtifact(
+      page,
+      testInfo,
+      ARTIFACT_SUITE,
+      "delayed-restore-upload-guard",
+      await readMockCallLog(page),
+    );
+  });
+
+  test("a failed folder restore blocks root upload and keeps a manually chosen folder", async ({
+    page,
+  }, testInfo) => {
+    await openMockListing(page, {
+      bookmarks: [PRODUCTION],
+      objectCount: 1,
+      prefixes: ["left/", "right/", "fresh/"],
+    });
+    await enterBucket(page, "layout-test-bucket");
+    await enterFolder(page, "left/");
+
+    await openNewTab(page);
+    await joinLiveSession(page);
+    await enterBucket(page, "layout-test-bucket");
+    await enterFolder(page, "right/");
+
+    const droppedCalls = async () =>
+      (await readMockCallLog(page)).filter(
+        (call) =>
+          ["object_exists", "head_object", "upload_object"].includes(
+            call.command,
+          ) && JSON.stringify(call.args).includes("dropped.txt"),
+      );
+
+    // Hold only the nonempty left/ listing; the bucket root must commit first.
+    await holdNextListing(page, { prefix: "left/" });
+    const beforeRestore = (await readMockCallLog(page)).length;
+    await tabSelect(page, 0).click();
+    await expect
+      .poll(async () => {
+        const calls = (await readMockCallLog(page)).slice(beforeRestore);
+        return (
+          calls.some(
+            (call) =>
+              call.command === "list_objects" &&
+              String((call.args as { prefix?: unknown }).prefix) === "",
+          ) &&
+          calls.some(
+            (call) =>
+              call.command === "list_objects" &&
+              String((call.args as { prefix?: unknown }).prefix) === "left/",
+          )
+        );
+      })
+      .toBe(true);
+
+    // Held: neither the shortcut nor a drop may reach a picker or upload.
+    await grantMockDroppedUploadFiles(page, [
+      { name: "dropped.txt", size: 12 },
+    ]);
+    const uploads = await callCount(page, "pick_upload_files");
+    await page.evaluate(() =>
+      (document.activeElement as HTMLElement | null)?.blur(),
+    );
+    await page.keyboard.press("Control+u");
+    await emitDragDrop(page, "tauri://drag-drop", {
+      paths: ["/tmp/dropped.txt"],
+      position: { x: 1, y: 1 },
+    });
+    await page.evaluate(
+      () => new Promise<void>((resolve) => setTimeout(resolve, 0)),
+    );
+    expect(await callCount(page, "pick_upload_files")).toBe(uploads);
+    expect(await droppedCalls()).toEqual([]);
+
+    // The failure clears every intermediate destination: no root crumb or rows,
+    // only the Retry row and the sidebar.
+    await releaseHeldListings(page, "Mock folder listing failed");
+    await expect(page.locator("#status")).toContainText(
+      "Mock folder listing failed",
+    );
+    const retryRow = page.locator("#object-tbody [data-nav-error]");
+    await expect(retryRow).toBeVisible();
+    await expect(retryRow.getByRole("button", { name: "Retry" })).toBeVisible();
+    await expect(page.locator(".breadcrumb__segment")).toHaveCount(0);
+    await expect(page.locator("#object-tbody .object-row")).toHaveCount(0);
+    await expect(
+      page.locator("#bucket-list .list__item-btn", {
+        hasText: "layout-test-bucket",
+      }),
+    ).toBeVisible();
+    await expect(page.locator("#transfer-list")).not.toContainText(
+      "dropped.txt",
+    );
+
+    // Failed: the empty surface is not a root upload destination either.
+    await grantMockDroppedUploadFiles(page, [
+      { name: "dropped.txt", size: 12 },
+    ]);
+    const uploadsAfterError = await callCount(page, "pick_upload_files");
+    await page.evaluate(() =>
+      (document.activeElement as HTMLElement | null)?.blur(),
+    );
+    await page.keyboard.press("Control+u");
+    await emitDragDrop(page, "tauri://drag-drop", {
+      paths: ["/tmp/dropped.txt"],
+      position: { x: 1, y: 1 },
+    });
+    await page.evaluate(
+      () => new Promise<void>((resolve) => setTimeout(resolve, 0)),
+    );
+    expect(await callCount(page, "pick_upload_files")).toBe(uploadsAfterError);
+    expect(await droppedCalls()).toEqual([]);
+    await expect(page.locator("#transfer-list")).not.toContainText(
+      "dropped.txt",
+    );
+
+    // Re-open the bucket explicitly, then choose fresh/ as the recovery.
+    await enterBucket(page, "layout-test-bucket");
+    await enterFolder(page, "fresh/");
+
+    await tabSelect(page, 1).click();
+    await expect(tabSelect(page, 1)).toHaveAttribute("aria-selected", "true");
+    await expect(
+      page.locator(".breadcrumb__segment", { hasText: "right" }),
+    ).toBeVisible();
+    await tabSelect(page, 0).click();
+    await expect(tabSelect(page, 0)).toHaveAttribute("aria-selected", "true");
+    await expect(
+      page.locator(".breadcrumb__segment", { hasText: "fresh" }),
+    ).toBeVisible();
+    await expect(page.locator("#transfer-list")).not.toContainText(
+      "dropped.txt",
+    );
+
+    await saveArtifact(
+      page,
+      testInfo,
+      ARTIFACT_SUITE,
+      "failed-folder-restore-manual-folder",
+      await readMockCallLog(page),
+    );
+  });
+
+  test("a stale A root response after B is restored does not navigate A again", async ({
+    page,
+  }, testInfo) => {
+    await openMockListing(page, {
+      bookmarks: [PRODUCTION],
+      objectCount: 1,
+      prefixes: ["one/", "two/"],
+    });
+    await enterBucket(page, "layout-test-bucket");
+    await enterFolder(page, "one/");
+    await expect(
+      page.locator(".breadcrumb__segment", { hasText: "one" }),
+    ).toBeVisible();
+
+    // B joins the same session and fully restores two/.
+    await openNewTab(page);
+    await joinLiveSession(page);
+    await enterBucket(page, "layout-test-bucket");
+    await enterFolder(page, "two/");
+    await expect(
+      page.locator(".breadcrumb__segment", { hasText: "two" }),
+    ).toBeVisible();
+
+    // Hold A's root response, then finish B's restore while A is still in flight.
+    await holdNextListing(page, { prefix: "" });
+    const listings = await callCount(page, "list_objects");
+    await tabSelect(page, 0).click();
+    await expect.poll(() => callCount(page, "list_objects")).toBe(listings + 1);
+    await tabSelect(page, 1).click();
+    await expect(tabSelect(page, 1)).toHaveAttribute("aria-selected", "true");
+    await expect(
+      page.locator(".breadcrumb__segment", { hasText: "two" }),
+    ).toBeVisible();
+    await expect(page.locator("#object-tbody")).toBeVisible();
+
+    // B is fully restored, so its upload shortcut must reach the picker while
+    // A's stale root is still held. The picker returns no files, so nothing
+    // uploads.
+    const pickers = await callCount(page, "pick_upload_files");
+    const uploadObjects = await callCount(page, "upload_object");
+    await page.evaluate(() =>
+      (document.activeElement as HTMLElement | null)?.blur(),
+    );
+    await page.keyboard.press("Control+u");
+    await expect
+      .poll(() => callCount(page, "pick_upload_files"))
+      .toBe(pickers + 1);
+    expect(await callCount(page, "upload_object")).toBe(uploadObjects);
+
+    const beforeRelease = (await readMockCallLog(page)).length;
+    await releaseHeldListings(page);
+    const afterRelease = (await readMockCallLog(page)).slice(beforeRelease);
+
+    // A's stale continuation must not issue its folder listing or repaint B.
+    expect(
+      afterRelease.filter(
+        (call) =>
+          call.command === "list_objects" &&
+          String((call.args as { prefix?: unknown }).prefix) === "one/",
+      ),
+    ).toEqual([]);
+    await expect(tabSelect(page, 1)).toHaveAttribute("aria-selected", "true");
+    await expect(
+      page.locator(".breadcrumb__segment", { hasText: "two" }),
+    ).toBeVisible();
+
+    await saveArtifact(
+      page,
+      testInfo,
+      ARTIFACT_SUITE,
+      "stale-root-after-restore",
+      await readMockCallLog(page),
+    );
+  });
+
+  test("closing a drafted tab and disconnecting the live tab clears revealed secrets", async ({
+    page,
+  }, testInfo) => {
+    await openMockListing(page, { bookmarks: [PRODUCTION] });
+    await openNewTab(page);
+
+    const endpoint = "https://draft-secret.example.test";
+    const secret = "fake-reveal-secret-123";
+    const token = "fake-reveal-token-456";
+    await page.locator("#conn-endpoint").fill(endpoint);
+    await page.locator("#conn-access-key").fill("draft-access-key");
+    await page.locator("#conn-secret-key").fill(secret);
+    await page.locator("#conn-session-token").fill(token);
+    await page.locator("#secret-key-toggle").click();
+    await page.locator("#session-token-toggle").click();
+    await expect(page.locator("#conn-secret-key")).toHaveAttribute(
+      "type",
+      "text",
+    );
+    await expect(page.locator("#conn-session-token")).toHaveAttribute(
+      "type",
+      "text",
+    );
+    await expect(page.locator("#conn-secret-key")).toHaveValue(secret);
+    await expect(page.locator("#conn-session-token")).toHaveValue(token);
+
+    await tabClose(page, 1).click();
+    await expect(tabs(page)).toHaveCount(1);
+    await expect(page.locator("#main-layout")).toBeVisible();
+
+    await page.locator("#conn-switcher-btn").click();
+    await page.locator("#conn-switcher-disconnect").click();
+    await expect(page.locator("#connection-screen")).toBeVisible();
+    await expect(page.locator("#main-layout")).toBeHidden();
+
+    await expect(page.locator("#conn-secret-key")).toHaveValue("");
+    await expect(page.locator("#conn-session-token")).toHaveValue("");
+    await expect(page.locator("#conn-secret-key")).toHaveAttribute(
+      "type",
+      "password",
+    );
+    await expect(page.locator("#conn-session-token")).toHaveAttribute(
+      "type",
+      "password",
+    );
+    await expect(page.locator("#secret-key-toggle")).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+    await expect(page.locator("#session-token-toggle")).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+
+    const leaked = await page.evaluate(() => ({
+      inputs: Array.from(document.querySelectorAll("input"))
+        .map((input) => input.value)
+        .join("\n"),
+      local: JSON.stringify(localStorage),
+      session: JSON.stringify(sessionStorage),
+      markup: document.body.innerHTML,
+    }));
+    for (const haystack of [
+      leaked.inputs,
+      leaked.local,
+      leaked.session,
+      leaked.markup,
+    ]) {
+      expect(haystack).not.toContain(secret);
+      expect(haystack).not.toContain(token);
+    }
+
+    await saveArtifact(
+      page,
+      testInfo,
+      ARTIFACT_SUITE,
+      "closed-draft-secrets-cleared",
+      await readMockCallLog(page),
+    );
+  });
+
+  test("a connect whose teardown is delayed binds its initiator, not a tab clicked meanwhile", async ({
+    page,
+  }, testInfo) => {
+    await openMockListing(page, {
+      bookmarks: [PRODUCTION, STAGING],
+      holdDisconnect: true,
+    });
+    await openNewTab(page);
+    await joinLiveSession(page);
+    await openNewTab(page);
+    await expect(tabs(page)).toHaveCount(3);
+
+    // C starts the cross-server connect; its teardown of A's session is held.
+    await page
+      .locator("#conn-saved-list .bookmark-item", { hasText: "Staging" })
+      .locator(".bookmark-item__connect")
+      .click();
+    await expect.poll(() => callCount(page, "disconnect")).toBe(1);
+
+    // The user tries to visit B while the old disconnect is still in flight.
+    // Whether that click is accepted or refused, it must not steal C's session.
+    await tabSelect(page, 1).click();
+
+    await releaseMockDisconnect(page);
+    await expect.poll(() => callCount(page, "connect")).toBe(2);
+
+    // The session belongs to C; the tabs clicked during the delay keep Production.
+    await expect(tabSelect(page, 2)).toContainText("Staging");
+    await expect(tabs(page).nth(2)).toHaveAttribute("data-live", "true");
+    for (const index of [0, 1]) {
+      await expect(tabSelect(page, index)).toContainText("Production");
+      await expect(tabs(page).nth(index)).toHaveAttribute("data-live", "false");
+    }
+
+    await saveArtifact(
+      page,
+      testInfo,
+      ARTIFACT_SUITE,
+      "delayed-teardown-initiator",
+      await readMockCallLog(page),
+    );
+  });
+
+  test("a cancelled held connect does not publish into a new tab", async ({
+    page,
+  }, testInfo) => {
+    await installLayoutTauriMock(page, { bookmarks: [PRODUCTION] });
+    await installReleasableConnectGate(page);
+    await page.goto("/");
+    await expect(page.locator("#connection-screen")).toBeVisible();
+    await page.locator("#conn-endpoint").fill(ENDPOINT);
+    await page.locator("#conn-access-key").fill(ACCESS_KEY);
+    await page.locator("#conn-secret-key").fill(SECRET);
+    await page.locator("#connect-btn").click();
+    await expect.poll(() => connectIsHeld(page)).toBe(true);
+    await expect(page.locator("#connect-btn")).toHaveText("Cancel");
+
+    // Cancel while the native response is still held, then open a new tab before
+    // that response can arrive.
+    await page.locator("#connect-btn").click();
+    await expect(page.locator("#connect-btn")).toHaveText("Connect");
+    await tabNew(page).click();
+    await expect(tabs(page)).toHaveCount(2);
+    await expect(tabSelect(page, 1)).toHaveAttribute("aria-selected", "true");
+
+    await releaseHeldConnect(page);
+    await expect.poll(() => callCount(page, "disconnect")).toBe(1);
+    await expect(page.locator("#main-layout")).toBeHidden();
+    await expect(page.locator("#connection-screen")).toBeVisible();
+    await expect(tabSelect(page, 0)).toHaveText("New tab");
+    await expect(tabSelect(page, 1)).toHaveText("New tab");
+    expect(await callCount(page, "connect")).toBe(1);
+
+    await saveArtifact(
+      page,
+      testInfo,
+      ARTIFACT_SUITE,
+      "cancelled-held-connect-new-tab",
+      await readMockCallLog(page),
+    );
+  });
+
+  test("a failed bucket list after connect leaves the form editable, the error visible, and tabs usable", async ({
+    page,
+  }, testInfo) => {
+    await installLayoutTauriMock(page, {
+      bookmarks: [PRODUCTION],
+      errors: { list_buckets: "Mock list_buckets failed" },
+    });
+    await page.goto("/");
+    await expect(page.locator("#connection-screen")).toBeVisible();
+    await page.locator("#conn-endpoint").fill(ENDPOINT);
+    await page.locator("#conn-access-key").fill(ACCESS_KEY);
+    await page.locator("#conn-secret-key").fill(SECRET);
+    await page.locator("#connect-btn").click();
+
+    await expect(page.locator("#conn-form-error")).toContainText(
+      "Mock list_buckets failed",
+    );
+    await expect(page.locator("#main-layout")).toBeHidden();
+    await expect(page.locator("#connect-btn")).toHaveText("Connect");
+    await expect(page.locator("#connect-btn")).toBeEnabled();
+    await expect(page.locator("#conn-endpoint")).toBeEnabled();
+    await page
+      .locator("#conn-endpoint")
+      .fill("https://retry-target.example.test");
+    await expect(page.locator("#conn-endpoint")).toHaveValue(
+      "https://retry-target.example.test",
+    );
+    expect(await callCount(page, "connect")).toBe(1);
+
+    await tabNew(page).click();
+    await expect(tabs(page)).toHaveCount(2);
+    await expect(tabSelect(page, 1)).toHaveAttribute("aria-selected", "true");
+    await tabSelect(page, 0).click();
+    await expect(tabSelect(page, 0)).toHaveAttribute("aria-selected", "true");
+    await expect(page.locator("#connection-screen")).toBeVisible();
+
+    await saveArtifact(
+      page,
+      testInfo,
+      ARTIFACT_SUITE,
+      "list-buckets-failure-form",
+      await readMockCallLog(page),
+    );
+  });
+
+  test("an SFTP lost connection during a same-session tab restore disconnects and offers reconnect", async ({
+    page,
+  }, testInfo) => {
+    await installLayoutTauriMock(page, {
+      bookmarks: [SFTP_FILES],
+      sftp: {
+        hostKey: "pinned-ok",
+        homePath: "/home/demo",
+        files: [
+          { path: "/home/demo", kind: "dir" },
+          { path: "/home/demo/notes.txt", kind: "file", text: "hello" },
+        ],
+      },
+    });
+    await page.goto("/");
+    await page
+      .locator("#conn-saved-list .bookmark-item", { hasText: "Files" })
+      .locator(".bookmark-item__connect")
+      .click();
+    await expect(page.locator("#main-layout")).toBeVisible();
+    await expect(page.locator("#object-tbody")).toContainText("notes.txt");
+
+    // A second tab joins the same SFTP session.
+    await openNewTab(page);
+    await page
+      .locator("#conn-saved-list .bookmark-item", { hasText: "Files" })
+      .locator(".bookmark-item__connect")
+      .click();
+    await expect(page.locator("#main-layout")).toBeVisible();
+    await expect(page.locator("#object-tbody")).toContainText("notes.txt");
+    await expect(tabs(page)).toHaveCount(2);
+
+    await failNextSftp(page, "sftp_list_dir", "SFTP connection lost: test");
+    await tabSelect(page, 0).click();
+
+    await expect.poll(() => callCount(page, "disconnect")).toBe(1);
+    await expect(page.locator("#main-layout")).toBeHidden();
+    await expect(page.locator("#connection-screen")).toBeVisible();
+    await expect(page.locator("#conn-sftp-host")).toBeVisible();
+    await expect(page.locator("#conn-sftp-host")).toHaveValue(
+      "files.example.test",
+    );
+    await expect(page.locator("#conn-sftp-username")).toHaveValue("demo");
+    await expect(page.locator("#status")).toContainText(
+      "SFTP connection was lost",
+    );
+    await expect(page.locator("#connect-btn")).toHaveText("Connect");
+    await expect(page.locator("#connect-btn")).toBeEnabled();
+    await expect(tabs(page)).toHaveCount(2);
+
+    await saveArtifact(
+      page,
+      testInfo,
+      ARTIFACT_SUITE,
+      "sftp-lost-on-tab-restore",
+      await readMockCallLog(page),
+    );
+  });
+
+  test("a cross-server saved reconnect restores filters, sort, and back/forward history", async ({
+    page,
+  }, testInfo) => {
+    await openMockListing(page, {
+      bookmarks: [PRODUCTION, STAGING],
+      objectCount: 3,
+      prefixes: ["archive/", "logs/"],
+    });
+    await enterBucket(page, "layout-test-bucket");
+    await enterFolder(page, "archive/");
+    await enterFolder(page, "logs/");
+    await page.locator("#nav-back").click();
+    await expect(
+      page.locator(".breadcrumb__segment", { hasText: "archive" }),
+    ).toBeVisible();
+    await page.locator("#filter-input").fill("000");
+    await page.locator('th[data-sort="size"] .sort-trigger').click();
+    await expect(page.locator('th[data-sort="size"]')).toHaveAttribute(
+      "aria-sort",
+      "descending",
+    );
+
+    // B takes the live session on the other server; A keeps its view.
+    await openNewTab(page);
+    await page
+      .locator("#conn-saved-list .bookmark-item", { hasText: "Staging" })
+      .locator(".bookmark-item__connect")
+      .click();
+    await expect(page.locator("#main-layout")).toBeVisible();
+    await expect(tabs(page).nth(1)).toHaveAttribute("data-live", "true");
+    await expect(tabSelect(page, 1)).toContainText("Staging");
+    const connects = await callCount(page, "connect");
+
+    // Returning to A reconnects its saved server and restores the whole view.
+    await tabSelect(page, 0).click();
+    await expect(tabSelect(page, 0)).toHaveAttribute("aria-selected", "true");
+    await expect(tabs(page).nth(0)).toHaveAttribute("data-live", "true");
+    await expect.poll(() => callCount(page, "connect")).toBe(connects + 1);
+    await expect(
+      page.locator(".breadcrumb__segment", { hasText: "archive" }),
+    ).toBeVisible();
+    await expect(page.locator("#filter-input")).toHaveValue("000");
+    await expect(page.locator('th[data-sort="size"]')).toHaveAttribute(
+      "aria-sort",
+      "descending",
+    );
+    await expect(page.locator("#nav-back")).toBeEnabled();
+    await expect(page.locator("#nav-forward")).toBeEnabled();
+
+    await page.locator("#nav-forward").click();
+    await expect(
+      page.locator(".breadcrumb__segment", { hasText: "logs" }),
+    ).toBeVisible();
+    await page.locator("#nav-back").click();
+    await expect(
+      page.locator(".breadcrumb__segment", { hasText: "archive" }),
+    ).toBeVisible();
+
+    await saveArtifact(
+      page,
+      testInfo,
+      ARTIFACT_SUITE,
+      "cross-server-view-restore",
       await readMockCallLog(page),
     );
   });

@@ -5,7 +5,7 @@ const connectMock = vi.fn(async () => "us-east-1");
 const disconnectMock = vi.fn(async () => true);
 const saveConnectionMock = vi.fn(async () => undefined);
 const refreshBucketsMock = vi.fn(async () => undefined);
-const selectBucketMock = vi.fn(async () => undefined);
+const selectBucketMock = vi.fn(async () => true);
 const renderBucketListMock = vi.fn();
 const renderBucketListSkeletonMock = vi.fn();
 const showEmptyStateMock = vi.fn();
@@ -46,11 +46,14 @@ vi.mock("../browser.ts", () => ({
   renderBucketList: renderBucketListMock,
   renderBucketListSkeleton: renderBucketListSkeletonMock,
   selectBucket: selectBucketMock,
+  reportNavFailure: vi.fn(),
   showEmptyState: showEmptyStateMock,
   clearSelection: clearSelectionMock,
   clearNavHistory: clearNavHistoryMock,
+  prepareTabListingRestore: vi.fn(),
   readLastBucket: readLastBucketMock,
-  navigateToFolder: vi.fn(async () => undefined),
+  navigateToFolder: vi.fn(async () => true),
+  currentNavigationGeneration: vi.fn(() => 0),
   captureNavHistory: vi.fn(() => ({ entries: [], index: -1 })),
   restoreNavHistory: vi.fn(),
   setListingSort: vi.fn(),
@@ -101,6 +104,7 @@ vi.mock("../inspector.ts", () => ({
 async function publishSessionLikeConnect(endpoint?: string): Promise<string> {
   const { state } = await import("../state.ts");
   state.connected = true;
+  state.connecting = false;
   state.protocol = "s3";
   state.endpoint = endpoint ?? "https://alpha.example.com";
   state.connectionId = "conn-test";
@@ -125,6 +129,8 @@ function renderFixture(): void {
     <button type="button" id="reconnect-card-btn">Reconnect</button>
     <button id="bookmark-save-btn"><span id="bookmark-save-icon" class="lucide-icon"></span>Save connection</button>
     <p id="conn-form-error" hidden></p>
+    <input id="filter-input" />
+    <input id="bucket-filter-input" />
     <span id="status"></span>
   `;
 }
@@ -136,7 +142,7 @@ describe("connection UX polish", () => {
     disconnectMock.mockReset().mockResolvedValue(true);
     saveConnectionMock.mockReset().mockResolvedValue(undefined);
     refreshBucketsMock.mockReset().mockResolvedValue(undefined);
-    selectBucketMock.mockReset().mockResolvedValue(undefined);
+    selectBucketMock.mockReset().mockResolvedValue(true);
     renderBucketListMock.mockReset();
     renderBucketListSkeletonMock.mockReset();
     showEmptyStateMock.mockReset();
@@ -637,7 +643,7 @@ describe("connect shows the layout before restoring the last bucket", () => {
     readLastBucketMock.mockReset().mockReturnValue("bucket-a");
     selectBucketMock
       .mockReset()
-      .mockImplementation(() => new Promise<undefined>(() => undefined));
+      .mockImplementation(() => new Promise<boolean>(() => undefined));
     const { state } = await import("../state.ts");
     state.connected = false;
     state.connecting = false;
@@ -663,7 +669,10 @@ describe("connect shows the layout before restoring the last bucket", () => {
         "flex",
       );
     });
-    expect(selectBucketMock).toHaveBeenCalledWith("bucket-a");
+    expect(selectBucketMock).toHaveBeenCalledWith(
+      "bucket-a",
+      expect.objectContaining({ internalRestore: true }),
+    );
     expect(document.getElementById("connection-screen")!.style.display).toBe(
       "none",
     );
@@ -679,7 +688,10 @@ describe("connect shows the layout before restoring the last bucket", () => {
     void app.handleConnect();
 
     await vi.waitFor(() => {
-      expect(selectBucketMock).toHaveBeenCalledWith("bucket-a");
+      expect(selectBucketMock).toHaveBeenCalledWith(
+        "bucket-a",
+        expect.objectContaining({ internalRestore: true }),
+      );
     });
     expect(tabs.getActiveTab().settled).toBe(false);
   });
@@ -711,18 +723,23 @@ describe("connect shows the layout before restoring the last bucket", () => {
     let finishSelect: (() => void) | undefined;
     selectBucketMock.mockImplementationOnce(
       () =>
-        new Promise<undefined>((resolve) => {
+        new Promise<boolean>((resolve) => {
           finishSelect = () => {
             state.currentBucket = "bucket-a";
-            resolve(undefined);
+            resolve(true);
           };
         }),
     );
 
     const restoring = app.handleConnect();
     await vi.waitFor(() => {
-      expect(selectBucketMock).toHaveBeenCalledWith("bucket-a");
+      expect(selectBucketMock).toHaveBeenCalledWith(
+        "bucket-a",
+        expect.objectContaining({ internalRestore: true }),
+      );
     });
+    // Connect ownership ends at publish; a slow listing must not block tabs.
+    expect(app.isConnectionWorkInFlight()).toBe(false);
     // The user clicks another tab while the bucket listing is pending.
     const other = tabs.createTab();
     expect(other).not.toBeNull();
@@ -1395,5 +1412,641 @@ describe("workspace tabs over the live session", () => {
     expect(view).not.toBeNull();
     expect(view?.bucket).toBe("bucket-a");
     expect(JSON.stringify(tabs.getTabs())).not.toContain(SECRET);
+  });
+});
+
+function deferred<T>(): {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (reason: unknown) => void;
+} {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+const tabView = (
+  bucket: string,
+  prefix: string,
+  overrides: Partial<{
+    filterText: string;
+    bucketFilterText: string;
+    sortColumn: "name" | "size" | "modified";
+    sortAsc: boolean;
+    history: Array<{ bucket: string; prefix: string }>;
+    historyIndex: number;
+  }> = {},
+) => ({
+  bucket,
+  prefix,
+  history: overrides.history ?? [],
+  historyIndex: overrides.historyIndex ?? -1,
+  sortColumn: overrides.sortColumn ?? ("name" as const),
+  sortAsc: overrides.sortAsc ?? true,
+  filterText: overrides.filterText ?? "",
+  bucketFilterText: overrides.bucketFilterText ?? "",
+});
+
+describe("workspace tab transition and connect ownership", () => {
+  const ENDPOINT = "https://alpha.example.com";
+  const OTHER_ENDPOINT = "https://beta.example.com";
+  const ACCESS_KEY = "AKIA-TRANSITION";
+  const SECRET = "transition-secret";
+
+  async function connectAlpha(): Promise<{
+    app: typeof import("../app-connection.ts");
+    tabs: typeof import("../tabs.ts");
+    state: typeof import("../state.ts").state;
+  }> {
+    renderFixture();
+    const app = await import("../app-connection.ts");
+    const tabs = await import("../tabs.ts");
+    const { state } = await import("../state.ts");
+    const endpointInput = document.getElementById(
+      "conn-endpoint",
+    ) as HTMLInputElement;
+    const accessInput = document.getElementById(
+      "conn-access-key",
+    ) as HTMLInputElement;
+    const secretInput = document.getElementById(
+      "conn-secret-key",
+    ) as HTMLInputElement;
+    endpointInput.value = ENDPOINT;
+    accessInput.value = ACCESS_KEY;
+    secretInput.value = SECRET;
+    await app.handleConnect();
+    state.buckets = [{ name: "bucket-a", creation_date: "2024-01-01" }];
+    return { app, tabs, state };
+  }
+
+  beforeEach(async () => {
+    vi.resetModules();
+    connectMock.mockReset().mockImplementation(publishSessionLikeConnect);
+    disconnectMock.mockReset().mockResolvedValue(true);
+    saveConnectionMock.mockReset().mockResolvedValue(undefined);
+    refreshBucketsMock.mockReset().mockResolvedValue(undefined);
+    selectBucketMock.mockReset().mockResolvedValue(true);
+    showConfirmMock.mockReset().mockResolvedValue(true);
+    requestCloseInspectorMock.mockReset().mockResolvedValue(true);
+    readLastBucketMock.mockReset().mockReturnValue(null);
+    const { state } = await import("../state.ts");
+    const browser = await import("../browser.ts");
+    vi.mocked(browser.prepareTabListingRestore).mockImplementation(() => {
+      state.currentBucket = "";
+      state.currentPrefix = "";
+      state.objects = [];
+      state.prefixes = [];
+      state.filterText = "";
+      state.bucketFilterText = "";
+    });
+  });
+
+  it("gates mutations and clears the previous tab's listing while a restore is pending", async () => {
+    const { app, tabs, state } = await connectAlpha();
+    const browser = await import("../browser.ts");
+    const pending = deferred<boolean>();
+    selectBucketMock.mockImplementationOnce(() => pending.promise);
+
+    state.buckets = [
+      { name: "one", creation_date: "2024-01-01" },
+      { name: "two", creation_date: "2024-01-01" },
+    ];
+    const a = tabs.getActiveTab();
+    const b = tabs.createTab();
+    expect(b).not.toBeNull();
+    tabs.bindActiveTab({
+      protocol: "s3",
+      endpoint: ENDPOINT,
+      accessKey: ACCESS_KEY,
+    });
+    tabs.setTabView(a.id, tabView("one", "A/"));
+    tabs.setTabView(b!.id, tabView("two", "B/"));
+    state.currentBucket = "two";
+    state.currentPrefix = "B/";
+    state.objects = [
+      {
+        key: "B/file.txt",
+        size: 1,
+        last_modified: "2024-01-01",
+        is_folder: false,
+      },
+    ];
+    app.refreshConnectionSurface();
+    tabs.setActiveTab(a.id);
+
+    const restoring = app.restoreActiveTabLocation();
+    await vi.waitFor(() =>
+      expect(selectBucketMock).toHaveBeenCalledWith(
+        "one",
+        expect.objectContaining({ internalRestore: true }),
+      ),
+    );
+
+    const { isBrowserActive, isTabTransitionActive } =
+      await import("../state.ts");
+    expect(isTabTransitionActive()).toBe(true);
+    expect(isBrowserActive()).toBe(false);
+    expect(state.objects).toEqual([]);
+    expect(vi.mocked(browser.prepareTabListingRestore)).toHaveBeenCalled();
+
+    pending.reject(new Error("bucket listing failed"));
+    await restoring;
+
+    expect(isTabTransitionActive()).toBe(false);
+    expect(state.currentBucket).toBe("");
+    expect(state.objects).toEqual([]);
+    expect(tabs.getTab(a.id)?.settled).toBe(false);
+    expect(tabs.getTab(a.id)?.view).toEqual(tabView("one", "A/"));
+    expect(vi.mocked(browser.navigateToFolder)).not.toHaveBeenCalled();
+    expect(vi.mocked(browser.reportNavFailure)).toHaveBeenCalledWith(
+      expect.stringContaining("Failed to open this tab's location"),
+      expect.any(Function),
+    );
+
+    // Leaving a failed restore must not write the cleared listing over A's view.
+    app.captureActiveTabView();
+    expect(tabs.getTab(a.id)?.view).toEqual(tabView("one", "A/"));
+  });
+
+  it("does not navigate the losing restore after another restore commits the same bucket", async () => {
+    const { app, tabs, state } = await connectAlpha();
+    const browser = await import("../browser.ts");
+    const a = tabs.getActiveTab();
+    const b = tabs.createTab();
+    tabs.bindActiveTab({
+      protocol: "s3",
+      endpoint: ENDPOINT,
+      accessKey: ACCESS_KEY,
+    });
+    tabs.setTabView(a.id, tabView("bucket-a", "A/"));
+    tabs.setTabView(b!.id, tabView("bucket-a", "B/"));
+    tabs.setActiveTab(a.id);
+
+    const staleBucket = deferred<boolean>();
+    selectBucketMock.mockImplementationOnce(() => staleBucket.promise);
+    const restoringA = app.restoreActiveTabLocation();
+    await vi.waitFor(() =>
+      expect(selectBucketMock).toHaveBeenCalledWith(
+        "bucket-a",
+        expect.objectContaining({ internalRestore: true }),
+      ),
+    );
+
+    // B owns the newer restore and commits the same bucket at B/.
+    tabs.setActiveTab(b!.id);
+    selectBucketMock.mockImplementationOnce(async () => {
+      state.currentBucket = "bucket-a";
+      state.currentPrefix = "";
+      return true;
+    });
+    vi.mocked(browser.navigateToFolder).mockImplementationOnce(
+      async (prefix: string) => {
+        state.currentPrefix = prefix;
+        return true;
+      },
+    );
+    await app.restoreActiveTabLocation();
+    expect(state.currentPrefix).toBe("B/");
+    expect(vi.mocked(browser.navigateToFolder)).toHaveBeenLastCalledWith(
+      "B/",
+      expect.objectContaining({ expectedNavigationGeneration: 0 }),
+    );
+
+    staleBucket.resolve(false);
+    await restoringA;
+
+    // A's delayed root selection resolved after B committed; it must not add
+    // A's folder on top of B's listing.
+    expect(vi.mocked(browser.navigateToFolder)).toHaveBeenCalledTimes(1);
+    expect(state.currentPrefix).toBe("B/");
+    expect(tabs.getTab(a.id)?.view).toEqual(tabView("bucket-a", "A/"));
+    expect(tabs.getTab(b!.id)?.settled).toBe(true);
+  });
+
+  it("reserves the active tab through teardown so a later tab click cannot take the bind", async () => {
+    const { app, tabs, state } = await connectAlpha();
+    const c = tabs.createTab();
+    expect(c).not.toBeNull();
+    app.refreshConnectionSurface();
+    (document.getElementById("conn-endpoint") as HTMLInputElement).value =
+      OTHER_ENDPOINT;
+    (document.getElementById("conn-access-key") as HTMLInputElement).value =
+      ACCESS_KEY;
+    (document.getElementById("conn-secret-key") as HTMLInputElement).value =
+      SECRET;
+
+    const teardown = deferred<boolean>();
+    disconnectMock.mockImplementationOnce(async () => {
+      state.connected = false;
+      state.connectionId = "";
+      state.endpoint = "";
+      return teardown.promise;
+    });
+
+    const connecting = app.handleConnect();
+    await vi.waitFor(() => expect(disconnectMock).toHaveBeenCalledTimes(1));
+    expect(app.isConnectionWorkInFlight()).toBe(true);
+
+    // A tab click that slipped past the controller would select B here.
+    const b = tabs.createTab();
+    expect(b).not.toBeNull();
+    teardown.resolve(true);
+    await connecting;
+
+    expect(tabs.getActiveTab().id).toBe(c!.id);
+    expect(tabs.getTab(c!.id)?.identity).toEqual({
+      protocol: "s3",
+      endpoint: OTHER_ENDPOINT,
+      accessKey: ACCESS_KEY,
+    });
+    expect(tabs.getTab(b!.id)?.identity).toBeNull();
+    expect(app.isConnectionWorkInFlight()).toBe(false);
+  });
+
+  it("restores the form after a bucket listing failure even though cleanup bumped the generation", async () => {
+    renderFixture();
+    const app = await import("../app-connection.ts");
+    const { state } = await import("../state.ts");
+    refreshBucketsMock.mockRejectedValueOnce(new Error("list failed"));
+    disconnectMock.mockImplementationOnce(async () => {
+      state.connected = false;
+      state.connectionId = "";
+      state.endpoint = "";
+      return true;
+    });
+    (document.getElementById("conn-endpoint") as HTMLInputElement).value =
+      ENDPOINT;
+    (document.getElementById("conn-access-key") as HTMLInputElement).value =
+      ACCESS_KEY;
+    (document.getElementById("conn-secret-key") as HTMLInputElement).value =
+      SECRET;
+
+    await app.handleConnect();
+
+    expect(state.connected).toBe(false);
+    expect(state.connecting).toBe(false);
+    expect(app.isConnectionWorkInFlight()).toBe(false);
+    const button = document.getElementById("connect-btn") as HTMLButtonElement;
+    expect(button.dataset.busy).toBeUndefined();
+    expect(button.textContent).toBe("Connect");
+    expect(
+      (document.getElementById("conn-secret-key") as HTMLInputElement).disabled,
+    ).toBe(false);
+    expect(
+      (document.getElementById("conn-form-error") as HTMLElement).textContent,
+    ).toContain("Connection failed: list failed");
+  });
+
+  it("restores filters, sort, and history after a cross-server reconnect", async () => {
+    renderFixture();
+    const app = await import("../app-connection.ts");
+    const tabs = await import("../tabs.ts");
+    const browser = await import("../browser.ts");
+    const { state } = await import("../state.ts");
+    const history = [
+      { bucket: "bucket-a", prefix: "" },
+      { bucket: "bucket-a", prefix: "docs/" },
+    ];
+    tabs.bindActiveTab({
+      protocol: "s3",
+      endpoint: ENDPOINT,
+      accessKey: ACCESS_KEY,
+    });
+    const tab = tabs.getActiveTab();
+    tabs.setTabView(
+      tab.id,
+      tabView("bucket-a", "docs/", {
+        filterText: "report",
+        bucketFilterText: "prod",
+        sortColumn: "size",
+        sortAsc: false,
+        history,
+        historyIndex: 1,
+      }),
+    );
+    state.buckets = [{ name: "bucket-a", creation_date: "2024-01-01" }];
+    selectBucketMock.mockImplementationOnce(async () => {
+      state.currentBucket = "bucket-a";
+      state.currentPrefix = "";
+      return true;
+    });
+    vi.mocked(browser.navigateToFolder).mockImplementationOnce(
+      async (prefix: string) => {
+        state.currentPrefix = prefix;
+        return true;
+      },
+    );
+    (document.getElementById("conn-endpoint") as HTMLInputElement).value =
+      ENDPOINT;
+    (document.getElementById("conn-access-key") as HTMLInputElement).value =
+      ACCESS_KEY;
+    (document.getElementById("conn-secret-key") as HTMLInputElement).value =
+      SECRET;
+
+    await app.handleConnect();
+
+    expect(state.currentBucket).toBe("bucket-a");
+    expect(state.currentPrefix).toBe("docs/");
+    expect(state.filterText).toBe("report");
+    expect(state.bucketFilterText).toBe("prod");
+    expect(
+      (document.getElementById("filter-input") as HTMLInputElement | null)
+        ?.value ?? "",
+    ).toBe("report");
+    expect(vi.mocked(browser.setListingSort)).toHaveBeenLastCalledWith(
+      "size",
+      false,
+    );
+    expect(vi.mocked(browser.restoreNavHistory)).toHaveBeenLastCalledWith({
+      entries: history,
+      index: 1,
+    });
+  });
+
+  it("lets a newer tab finish while an older restore is still held", async () => {
+    const { app, tabs, state } = await connectAlpha();
+    const browser = await import("../browser.ts");
+    const { isBrowserActive, isTabLocationBlocked, isTabTransitionActive } =
+      await import("../state.ts");
+    state.connectionIdentity = "ident-a";
+    const a = tabs.getActiveTab();
+    const b = tabs.createTab();
+    expect(b).not.toBeNull();
+    tabs.bindActiveTab({
+      protocol: "s3",
+      endpoint: ENDPOINT,
+      accessKey: ACCESS_KEY,
+    });
+    tabs.setTabView(a.id, tabView("bucket-a", "A/"));
+    tabs.setTabView(b!.id, tabView("bucket-a", "B/"));
+    tabs.setActiveTab(a.id);
+
+    const aBucket = deferred<boolean>();
+    selectBucketMock.mockImplementationOnce(() => aBucket.promise);
+    const restoringA = app.restoreActiveTabLocation();
+    await vi.waitFor(() => expect(selectBucketMock).toHaveBeenCalledTimes(1));
+
+    tabs.setActiveTab(b!.id);
+    const bBucket = deferred<boolean>();
+    selectBucketMock.mockImplementationOnce(async () => {
+      const committed = await bBucket.promise;
+      if (committed) {
+        state.currentBucket = "bucket-a";
+        state.currentPrefix = "";
+      }
+      return committed;
+    });
+    const restoringB = app.restoreActiveTabLocation();
+    await vi.waitFor(() => expect(selectBucketMock).toHaveBeenCalledTimes(2));
+    vi.mocked(browser.navigateToFolder).mockImplementationOnce(
+      async (prefix: string) => {
+        state.currentPrefix = prefix;
+        return true;
+      },
+    );
+    bBucket.resolve(true);
+    await restoringB;
+
+    // A is still held, but B owns the active transition and must be usable.
+    expect(isTabTransitionActive()).toBe(false);
+    expect(isBrowserActive()).toBe(true);
+    expect(state.connected).toBe(true);
+    expect(state.connectionIdentity).toBe("ident-a");
+    expect(state.currentBucket).toBe("bucket-a");
+    expect(isTabLocationBlocked()).toBe(false);
+    expect(tabs.getTab(b!.id)?.settled).toBe(true);
+
+    aBucket.resolve(false);
+    await restoringA;
+
+    // A's stale cleanup must not clear B's guard or B's committed location.
+    expect(isBrowserActive()).toBe(true);
+    expect(state.currentPrefix).toBe("B/");
+    expect(tabs.getTab(b!.id)?.settled).toBe(true);
+  });
+
+  it("lets a committed user navigation supersede an old held listing", async () => {
+    const { app, tabs, state } = await connectAlpha();
+    const { isBrowserActive, isTabTransitionActive } =
+      await import("../state.ts");
+    state.connectionIdentity = "ident-a";
+    const tab = tabs.getActiveTab();
+    tabs.setTabView(tab.id, tabView("bucket-a", "left/"));
+    const held = deferred<boolean>();
+    selectBucketMock.mockImplementationOnce(() => held.promise);
+
+    const restoring = app.restoreActiveTabLocation();
+    await vi.waitFor(() =>
+      expect(selectBucketMock).toHaveBeenCalledWith(
+        "bucket-a",
+        expect.objectContaining({ internalRestore: true }),
+      ),
+    );
+    expect(isTabTransitionActive()).toBe(true);
+
+    // The user commits right/ while the old left/ request is still pending.
+    state.currentBucket = "bucket-a";
+    state.currentPrefix = "right/";
+    app.settleActiveTabAfterCommittedNavigation();
+
+    expect(isTabTransitionActive()).toBe(false);
+    expect(isBrowserActive()).toBe(true);
+    expect(tabs.getTab(tab.id)?.settled).toBe(true);
+    expect(tabs.getTab(tab.id)?.view?.prefix).toBe("right/");
+
+    held.resolve(false);
+    await restoring;
+    expect(state.currentPrefix).toBe("right/");
+    expect(isBrowserActive()).toBe(true);
+    expect(tabs.getTab(tab.id)?.settled).toBe(true);
+  });
+
+  it("clears an intermediate bucket and blocks mutations when the folder restore fails", async () => {
+    const { app, tabs, state } = await connectAlpha();
+    const browser = await import("../browser.ts");
+    const { isBrowserActive, isTabLocationBlocked } =
+      await import("../state.ts");
+    state.connectionIdentity = "ident-a";
+    const tab = tabs.getActiveTab();
+    tabs.setTabView(tab.id, tabView("bucket-a", "left/"));
+    selectBucketMock.mockImplementationOnce(async () => {
+      state.currentBucket = "bucket-a";
+      state.currentPrefix = "";
+      return true;
+    });
+    vi.mocked(browser.navigateToFolder).mockRejectedValueOnce(
+      new Error("left is gone"),
+    );
+
+    await app.restoreActiveTabLocation();
+
+    expect(state.currentBucket).toBe("");
+    expect(state.currentPrefix).toBe("");
+    expect(isBrowserActive()).toBe(false);
+    expect(isTabLocationBlocked()).toBe(true);
+    expect(tabs.getTab(tab.id)?.settled).toBe(false);
+    const retry = vi.mocked(browser.reportNavFailure).mock.calls.at(-1)?.[1];
+    expect(retry).toBeTypeOf("function");
+
+    selectBucketMock.mockImplementation(async () => {
+      state.currentBucket = "bucket-a";
+      state.currentPrefix = "";
+      return true;
+    });
+    vi.mocked(browser.navigateToFolder).mockImplementationOnce(
+      async (prefix: string) => {
+        state.currentPrefix = prefix;
+        return true;
+      },
+    );
+    retry?.();
+    await vi.waitFor(() => expect(tabs.getTab(tab.id)?.settled).toBe(true));
+
+    expect(state.currentBucket).toBe("bucket-a");
+    expect(state.currentPrefix).toBe("left/");
+    expect(state.connected).toBe(true);
+    expect(isBrowserActive()).toBe(true);
+    expect(isTabLocationBlocked()).toBe(false);
+  });
+
+  it("settles the tab after a successful retry of a failed post-connect restore", async () => {
+    renderFixture();
+    const app = await import("../app-connection.ts");
+    const tabs = await import("../tabs.ts");
+    const browser = await import("../browser.ts");
+    const { state, isBrowserActive, isTabLocationBlocked } =
+      await import("../state.ts");
+    tabs.bindActiveTab({
+      protocol: "s3",
+      endpoint: ENDPOINT,
+      accessKey: ACCESS_KEY,
+    });
+    const tab = tabs.getActiveTab();
+    tabs.setTabView(tab.id, tabView("bucket-a", "left/"));
+    state.buckets = [{ name: "bucket-a", creation_date: "2024-01-01" }];
+    selectBucketMock.mockImplementation(async () => {
+      state.currentBucket = "bucket-a";
+      state.currentPrefix = "";
+      return true;
+    });
+    vi.mocked(browser.navigateToFolder).mockRejectedValueOnce(
+      new Error("left is gone"),
+    );
+    (document.getElementById("conn-endpoint") as HTMLInputElement).value =
+      ENDPOINT;
+    (document.getElementById("conn-access-key") as HTMLInputElement).value =
+      ACCESS_KEY;
+    (document.getElementById("conn-secret-key") as HTMLInputElement).value =
+      SECRET;
+
+    await app.handleConnect();
+
+    expect(tabs.getTab(tab.id)?.settled).toBe(false);
+    expect(isBrowserActive()).toBe(false);
+    expect(isTabLocationBlocked()).toBe(true);
+    const retry = vi.mocked(browser.reportNavFailure).mock.calls.at(-1)?.[1];
+    expect(retry).toBeTypeOf("function");
+
+    vi.mocked(browser.navigateToFolder).mockImplementationOnce(
+      async (prefix: string) => {
+        state.currentPrefix = prefix;
+        return true;
+      },
+    );
+    retry?.();
+    await vi.waitFor(() => expect(tabs.getTab(tab.id)?.settled).toBe(true));
+
+    expect(state.currentPrefix).toBe("left/");
+    expect(isBrowserActive()).toBe(true);
+    expect(isTabLocationBlocked()).toBe(false);
+  });
+
+  it("settles the active tab after a committed user navigation replaces a failed restore", async () => {
+    const { app, tabs, state } = await connectAlpha();
+    const browser = await import("../browser.ts");
+    const { isBrowserActive } = await import("../state.ts");
+    state.connectionIdentity = "ident-a";
+    const tab = tabs.getActiveTab();
+    tabs.setTabView(tab.id, tabView("bucket-a", "left/"));
+    selectBucketMock.mockImplementationOnce(async () => {
+      state.currentBucket = "bucket-a";
+      state.currentPrefix = "";
+      return true;
+    });
+    vi.mocked(browser.navigateToFolder).mockRejectedValueOnce(
+      new Error("left is gone"),
+    );
+    await app.restoreActiveTabLocation();
+    expect(tabs.getTab(tab.id)?.settled).toBe(false);
+
+    // A successful user navigation commits right/ and must be kept.
+    state.currentBucket = "bucket-a";
+    state.currentPrefix = "right/";
+    app.settleActiveTabAfterCommittedNavigation();
+
+    expect(tabs.getTab(tab.id)?.settled).toBe(true);
+    expect(tabs.getTab(tab.id)?.view?.prefix).toBe("right/");
+    expect(isBrowserActive()).toBe(true);
+  });
+
+  it("keeps the loaded sort when an initial connect has no tab view", async () => {
+    renderFixture();
+    const app = await import("../app-connection.ts");
+    const browser = await import("../browser.ts");
+    const { state } = await import("../state.ts");
+    state.sortColumn = "size";
+    state.sortAsc = false;
+    readLastBucketMock.mockReturnValue("bucket-a");
+    state.buckets = [{ name: "bucket-a", creation_date: "2024-01-01" }];
+    selectBucketMock.mockImplementationOnce(async () => {
+      state.currentBucket = "bucket-a";
+      state.currentPrefix = "";
+      return true;
+    });
+    (document.getElementById("conn-endpoint") as HTMLInputElement).value =
+      ENDPOINT;
+    (document.getElementById("conn-access-key") as HTMLInputElement).value =
+      ACCESS_KEY;
+    (document.getElementById("conn-secret-key") as HTMLInputElement).value =
+      SECRET;
+
+    await app.handleConnect();
+
+    expect(state.sortColumn).toBe("size");
+    expect(state.sortAsc).toBe(false);
+    expect(vi.mocked(browser.setListingSort)).not.toHaveBeenCalledWith(
+      "name",
+      true,
+    );
+  });
+
+  it("releases its own connection reservation when Cancel is pressed", async () => {
+    renderFixture();
+    const app = await import("../app-connection.ts");
+    const { state } = await import("../state.ts");
+    const pendingConnect = deferred<string>();
+    connectMock.mockImplementationOnce(() => pendingConnect.promise);
+    (document.getElementById("conn-endpoint") as HTMLInputElement).value =
+      ENDPOINT;
+    (document.getElementById("conn-access-key") as HTMLInputElement).value =
+      ACCESS_KEY;
+    (document.getElementById("conn-secret-key") as HTMLInputElement).value =
+      SECRET;
+
+    const connecting = app.handleConnect();
+    await vi.waitFor(() => expect(connectMock).toHaveBeenCalledTimes(1));
+    expect(app.isConnectionWorkInFlight()).toBe(true);
+
+    app.cancelPendingConnect();
+
+    expect(app.isConnectionWorkInFlight()).toBe(false);
+    expect(state.connecting).toBe(false);
+    pendingConnect.resolve("us-east-1");
+    await connecting;
+    expect(app.isConnectionWorkInFlight()).toBe(false);
   });
 });

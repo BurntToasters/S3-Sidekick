@@ -68,8 +68,8 @@ const mockConnectionIdentityChanged = vi.fn<
 const mockRenderBucketList = vi.fn();
 const mockRenderObjectTable = vi.fn();
 const mockRenderBreadcrumb = vi.fn();
-const mockNavigateToFolder = vi.fn<(...args: unknown[]) => Promise<void>>();
-const mockSelectBucket = vi.fn<(...args: unknown[]) => Promise<void>>();
+const mockNavigateToFolder = vi.fn<(...args: unknown[]) => Promise<boolean>>();
+const mockSelectBucket = vi.fn<(...args: unknown[]) => Promise<boolean>>();
 const mockShowEmptyState = vi.fn();
 const mockHandleRowClick = vi.fn();
 const mockHandleSelectAll = vi.fn();
@@ -280,6 +280,7 @@ vi.mock("../browser.ts", () => ({
   renderBreadcrumb: mockRenderBreadcrumb,
   navigateToFolder: mockNavigateToFolder,
   selectBucket: mockSelectBucket,
+  currentNavigationGeneration: vi.fn(() => 0),
   // Mirrors the real reportNavFailure's status line (toast omitted).
   reportNavFailure: vi.fn((message: string) => {
     const status = document.getElementById("status");
@@ -299,6 +300,8 @@ vi.mock("../browser.ts", () => ({
   clearSelection: mockClearSelection,
   clearFilter: mockClearFilter,
   updateFilterClearButton: mockUpdateFilterClearButton,
+  prepareTabListingRestore: vi.fn(),
+  setListingSort: vi.fn(),
   setLastClickedEntry: vi.fn(),
   updateSelectionUI: mockUpdateSelectionUI,
   invalidateInspectorSelectionSync: vi.fn(),
@@ -313,6 +316,7 @@ vi.mock("../browser.ts", () => ({
   readLastBucket: mockReadLastBucket,
   CONNECTION_RESET_EVENT: "s3-sidekick:connection-reset",
   LOCATION_FLUSH_EVENT: "s3-sidekick:flush-location",
+  LISTING_COMMITTED_EVENT: "s3-sidekick:listing-committed",
 }));
 
 vi.mock("../updater.ts", () => ({
@@ -695,8 +699,8 @@ describe("main integration", () => {
     mockRefreshBuckets.mockResolvedValue(undefined);
     mockRefreshObjects.mockResolvedValue(true);
     mockLoadMoreObjects.mockResolvedValue(undefined);
-    mockNavigateToFolder.mockResolvedValue(undefined);
-    mockSelectBucket.mockResolvedValue(undefined);
+    mockNavigateToFolder.mockResolvedValue(true);
+    mockSelectBucket.mockResolvedValue(true);
     mockGetSelectableKeys.mockReturnValue(["a.txt", "b.txt"]);
     mockNavigateUp.mockResolvedValue(undefined);
     mockNavigateBack.mockResolvedValue(undefined);
@@ -2561,7 +2565,10 @@ describe("main integration", () => {
       "sk";
     (document.getElementById("connect-btn") as HTMLButtonElement).click();
     await flushMicrotasks(6);
-    expect(mockSelectBucket).toHaveBeenCalledWith("first-bucket");
+    expect(mockSelectBucket).toHaveBeenCalledWith(
+      "first-bucket",
+      expect.objectContaining({ internalRestore: true }),
+    );
     expect(
       (document.getElementById("status") as HTMLSpanElement).textContent,
     ).toContain("credentials not saved");

@@ -82,6 +82,34 @@ describe("upload chooser account binding", () => {
     state.currentPrefix = "uploads/";
   });
 
+  it("refuses an upload while a tab restore still owns the listing", async () => {
+    const { beginTabTransition } = await import("../state.ts");
+    beginTabTransition();
+    const { handleUploadButton } = await import("../app-upload.ts");
+
+    await handleUploadButton();
+
+    expect(mockPickUploadFiles).not.toHaveBeenCalled();
+    expect(mockEnqueuePaths).not.toHaveBeenCalled();
+    expect(document.getElementById("status")?.textContent).toBe(
+      "Wait for the tab to finish opening.",
+    );
+  });
+
+  it("refuses an upload after a failed restore until the location is committed", async () => {
+    const { setTabLocationBlocked } = await import("../state.ts");
+    setTabLocationBlocked(true);
+    const { handleUploadButton } = await import("../app-upload.ts");
+
+    await handleUploadButton();
+
+    expect(mockPickUploadFiles).not.toHaveBeenCalled();
+    expect(mockEnqueuePaths).not.toHaveBeenCalled();
+    expect(document.getElementById("status")?.textContent).toBe(
+      "Retry this tab's location before uploading.",
+    );
+  });
+
   it("queues backend-granted files against the snapshot identity captured before the dialog", async () => {
     mockPickUploadFiles.mockResolvedValue([fileGrant("/tmp/photo.png")]);
     const { handleUploadButton } = await import("../app-upload.ts");
@@ -290,6 +318,17 @@ describe("native drop gate", () => {
   it("discards a native drop while the connect screen is shown over a live session", async () => {
     const { state } = await import("../state.ts");
     state.browserVisible = false;
+    await dropOnce();
+    expect(mockLogActivity).toHaveBeenCalledWith(
+      expect.stringContaining("Discarded"),
+      expect.anything(),
+    );
+  });
+
+  it("discards a native drop while a tab restore owns the listing", async () => {
+    const { beginTabTransition, state } = await import("../state.ts");
+    state.browserVisible = true;
+    beginTabTransition();
     await dropOnce();
     expect(mockLogActivity).toHaveBeenCalledWith(
       expect.stringContaining("Discarded"),

@@ -1,4 +1,13 @@
-import { state, dom } from "./state.ts";
+import {
+  state,
+  dom,
+  beginTabTransition,
+  endTabTransition,
+  invalidateTabTransition,
+  isTabTransitionActive,
+  ownsTabTransition,
+  setTabLocationBlocked,
+} from "./state.ts";
 import { invoke } from "./ipc.ts";
 import {
   connect,
@@ -48,6 +57,8 @@ import {
   showEmptyState,
   clearSelection,
   clearNavHistory,
+  currentNavigationGeneration,
+  prepareTabListingRestore,
   readLastBucket,
   navigateToFolder,
   captureNavHistory,
@@ -57,9 +68,10 @@ import {
   updateFilterClearButton,
 } from "./browser.ts";
 import {
-  bindActiveTab,
+  bindTab,
   getActiveTab,
   sameIdentity,
+  setActiveTab,
   setTabSettled,
   setTabView,
   tabIsLive,
@@ -99,6 +111,8 @@ interface ConnectAttempt {
   cancelled: boolean;
   /** Session published by connect(), once it resolves. */
   sessionId: string;
+  /** Releases this attempt's tab-ownership reservation immediately on Cancel. */
+  releaseWork?: () => void;
 }
 
 const CREDENTIAL_FIELD_IDS = [
@@ -138,8 +152,42 @@ function setDescribedByToken(
 }
 
 let pendingConnectAttempt: ConnectAttempt | null = null;
+/**
+ * A connect or saved-connection switch owns the form and the active tab from
+ * its first synchronous line through teardown, proof checks, and the bind. A
+ * tab change in that window would bind the result to the wrong tab.
+ */
+let connectionWorkDepth = 0;
+
+function beginConnectionWork(): () => void {
+  connectionWorkDepth += 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    connectionWorkDepth = Math.max(0, connectionWorkDepth - 1);
+  };
+}
+
+/**
+ * Real busy signals for tab actions. A disabled form control is presentation,
+ * not authority; this stays true while a teardown or secret proof is pending.
+ */
+export function isConnectionWorkInFlight(): boolean {
+  return (
+    connectionWorkDepth > 0 ||
+    state.connecting ||
+    testConnectionInFlight ||
+    formDisabledByWork
+  );
+}
 /** Access key of the live session; identifies the active saved connection. */
 let connectedAccessKey = "";
+/**
+ * Non-secret connection name typed on the tab that opened the live session.
+ * Restored to that tab's form on disconnect, never to another tab's.
+ */
+let connectedTabName: { tabId: string; name: string } | null = null;
 /**
  * Proof of the secret the live session was opened with; set and cleared with
  * connectedAccessKey. Null when the session has no secret or no proof exists.
@@ -262,6 +310,7 @@ export function setConnectionInputs(
   // the picked key text, so an SFTP record never reaches this setter.
   clearSftpFormFields();
   setFormProtocol("s3");
+  resetSecretRevealState();
   updateBookmarkBtn();
 }
 
@@ -689,6 +738,7 @@ function sftpValuesFromBookmark(bookmark: Bookmark): SftpFormValues {
 function setSftpConnectionInputs(values: SftpFormValues): void {
   writeSftpForm(values);
   setFormProtocol("sftp");
+  resetSecretRevealState();
   updateBookmarkBtn();
 }
 
@@ -780,8 +830,16 @@ async function resetSftpHostKey(): Promise<void> {
 /** The connection-lost run in flight for each session, keyed by connection ID. */
 const sftpConnectionLostInFlight = new Map<string, Promise<void>>();
 
-async function reportSftpConnectionLost(): Promise<void> {
-  await handleDisconnect();
+async function reportSftpConnectionLost(connectionId: string): Promise<void> {
+  // The lost session may already have been replaced while the failure was in
+  // flight. Only the session that reported the loss may be disconnected.
+  if (
+    state.protocol === "sftp" &&
+    state.connected &&
+    state.connectionId === connectionId
+  ) {
+    await handleDisconnect();
+  }
   const message = "The SFTP connection was lost. Reconnect to continue.";
   setStatus(message, 8000);
   logActivity(message, "warning");
@@ -804,7 +862,7 @@ export async function handleSftpConnectionLost(
     await inFlight;
     return true;
   }
-  const run = reportSftpConnectionLost();
+  const run = reportSftpConnectionLost(connectionId);
   sftpConnectionLostInFlight.set(connectionId, run);
   try {
     await run;
@@ -1445,6 +1503,30 @@ export function resetSecretRevealState(): void {
 }
 
 /**
+ * Drop every secret the shared connect form can hold: S3 secret and session
+ * token, SFTP password and passphrase, and the picked key text (the private
+ * key lives only in module state). Reveal masks are reset. Non-secret fields
+ * stay, so a tab's captured draft still owns them.
+ */
+export function clearConnectionFormSecrets(): void {
+  for (const id of [
+    "conn-secret-key",
+    "conn-session-token",
+    "conn-sftp-password",
+    "conn-sftp-passphrase",
+  ]) {
+    const input = formInput(id);
+    if (!input) continue;
+    input.value = "";
+    // A toggle may be absent from a reduced surface; the input still masks.
+    input.type = "password";
+  }
+  sftpFormKey = null;
+  renderSftpKeyStatus();
+  resetSecretRevealState();
+}
+
+/**
  * Clear connection-form state that must not survive a vault lock: the last SFTP
  * host-key pin, the connection name, the R2 account, the inline edit, and every
  * typed credential (S3 and SFTP, including a picked key). Reveal masks are reset
@@ -1452,6 +1534,7 @@ export function resetSecretRevealState(): void {
  */
 export function clearConnectionFormForLock(): void {
   lastSftpPin = null;
+  connectedTabName = null;
   setInlineEditBookmark(null);
   const nameInput = document.getElementById(
     "conn-name",
@@ -1958,7 +2041,7 @@ async function rememberAgreedSecretSftp(
 function reuseLiveSessionFor(identity: TabIdentity): boolean {
   const live = reusableLiveIdentity(identity);
   if (live === null) return false;
-  bindActiveTab(live);
+  bindTab(getActiveTab().id, live);
   setConnectionUI(true);
   // Synchronous on purpose: no extra microtask before the form's own checks.
   void restoreActiveTabLocation();
@@ -2055,11 +2138,18 @@ async function reuseLiveSessionFromForm(
 ): Promise<boolean> {
   if (secret === "") return reuseLiveSessionFor(identity);
   if (reusableLiveIdentity(identity) === null) return false;
+  const tabId = getActiveTab().id;
   const proof = liveSecretProof;
   const proven = await typedSecretProvesLive(proof, secret);
   if (liveSecretProof !== proof) {
     // The live session changed during the check: nothing was decided for it.
     setStatus("The open connection changed. Press Connect again.", 5000);
+    return true;
+  }
+  if (getActiveTab().id !== tabId) {
+    // The connect reservation should already stop this; never bind a tab that
+    // replaced the one that asked to reuse the session.
+    setStatus("The active tab changed. Press Connect again.", 5000);
     return true;
   }
   if (!proven) {
@@ -2197,6 +2287,34 @@ export async function switchToBookmark(
   secretKey: string,
   sessionToken = "",
 ): Promise<void> {
+  // A switch owns the form and the active tab through its teardown prompt,
+  // disconnect, secret prompt, and connect. A tab click in that window would
+  // make the connect bind the newly selected tab instead.
+  const endConnectionWork = beginConnectionWork();
+  try {
+    await switchToBookmarkCore(
+      name,
+      endpoint,
+      region,
+      accessKey,
+      secretKey,
+      sessionToken,
+      endConnectionWork,
+    );
+  } finally {
+    endConnectionWork();
+  }
+}
+
+async function switchToBookmarkCore(
+  name: string,
+  endpoint: string,
+  region: string,
+  accessKey: string,
+  secretKey: string,
+  sessionToken: string,
+  releaseConnectionWork: () => void,
+): Promise<void> {
   if (looksLikeSftpEndpoint(endpoint)) {
     // An SFTP entry connects with its own host key and authentication settings,
     // found by identity. The S3 path below never receives an SFTP endpoint.
@@ -2210,7 +2328,7 @@ export async function switchToBookmark(
       setStatus("That SFTP connection is no longer saved.", 5000);
       return;
     }
-    await switchToSftpBookmark(saved);
+    await switchToSftpBookmark(saved, releaseConnectionWork);
     return;
   }
   // A switch supersedes any inline edit of the form.
@@ -2231,6 +2349,10 @@ export async function switchToBookmark(
     if (!(await handleDisconnect())) return;
     if (isSavedConnectionsLocked() || isConnectionAccessLocked()) return;
   }
+  // Teardown is over. The connect that follows reserves itself before its
+  // first await, so the tab may switch again during a slow post-connect
+  // listing without letting this switch bind someone else's tab.
+  releaseConnectionWork();
   // Supersede instead of dropping: a rapid second click updates inputs and
   // starts a newer connect generation that wins via generation guards.
   setConnectionInputs(endpoint, region, accessKey, secret, sessionToken);
@@ -2254,7 +2376,10 @@ export async function switchToBookmark(
  * it first, as S3 does. A key entry with an encrypted key asks for the
  * passphrase during the connect and offers to store it afterwards.
  */
-async function switchToSftpBookmark(bookmark: Bookmark): Promise<void> {
+async function switchToSftpBookmark(
+  bookmark: Bookmark,
+  releaseConnectionWork: () => void,
+): Promise<void> {
   setInlineEditBookmark(null);
   if (
     reuseLiveSessionFor({
@@ -2279,6 +2404,9 @@ async function switchToSftpBookmark(bookmark: Bookmark): Promise<void> {
     if (!(await handleDisconnect())) return;
     if (isSavedConnectionsLocked() || isConnectionAccessLocked()) return;
   }
+  // The teardown is over; handleConnect reserves the tab again before its own
+  // first await, through publish and bind but not through the slow listing.
+  releaseConnectionWork();
   setSftpConnectionInputs(
     values.auth === "key"
       ? { ...values, passphrase: secret }
@@ -2364,6 +2492,8 @@ function setConnectButtonBusy(busy: boolean): void {
   }
   setConnectionFormDisabled(busy);
   refreshConnectionSwitcher();
+  // Re-pick the strip's New-tab disabled state from the real busy flags.
+  document.dispatchEvent(new Event(TABS_SURFACE_EVENT));
 }
 
 function setConnectionFormDisabled(disabled: boolean): void {
@@ -2439,6 +2569,9 @@ export function cancelPendingConnect(): void {
   cancelSftpConnectInFlight();
   // A host key or sign-in dialog would otherwise hold the SFTP attempt open.
   closeSftpConnectDialogs();
+  // Release this attempt's reservation now; the IPC call may take seconds and
+  // must not keep every tab blocked after the user cancelled.
+  attempt?.releaseWork?.();
   pendingConnectAttempt = null;
   state.connecting = false;
   // Begin teardown now rather than waiting for a slow save/listing await to
@@ -2482,6 +2615,9 @@ export function setConnectionUI(connected: boolean): void {
   const showBrowser =
     connected && tabIsLive(getActiveTab(), liveConnectionIdentity());
   state.browserVisible = showBrowser;
+  // The browser owns the surface: no tab's connect-form secret may wait behind
+  // it for a later disconnect to expose.
+  if (showBrowser) clearConnectionFormSecrets();
 
   // The Connect button belongs to the connect screen, so it follows what shows.
   dom.connectBtn.style.display = showBrowser ? "none" : "";
@@ -2539,7 +2675,13 @@ async function releaseEstablishedSession(connectionId: string): Promise<void> {
  * key (never under credentials). No-op when the session is not a saved one.
  * Exported for lock paths that must capture it before clearing state.
  */
-export function rememberActiveConnectionLocation(): void {
+export function rememberActiveConnectionLocation(
+  options: { duringTabRestore?: boolean } = {},
+): void {
+  // A restore clears the visible listing before it knows the destination. The
+  // navigation flush that runs during that window must not write the empty or
+  // previous tab's location over the saved connection memory.
+  if (isTabTransitionActive() && options.duringTabRestore !== true) return;
   const active = activeSavedConnection();
   if (!active) return;
   rememberConnectionLocation(
@@ -2577,8 +2719,8 @@ function touchActiveConnectionUse(): void {
 async function restoreSftpLocation(
   generation: number,
   connectionId: string,
-): Promise<void> {
-  if (!isGenerationCurrent(generation, connectionId)) return;
+): Promise<boolean> {
+  if (!isGenerationCurrent(generation, connectionId)) return false;
   const bucket = sftpVirtualBucket(state.endpoint);
   // A tab's own view wins over connection memory; its empty bucket means home.
   const view = getActiveTab().view;
@@ -2593,21 +2735,45 @@ async function restoreSftpLocation(
   // A tab switch while this restore awaits stops it: no navigation, no memory
   // write, and no banner for a tab the user has left.
   const tabChanged = (): boolean => getActiveTab().id !== tabId;
-  const openFolder = async (prefix: string): Promise<void> => {
+  const openFolder = async (prefix: string): Promise<boolean> => {
     // selectBucket would list the root first. SFTP has one virtual bucket, and
     // listing ignores it, so name the bucket and list the target folder directly:
     // the server is never asked for "/" on the way.
+    if (!isGenerationCurrent(generation, connectionId) || tabChanged()) {
+      return false;
+    }
     state.currentBucket = bucket;
-    await navigateToFolder(prefix);
-    if (tabChanged()) return;
+    const expectedNavigationGeneration = currentNavigationGeneration();
+    const committed = await navigateToFolder(prefix, {
+      expectedNavigationGeneration,
+      internalRestore: true,
+    });
+    if (
+      !committed ||
+      !isGenerationCurrent(generation, connectionId) ||
+      tabChanged()
+    ) {
+      return false;
+    }
     renderBucketList();
-    rememberActiveConnectionLocation();
+    rememberActiveConnectionLocation({ duringTabRestore: true });
+    return true;
   };
   const reportRestoreFailure = (error: unknown): void => {
+    // The folder step may have set the virtual bucket before failing. Clear it
+    // so a snapshot cannot upload to the SFTP root the restore never reached.
+    clearStaleTabListing();
+    // Drop the skeleton and its busy state; reportNavFailure then prepends the
+    // Retry row and removes the empty placeholder.
+    renderObjectTable();
+    const failedAtNavigation = currentNavigationGeneration();
     const message = `Connected, but failed to open the folder: ${friendlyError(error)}`;
     // A retry restores again, so it follows the same remembered-then-home order.
     const retry = (): void => {
-      void restoreSftpLocation(generation, connectionId);
+      if (tabChanged() || !isGenerationCurrent(generation, connectionId))
+        return;
+      if (currentNavigationGeneration() !== failedAtNavigation) return;
+      void restoreLastBucket(generation, connectionId);
     };
     reportNavFailure(message, retry);
     logActivity(message, "warning");
@@ -2616,30 +2782,43 @@ async function restoreSftpLocation(
   let home: string | null = null;
   try {
     home = sftpKeyFromPath(state.sftpHomePath, true);
-    await openFolder(remembered ? remembered.prefix : home);
-    return;
+    const committed = await openFolder(remembered ? remembered.prefix : home);
+    if (!committed) return false;
+    if (view) {
+      applyRestoredTabListing(view);
+    } else {
+      clearNavHistory();
+    }
+    return true;
   } catch (restoreError) {
-    if (!isGenerationCurrent(generation, connectionId)) return;
-    if (await handleSftpConnectionLost(restoreError)) return;
-    if (tabChanged()) return;
+    if (!isGenerationCurrent(generation, connectionId)) return false;
+    if (await handleSftpConnectionLost(restoreError)) return false;
+    if (tabChanged()) return false;
     if (!remembered || home === null || remembered.prefix === home) {
       reportRestoreFailure(restoreError);
-      return;
+      return false;
     }
     try {
-      await openFolder(home);
+      const committed = await openFolder(home);
+      if (!committed) return false;
     } catch (homeError) {
-      if (!isGenerationCurrent(generation, connectionId)) return;
-      if (await handleSftpConnectionLost(homeError)) return;
-      if (tabChanged()) return;
+      if (!isGenerationCurrent(generation, connectionId)) return false;
+      if (await handleSftpConnectionLost(homeError)) return false;
+      if (tabChanged()) return false;
       reportRestoreFailure(homeError);
-      return;
+      return false;
     }
-    if (!isGenerationCurrent(generation, connectionId)) return;
-    if (tabChanged()) return;
+    if (!isGenerationCurrent(generation, connectionId)) return false;
+    if (tabChanged()) return false;
     const notice = sftpHomeFallbackMessage(remembered.prefix);
     setStatus(notice, 8000);
     logActivity(notice, "warning");
+    if (view) {
+      applyRestoredTabListing(view);
+    } else {
+      clearNavHistory();
+    }
+    return true;
   }
 }
 
@@ -2647,10 +2826,40 @@ async function restoreSftpLocation(
 async function restoreLastBucket(
   generation: number,
   connectionId: string,
-): Promise<void> {
+): Promise<boolean> {
+  const tabId = getActiveTab().id;
+  const token = beginTabTransition();
+  try {
+    const restored = await restoreLastBucketCore(generation, connectionId);
+    // A user commit or newer restore may have replaced this token while the
+    // listing ran. Only its owner may settle or block the tab.
+    if (
+      !ownsTabTransition(token) ||
+      getActiveTab().id !== tabId ||
+      !isGenerationCurrent(generation, connectionId)
+    ) {
+      return restored;
+    }
+    if (restored) {
+      markActiveTabRestored();
+    } else {
+      setTabLocationBlocked(true);
+    }
+    return restored;
+  } finally {
+    endTabTransition(token);
+  }
+}
+
+async function restoreLastBucketCore(
+  generation: number,
+  connectionId: string,
+): Promise<boolean> {
+  // A reconnect may follow another server. Its rows, selection, and history
+  // must not stay visible while the new session restores its own location.
+  clearStaleTabListing();
   if (state.protocol === "sftp") {
-    await restoreSftpLocation(generation, connectionId);
-    return;
+    return restoreSftpLocation(generation, connectionId);
   }
   // A tab's own view wins; an empty view bucket is the top level. Otherwise
   // per-connection memory wins, and the global last bucket is the fallback for
@@ -2678,34 +2887,63 @@ async function restoreLastBucket(
     // showEmptyState also clears the bucket list; the connection is still
     // usable and must leave the fetched buckets available for selection.
     renderBucketList();
-    return;
-  }
-  // A tab switch while this restore awaits stops it: no navigation, no memory
-  // write, and no banner for a tab the user has left.
-  const tabChanged = (): boolean => getActiveTab().id !== tabId;
-  const restoreLocation = async (): Promise<void> => {
-    await selectBucket(restoreTarget);
-    if (tabChanged()) return;
-    if (restorePrefix && state.currentBucket === restoreTarget) {
-      await navigateToFolder(restorePrefix);
-      if (tabChanged()) return;
+    if (view) {
+      applyRestoredTabListing(view);
+    } else {
+      clearNavHistory();
     }
-    rememberActiveConnectionLocation();
+    return true;
+  }
+  // A tab switch or a newer navigation while this restore awaits stops it: no
+  // follow-up navigation, no memory write, and no banner for a tab the user has
+  // left. The committed flag is authoritative; currentBucket alone is not,
+  // because another restore can open the same bucket at a different prefix.
+  const tabChanged = (): boolean => getActiveTab().id !== tabId;
+  const stillCurrent = (): boolean =>
+    isGenerationCurrent(generation, connectionId) && !tabChanged();
+  const restoreLocation = async (): Promise<boolean> => {
+    const bucketCommitted = await selectBucket(restoreTarget, {
+      internalRestore: true,
+    });
+    if (!bucketCommitted || !stillCurrent()) return false;
+    const expectedNavigationGeneration = currentNavigationGeneration();
+    if (restorePrefix && state.currentBucket === restoreTarget) {
+      const prefixCommitted = await navigateToFolder(restorePrefix, {
+        expectedNavigationGeneration,
+        internalRestore: true,
+      });
+      if (!prefixCommitted || !stillCurrent()) return false;
+    }
+    if (!stillCurrent()) return false;
+    if (view) {
+      applyRestoredTabListing(view);
+    } else {
+      clearNavHistory();
+    }
+    rememberActiveConnectionLocation({ duringTabRestore: true });
+    return true;
   };
   try {
-    await restoreLocation();
+    return await restoreLocation();
   } catch (restoreError) {
-    if (!isGenerationCurrent(generation, connectionId)) return;
-    if (tabChanged()) return;
+    if (!stillCurrent()) return false;
+    // The bucket may have committed before its folder failed. Drop it so a
+    // snapshot cannot upload to a destination this tab never reached.
+    clearStaleTabListing();
+    // Drop the skeleton and its busy state; reportNavFailure then prepends the
+    // Retry row and removes the empty placeholder.
+    renderObjectTable();
+    const failedAtNavigation = currentNavigationGeneration();
     // A listing failure is not a connection failure: keep the session and
     // the bucket list so the user can retry or choose another bucket.
     const message = `Connected, but failed to list "${restoreTarget}": ${friendlyError(restoreError)}`;
     // Same surface as every other bucket or folder failure: toast, status line
     // and an inline Retry row. Retry reports its own failure the same way.
     const retry = (): void => {
-      restoreLocation().catch((err: unknown) => {
-        if (!isGenerationCurrent(generation, connectionId)) return;
-        if (tabChanged()) return;
+      if (!stillCurrent()) return;
+      if (currentNavigationGeneration() !== failedAtNavigation) return;
+      void restoreLastBucket(generation, connectionId).catch((err: unknown) => {
+        if (!stillCurrent()) return;
         reportNavFailure(
           `Failed to open bucket "${restoreTarget}": ${friendlyError(err)}`,
           retry,
@@ -2715,6 +2953,7 @@ async function restoreLastBucket(
     reportNavFailure(message, retry);
     logActivity(message, "warning");
     renderBucketList();
+    return false;
   }
 }
 
@@ -2725,6 +2964,7 @@ async function restoreLastBucket(
  */
 export function captureActiveTabView(): void {
   const tab = getActiveTab();
+  if (isTabTransitionActive()) return;
   if (!state.connected || !state.browserVisible || !tab.settled) return;
   if (!tabIsLive(tab, liveConnectionIdentity())) return;
   const history = captureNavHistory();
@@ -2761,7 +3001,7 @@ function showTopLevel(): void {
  * Open the bucket and folder a tab's view names. A null view or an empty bucket
  * is the top level: the bucket list for S3, the home folder for SFTP.
  */
-async function openTabLocation(view: TabView | null): Promise<void> {
+async function openTabLocation(view: TabView | null): Promise<boolean> {
   if (state.protocol === "sftp") {
     const bucket = sftpVirtualBucket(state.endpoint);
     const prefix =
@@ -2770,9 +3010,13 @@ async function openTabLocation(view: TabView | null): Promise<void> {
         : sftpKeyFromPath(state.sftpHomePath, true);
     // navigateToFolder lists under the current bucket, so name it first.
     state.currentBucket = bucket;
-    await navigateToFolder(prefix);
+    const committed = await navigateToFolder(prefix, {
+      expectedNavigationGeneration: currentNavigationGeneration(),
+      internalRestore: true,
+    });
+    if (!committed) return false;
     renderBucketList();
-    return;
+    return true;
   }
   if (
     view === null ||
@@ -2780,12 +3024,22 @@ async function openTabLocation(view: TabView | null): Promise<void> {
     !state.buckets.some((b) => b.name === view.bucket)
   ) {
     showTopLevel();
-    return;
+    return true;
   }
-  await selectBucket(view.bucket);
-  if (view.prefix && state.currentBucket === view.bucket) {
-    await navigateToFolder(view.prefix);
+  const bucketCommitted = await selectBucket(view.bucket, {
+    internalRestore: true,
+  });
+  if (!bucketCommitted) return false;
+  if (view.prefix) {
+    // A newer restore can have committed the same bucket at another prefix;
+    // never navigate this tab's folder against that request.
+    const prefixCommitted = await navigateToFolder(view.prefix, {
+      expectedNavigationGeneration: currentNavigationGeneration(),
+      internalRestore: true,
+    });
+    if (!prefixCommitted) return false;
   }
+  return true;
 }
 
 /**
@@ -2811,6 +3065,44 @@ function applyTabListing(view: TabView | null): void {
   if (state.currentBucket !== "") renderObjectTable();
 }
 
+/** Re-apply the tab's filters, sort, and history after its location is committed. */
+function applyRestoredTabListing(view: TabView | null): void {
+  applyTabListing(view);
+  if (view) {
+    restoreNavHistory({ entries: view.history, index: view.historyIndex });
+  } else {
+    clearNavHistory();
+  }
+}
+
+/** The active tab now owns a committed location; unblock mutations and settle it. */
+function markActiveTabRestored(): void {
+  if (!state.connected || !state.browserVisible) return;
+  const tab = getActiveTab();
+  if (!tabIsLive(tab, liveConnectionIdentity())) return;
+  setTabLocationBlocked(false);
+  setTabSettled(tab.id, true);
+  document.dispatchEvent(new Event(TABS_SURFACE_EVENT));
+}
+
+/**
+ * A user navigation committed its listing. Internal restores mark their
+ * navigation as internal, so an event that reaches here is the user's choice:
+ * it supersedes any stale restore guard and owns the tab's settled view.
+ */
+export function settleActiveTabAfterCommittedNavigation(): void {
+  if (!state.connected || !state.browserVisible) return;
+  invalidateTabTransition();
+  markActiveTabRestored();
+  captureActiveTabView();
+}
+
+/** Drop the old tab's rows, breadcrumbs, selection, and history before a restore. */
+function clearStaleTabListing(): void {
+  prepareTabListingRestore();
+  renderBucketList();
+}
+
 /**
  * Show the active tab's own location after switching to a tab that shares the
  * live session. No connect or disconnect runs. The tab is settled only once its
@@ -2828,29 +3120,47 @@ export async function restoreActiveTabLocation(): Promise<void> {
     state.connectionId === connectionId &&
     getActiveTab().id === tab.id;
   setTabSettled(tab.id, false);
-  setConnectionUI(state.connected);
-  clearSelection();
+  const token = beginTabTransition();
   try {
-    await openTabLocation(view);
+    setConnectionUI(state.connected);
+    clearStaleTabListing();
+    const committed = await openTabLocation(view);
+    if (!committed || !isCurrent() || !ownsTabTransition(token)) {
+      // A newer navigation (the user's, or another restore) owns the listing.
+      // This restore must not settle the tab at someone else's destination.
+      return;
+    }
+    applyRestoredTabListing(view);
+    markActiveTabRestored();
+    setConnectionUI(state.connected);
   } catch (err) {
     if (!isCurrent()) return;
+    if (await handleSftpConnectionLost(err)) return;
+    // A user commit or newer restore superseded this token while the error
+    // surfaced; it owns the tab and must not be cleared or blocked.
+    if (!ownsTabTransition(token)) return;
+    // Remove any intermediate destination (bucket root or SFTP virtual root)
+    // this restore reached before the failure. Keep the tab unsettled so the
+    // saved view survives, and block mutations until Retry or a user navigation
+    // commits a real location.
+    clearStaleTabListing();
+    // End the skeleton spinner/busy state before the error row is added. The
+    // empty placeholder is removed by reportNavFailure, leaving Retry visible.
+    renderObjectTable();
+    setTabLocationBlocked(true);
+    const failedAtNavigation = currentNavigationGeneration();
     const message = `Failed to open this tab's location: ${friendlyError(err)}`;
     reportNavFailure(message, () => {
-      if (getActiveTab().id !== tab.id) return;
+      if (getActiveTab().id !== tab.id || !isCurrent()) return;
+      // A newer user navigation owns the listing now; the old retry row is stale.
+      if (currentNavigationGeneration() !== failedAtNavigation) return;
       void restoreActiveTabLocation();
     });
     logActivity(message, "warning");
     renderBucketList();
+  } finally {
+    endTabTransition(token);
   }
-  if (!isCurrent()) return;
-  applyTabListing(view);
-  if (view) {
-    restoreNavHistory({ entries: view.history, index: view.historyIndex });
-  } else {
-    clearNavHistory();
-  }
-  setTabSettled(tab.id, true);
-  setConnectionUI(state.connected);
 }
 
 /**
@@ -2985,6 +3295,28 @@ async function connectSftpForForm(
 export async function handleConnect(
   options: ConnectOptions = {},
 ): Promise<void> {
+  // Reserve the active tab before the cleartext prompt, the teardown prompt,
+  // and the secret proof. Everything after the first await belongs to the tab
+  // that started this connect.
+  const endConnectionWork = beginConnectionWork();
+  try {
+    await handleConnectCore(options, endConnectionWork);
+  } finally {
+    endConnectionWork();
+  }
+}
+
+async function handleConnectCore(
+  options: ConnectOptions = {},
+  releaseConnectionWork: () => void = () => undefined,
+): Promise<void> {
+  // Read the owner before any prompt, teardown, or proof can yield to a tab
+  // change. The later bind targets this tab, never whichever is selected then.
+  const connectingTabId = getActiveTab().id;
+  const connectingTabName =
+    (
+      document.getElementById("conn-name") as HTMLInputElement | null
+    )?.value.trim() ?? "";
   if (testConnectionInFlight) {
     setStatus(
       "Wait for the connection test to finish before connecting.",
@@ -3070,6 +3402,7 @@ export async function handleConnect(
     setStatus("Connection cancelled.", 5000);
     return;
   }
+  if (isSavedConnectionsLocked() || isConnectionAccessLocked()) return;
   // From a tab that is not showing the live session (the connect screen of a new
   // or offline tab), a different identity closes the live session first, with the
   // same prompt and order a saved-connection switch uses. While the browser is
@@ -3084,9 +3417,16 @@ export async function handleConnect(
   ) {
     if (!(await confirmSessionTeardown("Switching connections"))) return;
     if (!(await handleDisconnect())) return;
+    // A lock can land while the disconnect drains. Do not publish a session
+    // into a locked app.
+    if (isSavedConnectionsLocked() || isConnectionAccessLocked()) return;
   }
   state.connecting = true;
-  const attempt: ConnectAttempt = { cancelled: false, sessionId: "" };
+  const attempt: ConnectAttempt = {
+    cancelled: false,
+    sessionId: "",
+    releaseWork: releaseConnectionWork,
+  };
   pendingConnectAttempt = attempt;
   setConnectButtonBusy(true);
   const wasConnected = state.connected;
@@ -3210,29 +3550,42 @@ export async function handleConnect(
           )
         : secretKey,
     );
-    // The connecting tab becomes the live one and holds this identity.
+    // The tab that started the connect becomes the live one and holds this
+    // identity, even if an obsolete tab change slipped past the reservation.
     const live = liveConnectionIdentity();
-    if (live !== null) bindActiveTab(live);
-    const connectingTabId = getActiveTab().id;
+    if (live !== null) bindTab(connectingTabId, live);
+    connectedTabName = { tabId: connectingTabId, name: connectingTabName };
     // Mark the saved connection (if any) as just used for the reconnect card
     // and the last-used markers; the bucket/prefix memory updates on restore
     // and on disconnect.
     touchActiveConnectionUse();
+    // The session belongs to the tab that started it; never leave a different
+    // tab selected while that tab shows the connect screen.
+    if (getActiveTab().id !== connectingTabId) setActiveTab(connectingTabId);
     // Show the connected layout before the last bucket's listing starts, so a
     // slow or stalled listing never looks like a hung reconnect.
     setConnectionUI(true);
     setStatus(saveWarning ?? "Connected.", 5000);
     logActivity(`Connected to ${endpoint}.`, "success");
     finishConnectAttempt(attempt, generation);
+    // Publish and ownership are settled; only the listing restore remains. Let
+    // the user switch tabs while a slow listing runs; the restore guards stop
+    // its follow-up work if the tab changes.
+    releaseConnectionWork();
 
     // The connecting tab is unsettled while its location restores, so its view
     // is not captured mid-restore. The restore settles it when it returns.
     setTabSettled(connectingTabId, false);
-    await restoreLastBucket(generation, establishedConnectionId);
+    const restored = await restoreLastBucket(
+      generation,
+      establishedConnectionId,
+    );
     if (!isGenerationCurrent(generation, establishedConnectionId)) {
       return;
     }
-    if (getActiveTab().id === connectingTabId) {
+    // A failed restore stays unsettled, so leaving the tab cannot overwrite
+    // its saved view with the cleared listing.
+    if (restored && getActiveTab().id === connectingTabId) {
       setTabSettled(connectingTabId, true);
     }
     try {
@@ -3253,10 +3606,13 @@ export async function handleConnect(
     const stillOwnSession =
       Boolean(establishedConnectionId) &&
       state.connectionId === establishedConnectionId;
+    /** Cleanup closed this workflow's own session, so its generation bump is ours. */
+    let cleanedUpOwnSession = false;
     if (stillOwnSession) {
       try {
         const disconnected = await disconnect(establishedConnectionId);
         if (!disconnected) return;
+        cleanedUpOwnSession = true;
       } catch (disconnectErr) {
         const message = `Connection setup failed, and cleanup failed: ${friendlyError(disconnectErr)}`;
         setConnectionFormError(message);
@@ -3268,8 +3624,11 @@ export async function handleConnect(
     } else if (establishedConnectionId) {
       return;
     }
-    // Guard stale error renders: a superseded connect must not repaint.
+    // Guard stale error renders: a superseded connect must not repaint. The
+    // generation bump from this workflow's own cleanup is not supersession, so
+    // the failure still has to reach the form and restore its busy state.
     if (
+      !cleanedUpOwnSession &&
       workflowGeneration &&
       currentConnectionGeneration() !== workflowGeneration
     ) {
@@ -3302,17 +3661,12 @@ export async function handleConnect(
     const ownsAttempt = pendingConnectAttempt === attempt;
     if (ownsAttempt) pendingConnectAttempt = null;
     if (ownsAttempt) {
-      if (workflowGeneration) {
-        finishConnecting(workflowGeneration);
-      } else if (!state.connected) {
-        state.connecting = false;
-      }
-      if (
-        !workflowGeneration ||
-        currentConnectionGeneration() === workflowGeneration
-      ) {
-        setConnectButtonBusy(false);
-      }
+      // This attempt owns the shared busy state. Its own cleanup may have
+      // bumped the generation, which must not leave "Cancel" and a disabled
+      // form behind. A newer attempt replaces the pending slot first and is
+      // therefore never reset here.
+      state.connecting = false;
+      setConnectButtonBusy(false);
     }
     if (focusAfterFailure) focusConnectionField(focusAfterFailure);
     refreshSftpResetButton();
@@ -3363,6 +3717,11 @@ export async function handleDisconnect(
     return false;
   }
 
+  const disconnectedTab = getActiveTab();
+  const restoredName =
+    connectedTabName?.tabId === disconnectedTab.id ? connectedTabName.name : "";
+  connectedTabName = null;
+  invalidateTabTransition();
   connectedAccessKey = "";
   liveSecretProof = null;
   clearFilterInputDebounce();
@@ -3386,6 +3745,21 @@ export async function handleDisconnect(
   setConnectButtonBusy(false);
   dom.connectBtn.focus();
   showEmptyState();
+  // The shared form must not keep another tab's secret material behind the
+  // connect screen. Show the identity of the tab that just went offline; its
+  // secret is never retained.
+  if (!isSavedConnectionsLocked() && !isConnectionAccessLocked()) {
+    const active = getActiveTab();
+    if (active.identity !== null) {
+      prefillConnectionForm(active.identity);
+    } else {
+      clearConnectionFormSecrets();
+    }
+    const nameInput = document.getElementById(
+      "conn-name",
+    ) as HTMLInputElement | null;
+    if (nameInput) nameInput.value = restoredName;
+  }
   setStatus("Disconnected.", 5000);
   logActivity("Disconnected from endpoint.", "info");
   return true;

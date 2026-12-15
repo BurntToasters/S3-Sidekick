@@ -1,11 +1,17 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { closeTab, initTabs, openNewTab, switchToTab } from "../app-tabs.ts";
 import {
+  MAX_TABS,
   createTab,
   getActiveTab,
   getTabs,
   resetTabsForTests,
 } from "../tabs.ts";
+import {
+  beginTabTransition,
+  invalidateTabTransition,
+  isTabTransitionActive,
+} from "../state.ts";
 
 /*
  * Failure modes (pure controller logic, reached by shortcuts the E2E lock case
@@ -29,6 +35,7 @@ const mocks = vi.hoisted(() => ({
   listen: vi.fn(),
   runTabCommand: vi.fn(),
   tabBlocked: { value: false },
+  connectionBusy: { value: false },
   reportAsyncActionFailure: vi.fn(),
 }));
 
@@ -36,13 +43,19 @@ vi.mock("@tauri-apps/api/event", () => ({
   listen: mocks.listen,
 }));
 
+vi.mock("../browser.ts", () => ({
+  LISTING_COMMITTED_EVENT: "s3-sidekick:listing-committed",
+}));
+
 vi.mock("../app-connection.ts", () => ({
   applyConnectionFormDraft: vi.fn(),
   captureActiveTabView: mocks.captureActiveTabView,
+  clearConnectionFormSecrets: vi.fn(),
   confirmSessionTeardown: vi.fn(async () => true),
   findSavedConnectionForIdentity: vi.fn(() => null),
   handleDisconnect: mocks.handleDisconnect,
   handleNewConnection: mocks.handleNewConnection,
+  isConnectionWorkInFlight: () => mocks.connectionBusy.value,
   isSavedConnectionsLocked: () => mocks.savedLocked.value,
   liveConnectionIdentity: () => null,
   openSavedConnectionForIdentity: vi.fn(async () => false),
@@ -56,6 +69,7 @@ vi.mock("../app-connection.ts", () => ({
   refreshConnectionSurface: mocks.refreshConnectionSurface,
   restoreActiveTabLocation: vi.fn(async () => undefined),
   savedConnectionNameForIdentity: vi.fn(() => null),
+  settleActiveTabAfterCommittedNavigation: vi.fn(),
   setNewTabHandler: vi.fn(),
   TABS_SURFACE_EVENT: "s3-sidekick:tabs-surface",
 }));
@@ -92,6 +106,7 @@ describe("workspace tab actions", () => {
     mocks.savedLocked.value = false;
     mocks.accessLocked.value = false;
     mocks.tabBlocked.value = false;
+    mocks.connectionBusy.value = false;
     vi.clearAllMocks();
   });
 
@@ -147,6 +162,43 @@ describe("workspace tab actions", () => {
     expect(mocks.captureActiveTabView).toHaveBeenCalledTimes(1);
     expect(mocks.handleNewConnection).toHaveBeenCalledTimes(1);
     expect(mocks.handleDisconnect).not.toHaveBeenCalled();
+  });
+
+  it("refuses a tab switch while the connection layer reports work in flight", async () => {
+    const first = getActiveTab();
+    const second = createTab();
+    expect(second).not.toBeNull();
+    mocks.connectionBusy.value = true;
+
+    await switchToTab(first.id);
+
+    expect(getActiveTab().id).toBe(second?.id);
+    expect(mocks.refreshConnectionSurface).not.toHaveBeenCalled();
+    expect(mocks.handleDisconnect).not.toHaveBeenCalled();
+  });
+
+  it("keeps the active transition when a new tab is refused at the limit", async () => {
+    while (getTabs().length < MAX_TABS) createTab();
+    beginTabTransition();
+
+    await openNewTab();
+
+    expect(getTabs()).toHaveLength(MAX_TABS);
+    expect(isTabTransitionActive()).toBe(true);
+    expect(mocks.handleNewConnection).not.toHaveBeenCalled();
+    invalidateTabTransition();
+  });
+
+  it("settles the active tab when a user navigation commits its listing", async () => {
+    mocks.listen.mockResolvedValue(() => undefined);
+    const app = await import("../app-connection.ts");
+    initTabs();
+    const settle = vi.mocked(app.settleActiveTabAfterCommittedNavigation);
+    settle.mockClear();
+
+    document.dispatchEvent(new Event("s3-sidekick:listing-committed"));
+
+    expect(settle).toHaveBeenCalled();
   });
 });
 

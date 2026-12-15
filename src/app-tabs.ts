@@ -4,14 +4,16 @@
  * does to the single live session. It never reconnects a neighbor on its own,
  * and it never disconnects unless a tab that owns the live session is closed.
  */
-import { state } from "./state.ts";
+import { invalidateTabTransition, state } from "./state.ts";
 import {
   applyConnectionFormDraft,
   captureActiveTabView,
+  clearConnectionFormSecrets,
   confirmSessionTeardown,
   findSavedConnectionForIdentity,
   handleDisconnect,
   handleNewConnection,
+  isConnectionWorkInFlight,
   isSavedConnectionsLocked,
   liveConnectionIdentity,
   openSavedConnectionForIdentity,
@@ -20,9 +22,11 @@ import {
   refreshConnectionSurface,
   restoreActiveTabLocation,
   savedConnectionNameForIdentity,
+  settleActiveTabAfterCommittedNavigation,
   setNewTabHandler,
   TABS_SURFACE_EVENT,
 } from "./app-connection.ts";
+import { LISTING_COMMITTED_EVENT } from "./browser.ts";
 import { listen } from "@tauri-apps/api/event";
 import { isConnectionAccessLocked } from "./connection.ts";
 import { requestCloseInspector } from "./inspector.ts";
@@ -62,16 +66,13 @@ const RECONNECT_SECRET_MESSAGE = "Enter the secret to reconnect this tab.";
 let tabActionGeneration = 0;
 
 /**
- * A connect or a connection test owns the form. A test is in flight when its
- * button is disabled while no session is live; the test flag is module-private
- * in app-connection, so the button state is the signal this module reads.
+ * A connect, teardown, saved-connection switch, secret proof, or test owns the
+ * form and the active tab. Read the connection layer's real busy state instead
+ * of a disabled control, because a stuck disabled button must never become the
+ * authority that blocks every tab.
  */
 function tabWorkInFlight(): boolean {
-  if (state.connecting) return true;
-  const testBtn = document.getElementById(
-    "conn-test-btn",
-  ) as HTMLButtonElement | null;
-  return !state.connected && testBtn?.disabled === true;
+  return isConnectionWorkInFlight();
 }
 
 /**
@@ -133,6 +134,8 @@ export async function openNewTab(): Promise<void> {
   const generation = ++tabActionGeneration;
   if (!(await requestCloseInspector())) return;
   if (generation !== tabActionGeneration || tabWorkInFlight()) return;
+  // The inspector await can span a lock. Do not create a tab behind it.
+  if (tabsLocked()) return;
 
   captureActiveTabView();
   captureActiveTabDraft();
@@ -141,6 +144,8 @@ export async function openNewTab(): Promise<void> {
     setStatus(`Tab limit reached (${MAX_TABS}).`, 5000);
     return;
   }
+  // Only a tab that actually opened may invalidate the previous transition.
+  invalidateTabTransition();
   refreshConnectionSurface();
   await handleNewConnection();
 }
@@ -154,12 +159,25 @@ export async function switchToTab(id: string): Promise<void> {
 
   const generation = ++tabActionGeneration;
   if (!(await requestCloseInspector())) return;
-  if (generation !== tabActionGeneration || getTab(id) === undefined) return;
+  if (
+    generation !== tabActionGeneration ||
+    getTab(id) === undefined ||
+    tabWorkInFlight()
+  ) {
+    return;
+  }
+  if (tabsLocked()) return;
 
   captureActiveTabView();
   captureActiveTabDraft();
+  // The draft holds only non-secret fields. Drop the previous tab's secrets
+  // before any prompt or await, so a cancelled reconnect cannot leave them in
+  // the shared form either.
+  clearConnectionFormSecrets();
   const previousId = getActiveTab().id;
   if (!setActiveTab(id)) return;
+  // The tab being left no longer owns a transition or a failed-location block.
+  invalidateTabTransition();
   const target = getTab(id);
   if (target === undefined) return;
   const identity = target.identity;
@@ -199,7 +217,14 @@ export async function closeTab(id: string): Promise<void> {
   const wasActive = getActiveTab().id === id;
   if (wasActive && !(await requestCloseInspector())) return;
   const closing = getTab(id);
-  if (generation !== tabActionGeneration || closing === undefined) return;
+  if (
+    generation !== tabActionGeneration ||
+    closing === undefined ||
+    tabWorkInFlight()
+  ) {
+    return;
+  }
+  if (tabsLocked()) return;
 
   const live = liveConnectionIdentity();
   if (tabIsLive(closing, live) && tabsOnIdentity(live).length === 1) {
@@ -212,6 +237,7 @@ export async function closeTab(id: string): Promise<void> {
   removeTab(id);
   // The store picks the neighbor; it is activated passively and never reconnected.
   if (getActiveTab().id !== activeBefore) {
+    invalidateTabTransition();
     await showActiveTabSurface();
   } else {
     refreshConnectionSurface();
@@ -406,6 +432,11 @@ export function initTabs(): void {
 
   subscribe(renderTabStrip);
   document.addEventListener(TABS_SURFACE_EVENT, renderTabStrip);
+  // A committed user navigation (bucket, folder, breadcrumb, history) settles
+  // the active tab unless a restore still owns it.
+  document.addEventListener(LISTING_COMMITTED_EVENT, () =>
+    settleActiveTabAfterCommittedNavigation(),
+  );
 
   setNewTabHandler(() => runTabAction("New tab", openNewTab));
   setTabCommandHandlers({

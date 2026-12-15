@@ -49,13 +49,15 @@ vi.mock("../connection.ts", async (importOriginal) => {
 vi.mock("../browser.ts", () => ({
   renderBucketList: vi.fn(),
   renderBucketListSkeleton: vi.fn(),
-  selectBucket: vi.fn(async () => undefined),
+  selectBucket: vi.fn(async () => true),
   reportNavFailure: vi.fn(),
   showEmptyState: vi.fn(),
   clearSelection: vi.fn(),
   clearNavHistory: vi.fn(),
+  prepareTabListingRestore: vi.fn(),
   readLastBucket: vi.fn(() => null),
-  navigateToFolder: vi.fn(async () => undefined),
+  navigateToFolder: vi.fn(async () => true),
+  currentNavigationGeneration: vi.fn(() => 0),
   captureNavHistory: vi.fn(() => ({ entries: [], index: -1 })),
   restoreNavHistory: vi.fn(),
   setListingSort: vi.fn(),
@@ -451,6 +453,94 @@ describe("form reuse of the live session checks the typed secret", () => {
       expect(webStorage).not.toContain(SFTP_PASSWORD_A);
       expect(webStorage).not.toContain(SFTP_PASSWORD_B);
     });
+  });
+
+  it("clears and remasks the shared form's secrets when the browser takes ownership, then prefills the offline tab identity", async () => {
+    const app = await import("../app-connection.ts");
+    const tabs = await import("../tabs.ts");
+    fillS3Form(SECRET_A);
+    await app.handleConnect();
+    const live = tabs.getActiveTab();
+    tabs.createTab();
+    app.refreshConnectionSurface();
+
+    const secret = document.getElementById(
+      "conn-secret-key",
+    ) as HTMLInputElement;
+    const token = document.getElementById(
+      "conn-session-token",
+    ) as HTMLInputElement;
+    const password = document.getElementById(
+      "conn-sftp-password",
+    ) as HTMLInputElement;
+    const passphrase = document.getElementById(
+      "conn-sftp-passphrase",
+    ) as HTMLInputElement;
+    secret.value = SECRET_B;
+    secret.type = "text";
+    token.value = "session-token-B";
+    token.type = "text";
+    password.value = SFTP_PASSWORD_A;
+    password.type = "text";
+    passphrase.value = "passphrase-B";
+    passphrase.type = "text";
+
+    // The live tab owns the browser now; the shared form keeps no secret for
+    // a later disconnect to expose.
+    tabs.setActiveTab(live.id);
+    app.refreshConnectionSurface();
+
+    expect(secret.value).toBe("");
+    expect(token.value).toBe("");
+    expect(password.value).toBe("");
+    expect(passphrase.value).toBe("");
+    for (const input of [secret, token, password, passphrase]) {
+      expect(input.type).toBe("password");
+    }
+    expect(document.getElementById("sftp-password-toggle")?.textContent).toBe(
+      "Show",
+    );
+    expect(document.getElementById("sftp-passphrase-toggle")?.textContent).toBe(
+      "Show",
+    );
+    expect(document.getElementById("conn-sftp-key-status")?.textContent).toBe(
+      "No key chosen.",
+    );
+
+    await app.handleDisconnect();
+
+    expect(
+      (document.getElementById("conn-endpoint") as HTMLInputElement).value,
+    ).toBe(ENDPOINT);
+    expect(
+      (document.getElementById("conn-access-key") as HTMLInputElement).value,
+    ).toBe(ACCESS_KEY);
+    expect(secret.value).toBe("");
+    expect(secret.type).toBe("password");
+  });
+
+  it("restores the connected tab's own name on disconnect, never another tab's", async () => {
+    const app = await import("../app-connection.ts");
+    const tabs = await import("../tabs.ts");
+    fillS3Form(SECRET_A);
+    (document.getElementById("conn-name") as HTMLInputElement).value = "Alpha";
+    await app.handleConnect();
+    const live = tabs.getActiveTab();
+
+    tabs.createTab();
+    app.refreshConnectionSurface();
+    (document.getElementById("conn-name") as HTMLInputElement).value = "Beta";
+    tabs.setActiveTab(live.id);
+    app.refreshConnectionSurface();
+
+    await app.handleDisconnect();
+
+    expect(
+      (document.getElementById("conn-name") as HTMLInputElement).value,
+    ).toBe("Alpha");
+    expect(
+      (document.getElementById("conn-secret-key") as HTMLInputElement).value,
+    ).toBe("");
   });
 
   describe("saved-row clicks", () => {

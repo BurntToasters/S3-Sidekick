@@ -42,6 +42,9 @@ const renderBookmarkListMock = vi.fn<(...args: unknown[]) => void>();
 const getBookmarksMock = vi.fn((): Bookmark[] => []);
 const updateBookmarkMock = vi.fn(async () => true);
 const addBookmarkMock = vi.fn(async () => true);
+const navigateToFolderMock = vi.fn<(prefix: string) => Promise<boolean>>(
+  async () => true,
+);
 
 vi.mock("../toast.ts", () => ({ showToast: showToastMock }));
 
@@ -89,13 +92,20 @@ vi.mock("../transfers.ts", () => ({
 vi.mock("../browser.ts", () => ({
   renderBucketList: vi.fn(),
   renderBucketListSkeleton: vi.fn(),
-  selectBucket: vi.fn(async () => undefined),
+  selectBucket: vi.fn(async () => true),
   reportNavFailure: vi.fn(),
   showEmptyState: vi.fn(),
   clearSelection: vi.fn(),
   clearNavHistory: vi.fn(),
+  prepareTabListingRestore: vi.fn(),
   readLastBucket: vi.fn(() => null),
-  navigateToFolder: vi.fn(async () => undefined),
+  navigateToFolder: navigateToFolderMock,
+  currentNavigationGeneration: vi.fn(() => 0),
+  setListingSort: vi.fn(),
+  updateFilterClearButton: vi.fn(),
+  renderObjectTable: vi.fn(),
+  restoreNavHistory: vi.fn(),
+  captureNavHistory: vi.fn(() => ({ entries: [], index: -1 })),
 }));
 
 vi.mock("../connection.ts", async (importOriginal) => {
@@ -1176,5 +1186,122 @@ describe("SFTP and R2 field errors", () => {
     expect(sftpPassword.value).toBe("");
     expect(sftpPassword.type).toBe("password");
     expect(sftpReveal.getAttribute("aria-pressed")).toBe("false");
+  });
+});
+
+describe("SFTP lost during a same-session tab restore", () => {
+  beforeEach(async () => {
+    vi.resetModules();
+    showToastMock.mockReset();
+    setStatusMock.mockReset();
+    connectSftpMock.mockReset();
+    saveSftpConnectionMock.mockReset().mockResolvedValue(undefined);
+    disconnectMock.mockReset().mockResolvedValue(true);
+    navigateToFolderMock.mockReset().mockResolvedValue(true);
+    renderFixture();
+    const { state } = await import("../state.ts");
+    const browser = await import("../browser.ts");
+    vi.mocked(browser.prepareTabListingRestore).mockImplementation(() => {
+      state.currentBucket = "";
+      state.currentPrefix = "";
+      state.objects = [];
+      state.prefixes = [];
+    });
+    state.connected = false;
+    state.connecting = false;
+    state.connectionId = "";
+    state.protocol = "s3";
+    state.sftpHomePath = "";
+  });
+
+  it("runs the lost-session teardown instead of reporting a navigation failure", async () => {
+    publishSftpSession("ssh-ed25519 TRUSTED");
+    fillSftpFixture();
+    const app = await import("../app-connection.ts");
+    const tabs = await import("../tabs.ts");
+    const { state } = await import("../state.ts");
+    await app.handleConnect();
+    const tab = tabs.getActiveTab();
+    tabs.setTabView(tab.id, {
+      bucket: "files.example.test",
+      prefix: "docs/",
+      history: [],
+      historyIndex: -1,
+      sortColumn: "name",
+      sortAsc: true,
+      filterText: "",
+      bucketFilterText: "",
+    });
+    state.currentBucket = "files.example.test";
+    state.currentPrefix = "docs/";
+    navigateToFolderMock.mockRejectedValueOnce(
+      new Error("SFTP connection lost: socket closed"),
+    );
+    disconnectMock.mockImplementationOnce(async () => {
+      state.connected = false;
+      state.connectionId = "";
+      state.protocol = "s3";
+      return true;
+    });
+
+    await app.restoreActiveTabLocation();
+
+    expect(disconnectMock).toHaveBeenCalledTimes(1);
+    expect(state.connected).toBe(false);
+    expect(setStatusMock).toHaveBeenCalledWith(
+      "The SFTP connection was lost. Reconnect to continue.",
+      8000,
+    );
+    expect(tabs.getTab(tab.id)?.settled).toBe(false);
+    expect(tabs.getTab(tab.id)?.view?.prefix).toBe("docs/");
+  });
+
+  it("settles the tab after a successful retry of the post-connect folder", async () => {
+    publishSftpSession("ssh-ed25519 TRUSTED");
+    fillSftpFixture();
+    const app = await import("../app-connection.ts");
+    const tabs = await import("../tabs.ts");
+    const browser = await import("../browser.ts");
+    const { state, isBrowserActive, isTabLocationBlocked } =
+      await import("../state.ts");
+    tabs.bindActiveTab({
+      protocol: "sftp",
+      endpoint: sftpEndpoint,
+      accessKey: "demo",
+    });
+    const tab = tabs.getActiveTab();
+    tabs.setTabView(tab.id, {
+      bucket: "files.example.test",
+      prefix: "docs/",
+      history: [],
+      historyIndex: -1,
+      sortColumn: "name",
+      sortAsc: true,
+      filterText: "",
+      bucketFilterText: "",
+    });
+    // The remembered folder and the home fallback both fail, so Retry stays.
+    navigateToFolderMock
+      .mockRejectedValueOnce(new Error("No such remote folder"))
+      .mockRejectedValueOnce(new Error("Home unavailable"));
+
+    await app.handleConnect();
+
+    expect(tabs.getTab(tab.id)?.settled).toBe(false);
+    expect(isBrowserActive()).toBe(false);
+    expect(isTabLocationBlocked()).toBe(true);
+    const retry = vi.mocked(browser.reportNavFailure).mock.calls.at(-1)?.[1];
+    expect(retry).toBeTypeOf("function");
+
+    navigateToFolderMock.mockImplementationOnce(async (prefix: string) => {
+      state.currentPrefix = prefix;
+      return true;
+    });
+    retry?.();
+    await vi.waitFor(() => expect(tabs.getTab(tab.id)?.settled).toBe(true));
+
+    expect(state.currentPrefix).toBe("docs/");
+    expect(isBrowserActive()).toBe(true);
+    expect(isTabLocationBlocked()).toBe(false);
   });
 });
