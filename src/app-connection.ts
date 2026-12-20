@@ -1236,9 +1236,8 @@ function renderSwitcherMenu(): void {
   saved.innerHTML = bookmarks
     .map((bookmark) => {
       const current =
-        active !== null &&
-        active.endpoint === bookmark.endpoint &&
-        active.access_key === bookmark.access_key;
+        active?.endpoint === bookmark.endpoint &&
+        active?.access_key === bookmark.access_key;
       const isSftp = bookmark.protocol === "sftp";
       const hostLabel = isSftp
         ? sftpRowLabel(bookmark.endpoint, bookmark.access_key)

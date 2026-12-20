@@ -268,7 +268,7 @@ function parseIpv6(text: string): number[] | null {
   if (compress !== text.lastIndexOf("::")) return null;
   if (compress < 0) {
     const groups = parseIpv6Groups(text, true);
-    return groups !== null && groups.length === 8 ? groups : null;
+    return groups?.length === 8 ? groups : null;
   }
   const head = parseIpv6Groups(text.slice(0, compress), false);
   const tail = parseIpv6Groups(text.slice(compress + 2), true);
