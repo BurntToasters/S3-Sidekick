@@ -14,7 +14,11 @@ import {
   friendlyError,
   parseJsonObject,
 } from "./utils.ts";
-import { refreshObjects, MAX_ACCUMULATED_LISTING_ITEMS } from "./connection.ts";
+import {
+  cancelObjectListing,
+  refreshObjects,
+  MAX_ACCUMULATED_LISTING_ITEMS,
+} from "./connection.ts";
 import { isSftpNameLossy, SFTP_LOSSY_REASON } from "./sftp-move.ts";
 import { sftpKeyFromPath, sftpVirtualBucket } from "./sftp.ts";
 import {
@@ -75,6 +79,11 @@ const TYPE_AHEAD_STATUS_RESET_MS = 1500;
 const NAV_HISTORY_LIMIT = 200;
 /** UI reset event for dialogs that captured a connection-bound action. */
 export const CONNECTION_RESET_EVENT = "s3-sidekick:connection-reset";
+/**
+ * A user navigation committed a new listing. Tab restore calls mark themselves
+ * internal so their intermediate commits do not settle a tab early.
+ */
+export const LISTING_COMMITTED_EVENT = "s3-sidekick:listing-committed";
 /**
  * Fired before a navigation changes bucket/prefix. The connection layer
  * snapshots the view being left so per-connection location memory is current.
@@ -252,14 +261,19 @@ function writeSortPreference(): void {
   }
 }
 
-function restoreSortPreference(): void {
+/** The saved sort preference, read fresh from storage; null when none is saved or it is unreadable. */
+export function readSavedSortPreference(): SortPreference | null {
   let raw: string | null = null;
   try {
     raw = window.localStorage.getItem(SORT_PREFERENCE_KEY);
   } catch {
-    return;
+    return null;
   }
-  const preference = parseSortPreference(raw);
+  return parseSortPreference(raw);
+}
+
+function restoreSortPreference(): void {
+  const preference = readSavedSortPreference();
   if (!preference) return;
   state.sortColumn = preference.column;
   state.sortAsc = preference.asc;
@@ -1026,6 +1040,13 @@ export function toggleSort(column: SortColumn): void {
   renderObjectTable();
 }
 
+/** Show a workspace tab's sort. Unlike toggleSort, the saved sort preference is left alone. */
+export function setListingSort(column: SortColumn, asc: boolean): void {
+  state.sortColumn = column;
+  state.sortAsc = asc;
+  updateSortIndicators();
+}
+
 const SORT_COLUMN_LABELS: Record<SortColumn, string> = {
   name: "name",
   size: "size",
@@ -1305,7 +1326,10 @@ function paintObjectTableSkeleton(rowCount: number): void {
   dom.objectTbody.innerHTML = rows.join("");
 }
 
-export function renderObjectTableSkeleton(rowCount = 8): void {
+export function renderObjectTableSkeleton(
+  rowCount = 8,
+  immediate = false,
+): void {
   // Navigation owns the debounce now: a filter timer queued before this
   // request fires later against the loading listing (H7).
   cancelPendingFilterRender();
@@ -1321,11 +1345,48 @@ export function renderObjectTableSkeleton(rowCount = 8): void {
   if (loadMore) loadMore.style.display = "none";
   updateSelectionUI();
   cancelPendingSkeleton();
+  if (immediate) {
+    paintObjectTableSkeleton(rowCount);
+    return;
+  }
   skeletonTimer = setTimeout(() => {
     skeletonTimer = undefined;
     if (dom.objectPanel.getAttribute("aria-busy") !== "true") return;
     paintObjectTableSkeleton(rowCount);
   }, SKELETON_DELAY_MS);
+}
+
+/**
+ * Drop the listing a tab is leaving before its own location is known. The
+ * old rows, selection, filters, sort, and history must not answer a mutation
+ * or remain visible if the restore fails. The bucket list stays available so
+ * the user can choose a fresh destination.
+ */
+export function prepareTabListingRestore(): void {
+  cancelObjectListing();
+  state.currentBucket = "";
+  state.currentPrefix = "";
+  state.objects = [];
+  state.prefixes = [];
+  state.continuationToken = "";
+  state.hasMore = false;
+  state.filterText = "";
+  state.bucketFilterText = "";
+  for (const id of ["filter-input", "bucket-filter-input"]) {
+    const input = document.getElementById(id) as HTMLInputElement | null;
+    if (input) input.value = "";
+  }
+  // The loaded sort preference survives an initial restore with no view. A tab
+  // with its own view applies that view later; a new tab gets its defaults.
+  updateFilterClearButton();
+  resetSelectionForListingChange();
+  clearNavHistory();
+  dom.breadcrumb.innerHTML = "";
+  const pathInput = document.getElementById(
+    "location-omnibar-edit",
+  ) as HTMLInputElement | null;
+  if (pathInput) pathInput.value = "";
+  renderObjectTableSkeleton(8, true);
 }
 
 /**
@@ -2460,6 +2521,7 @@ async function navigateToLocationFolder(parsed: {
     }
     renderObjectTable();
     renderBreadcrumb();
+    announceListingCommitted(undefined);
     return true;
   } catch (err) {
     if (request !== navigationGeneration) return false;
@@ -2594,6 +2656,7 @@ function restoreListingSnapshot(snapshot: ListingSnapshot): void {
 }
 
 function resetSelectionForListingChange(): void {
+  rangeBaseEntries = null;
   clearAllSelection();
   setAnchor(null);
   updateSelectionUI();
@@ -2644,6 +2707,41 @@ export function clearNavHistory(): void {
   updateNavButtons();
 }
 
+/** A copy of the back/forward history, for a workspace tab to keep while another tab is shown. */
+export interface NavHistorySnapshot {
+  entries: Array<{ bucket: string; prefix: string }>;
+  index: number;
+}
+
+export function captureNavHistory(): NavHistorySnapshot {
+  return {
+    entries: navHistory.map((entry) => ({
+      bucket: entry.bucket,
+      prefix: entry.prefix,
+    })),
+    index: navIndex,
+  };
+}
+
+/** Replace the back/forward history with a copy of `snapshot`. Empty history is a clear. */
+export function restoreNavHistory(snapshot: NavHistorySnapshot): void {
+  if (snapshot.entries.length === 0) {
+    clearNavHistory();
+    return;
+  }
+  // Navigations started before the restore must not push onto the restored history.
+  navigationGeneration += 1;
+  navHistory = snapshot.entries.map((entry) => ({
+    bucket: entry.bucket,
+    prefix: entry.prefix,
+  }));
+  const index = Number.isInteger(snapshot.index) ? snapshot.index : 0;
+  navIndex = Math.min(Math.max(index, 0), navHistory.length - 1);
+  historySuppressRequest = 0;
+  committedListingSnapshot = null;
+  updateNavButtons();
+}
+
 async function confirmDiscardThenNavigate(): Promise<boolean> {
   if (!hasUnsavedInfoChanges()) return true;
   return confirmDiscardInfoProperties();
@@ -2688,6 +2786,7 @@ export async function navigateBack(): Promise<void> {
     renderObjectTable();
     renderBreadcrumb();
     restoreRememberedView(entry, hadTableFocus);
+    announceListingCommitted(undefined);
   } catch (err) {
     if (request !== navigationGeneration) return;
     restoreListingSnapshot(snapshot);
@@ -2748,6 +2847,7 @@ export async function navigateForward(): Promise<void> {
     renderObjectTable();
     renderBreadcrumb();
     restoreRememberedView(entry, hadTableFocus);
+    announceListingCommitted(undefined);
   } catch (err) {
     if (request !== navigationGeneration) return;
     restoreListingSnapshot(snapshot);
@@ -2772,13 +2872,47 @@ export async function navigateForward(): Promise<void> {
 export interface NavigateToFolderOptions {
   /** Row to focus in the new listing when focus was in the table. */
   focusEntry?: SelectionEntry;
+  /**
+   * A restore passes the navigation generation it observed after its bucket
+   * committed. If the user starts a newer navigation while the discard check
+   * is pending, this request yields instead of overriding that newer choice.
+   */
+  expectedNavigationGeneration?: number;
+  /** A restore owns the commit and settles its tab itself. */
+  internalRestore?: boolean;
 }
 
+export interface SelectBucketOptions {
+  /** A restore owns the commit and settles its tab itself. */
+  internalRestore?: boolean;
+}
+
+function announceListingCommitted(internalRestore: boolean | undefined): void {
+  if (internalRestore === true) return;
+  document.dispatchEvent(new Event(LISTING_COMMITTED_EVENT));
+}
+
+/** Request number of the newest committed or in-flight browser navigation. */
+export function currentNavigationGeneration(): number {
+  return navigationGeneration;
+}
+
+/**
+ * Resolves true only when this request committed its listing. A superseded
+ * request, or a declined discard prompt, resolves false so callers can stop
+ * their follow-up navigation.
+ */
 export async function navigateToFolder(
   prefix: string,
   options: NavigateToFolderOptions = {},
-): Promise<void> {
-  if (!(await confirmDiscardThenNavigate())) return;
+): Promise<boolean> {
+  if (!(await confirmDiscardThenNavigate())) return false;
+  if (
+    options.expectedNavigationGeneration !== undefined &&
+    options.expectedNavigationGeneration !== navigationGeneration
+  ) {
+    return false;
+  }
   flushConnectionLocation();
   rememberCurrentView();
   const hadTableFocus = dom.objectTbody.contains(document.activeElement);
@@ -2800,7 +2934,7 @@ export async function navigateToFolder(
         renderObjectTable();
         renderBreadcrumb();
       }
-      return;
+      return false;
     }
     resetSelectionForListingChange();
     pushNav(bucket, prefix, request);
@@ -2808,8 +2942,10 @@ export async function navigateToFolder(
     renderObjectTable();
     renderBreadcrumb();
     restoreTableFocusAfterListing(hadTableFocus, options.focusEntry);
+    announceListingCommitted(options.internalRestore);
+    return true;
   } catch (err) {
-    if (request !== navigationGeneration) return;
+    if (request !== navigationGeneration) return false;
     restoreListingSnapshot(snapshot);
     renderObjectTable();
     renderBreadcrumb();
@@ -2839,8 +2975,16 @@ export async function navigateUp(): Promise<void> {
   }
 }
 
-export async function selectBucket(name: string): Promise<void> {
-  if (!(await confirmDiscardThenNavigate())) return;
+/**
+ * Resolves true only when this request committed the bucket. A superseded
+ * request, or a declined discard prompt, resolves false so an older restore
+ * cannot navigate a newer destination.
+ */
+export async function selectBucket(
+  name: string,
+  options: SelectBucketOptions = {},
+): Promise<boolean> {
+  if (!(await confirmDiscardThenNavigate())) return false;
   flushConnectionLocation();
   rememberCurrentView();
   const request = ++navigationGeneration;
@@ -2861,7 +3005,7 @@ export async function selectBucket(name: string): Promise<void> {
         renderObjectTable();
         renderBreadcrumb();
       }
-      return;
+      return false;
     }
     resetSelectionForListingChange();
     pushNav(name, "", request);
@@ -2870,8 +3014,10 @@ export async function selectBucket(name: string): Promise<void> {
     renderBucketList();
     renderObjectTable();
     renderBreadcrumb();
+    announceListingCommitted(options.internalRestore);
+    return true;
   } catch (err) {
-    if (request !== navigationGeneration) return;
+    if (request !== navigationGeneration) return false;
     restoreListingSnapshot(snapshot);
     renderBucketList();
     renderObjectTable();

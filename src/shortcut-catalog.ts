@@ -23,8 +23,19 @@ export interface ShortcutEntry {
   group: ShortcutGroupTitle;
   /** Key labels on macOS, where the accelerator is Command. */
   macos: readonly string[];
-  /** Key labels on Windows and Linux, where the accelerator is Ctrl. */
+  /**
+   * Key labels on Windows and Linux, where the accelerator is Ctrl. Empty when
+   * the shortcut exists only on macOS, and then the entry is left out there.
+   */
   other: readonly string[];
+}
+
+/** The key labels for one platform; empty when the shortcut is not on it. */
+function keysFor(
+  entry: ShortcutEntry,
+  platformName: string,
+): readonly string[] {
+  return platformName === "macos" ? entry.macos : entry.other;
 }
 
 export const SHORTCUTS: readonly ShortcutEntry[] = [
@@ -107,6 +118,36 @@ export const SHORTCUTS: readonly ShortcutEntry[] = [
     group: "App",
     macos: ["⌘/"],
     other: ["Ctrl+/"],
+  },
+  {
+    action: "New tab",
+    group: "App",
+    macos: ["⌘T"],
+    other: ["Ctrl+T"],
+  },
+  {
+    action: "Close tab",
+    group: "App",
+    macos: ["⌘W"],
+    other: ["Ctrl+W"],
+  },
+  {
+    action: "Close window",
+    group: "App",
+    macos: ["⌘⇧W"],
+    other: [],
+  },
+  {
+    action: "Next tab",
+    group: "App",
+    macos: ["⌃Tab"],
+    other: ["Ctrl+Tab"],
+  },
+  {
+    action: "Previous tab",
+    group: "App",
+    macos: ["⌃⇧Tab"],
+    other: ["Ctrl+Shift+Tab"],
   },
   {
     action: "Close the topmost panel, dialog, or palette",
@@ -206,10 +247,9 @@ export const SHORTCUTS: readonly ShortcutEntry[] = [
 
 /** One line per shortcut for the platform, such as "Refresh: F5 or ⌘R". */
 export function shortcutLines(platformName: string): string[] {
-  const isMac = platformName === "macos";
-  return SHORTCUTS.map((entry) => {
-    const keys = isMac ? entry.macos : entry.other;
-    return `${entry.action}: ${keys.join(" or ")}`;
+  return SHORTCUTS.flatMap((entry) => {
+    const keys = keysFor(entry, platformName);
+    return keys.length > 0 ? [`${entry.action}: ${keys.join(" or ")}`] : [];
   });
 }
 
@@ -242,10 +282,16 @@ export interface ShortcutGroup {
   entries: ShortcutEntry[];
 }
 
-/** The catalog grouped under its headings, empty headings omitted. */
-export function shortcutGroups(): ShortcutGroup[] {
+/**
+ * The catalog grouped under its headings for one platform, empty headings
+ * omitted. Shortcuts that do not exist on the platform are left out.
+ */
+export function shortcutGroups(platformName: string): ShortcutGroup[] {
   return SHORTCUT_GROUPS.map((title) => ({
     title,
-    entries: SHORTCUTS.filter((entry) => entry.group === title),
+    entries: SHORTCUTS.filter(
+      (entry) =>
+        entry.group === title && keysFor(entry, platformName).length > 0,
+    ),
   })).filter((group) => group.entries.length > 0);
 }

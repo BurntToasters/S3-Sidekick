@@ -88,18 +88,31 @@ function verifySession() {
   );
 }
 
-function readChangelogReleaseBody() {
-  const body = fs.readFileSync(path.join(ROOT, "CHANGELOG.md"), "utf8");
-  const heading = `## Changes in \`v${VERSION}:`;
-  const start = body.indexOf(heading);
+const RELEASE_HEADING_PREFIX = "## Changes in `";
+
+function changelogReleaseNotes(changelog, version) {
+  const heading = `${RELEASE_HEADING_PREFIX}v${version}:\``;
+  const lines = changelog.split(/\r?\n/);
+  const start = lines.findIndex((line) => line.trimEnd() === heading);
   if (start < 0) {
     throw new Error(`CHANGELOG.md has no ${heading} section.`);
   }
-  const next = body.indexOf("\n## Changes in `", start + heading.length);
-  const section = body.slice(start, next < 0 ? body.length : next).trim();
-  if (!section.slice(heading.length).trim()) {
+  const next = lines.findIndex(
+    (line, index) => index > start && line.startsWith(RELEASE_HEADING_PREFIX),
+  );
+  const notes = lines
+    .slice(start + 1, next < 0 ? lines.length : next)
+    .join("\n")
+    .trim();
+  if (!notes) {
     throw new Error(`CHANGELOG.md section for ${heading} is empty.`);
   }
+  return notes;
+}
+
+function readChangelogReleaseBody() {
+  const body = fs.readFileSync(path.join(ROOT, "CHANGELOG.md"), "utf8");
+  changelogReleaseNotes(body, VERSION);
   return body;
 }
 
@@ -282,6 +295,7 @@ if (require.main === module) {
 
 module.exports = {
   assertCommit,
+  changelogReleaseNotes,
   currentCommit,
   ensureDraftRelease,
   matchingReleases,

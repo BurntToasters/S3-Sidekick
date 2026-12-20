@@ -153,6 +153,7 @@ describe("keyboard shortcuts", () => {
     const { state } = await import("../state.ts");
     state.platformName = "windows";
     state.connected = true;
+    state.browserVisible = true;
 
     const inspector = await import("../inspector.ts");
     await wireKeyboard();
@@ -247,7 +248,8 @@ describe("shortcut key chips and groups", () => {
   it("groups every shortcut once, under a heading, in a stable order", async () => {
     const catalog = await import("../shortcut-catalog.ts");
 
-    const groups = catalog.shortcutGroups();
+    // macOS has every shortcut, so it is the platform that lists them all.
+    const groups = catalog.shortcutGroups("macos");
     const grouped = groups.flatMap((group) => group.entries);
     expect(grouped.length).toBe(catalog.SHORTCUTS.length);
     expect(new Set(grouped.map((entry) => entry.action)).size).toBe(
@@ -299,7 +301,277 @@ describe("shortcut catalog", () => {
     expect(new Set(actions).size).toBe(actions.length);
     for (const entry of catalog.SHORTCUTS) {
       expect(entry.macos.length).toBeGreaterThan(0);
-      expect(entry.other.length).toBeGreaterThan(0);
     }
+    // An empty `other` list marks a macOS-only shortcut. Only the macOS
+    // Close Window item is one; a stray empty list elsewhere would fail here.
+    const macosOnly = catalog.SHORTCUTS.filter(
+      (entry) => entry.other.length === 0,
+    ).map((entry) => entry.action);
+    expect(macosOnly).toEqual(["Close window"]);
+  });
+
+  // Failure modes checked before implementation:
+  // - Close Window (⇧⌘W) is missing from the list the dialog shows on macOS.
+  // - Close Window shows on Windows or Linux, where no such menu item exists.
+  // - The macOS-only row renders with no keys on other platforms, because an
+  //   empty label list is not skipped.
+  it("lists Close window as Command-Shift-W on macOS only", async () => {
+    const catalog = await import("../shortcut-catalog.ts");
+
+    const entry = catalog.SHORTCUTS.find(
+      (candidate) => candidate.action === "Close window",
+    );
+    expect(entry?.group).toBe("App");
+    expect(entry?.macos).toEqual(["⌘⇧W"]);
+    expect(entry?.other).toEqual([]);
+
+    expect(catalog.shortcutListText("macos")).toContain("Close window: ⌘⇧W");
+    for (const platform of ["windows", "linux", ""]) {
+      expect(catalog.shortcutListText(platform)).not.toContain("Close window");
+    }
+
+    const listed = (platform: string) =>
+      catalog
+        .shortcutGroups(platform)
+        .flatMap((group) => group.entries)
+        .map((candidate) => candidate.action);
+    expect(listed("macos")).toContain("Close window");
+    expect(listed("windows")).not.toContain("Close window");
+    expect(listed("linux")).not.toContain("Close window");
+    expect(listed("windows")).toContain("Close tab");
+  });
+});
+
+describe("tab commands and the connect-screen browse gate", () => {
+  let unwireKeyboard: (() => void) | null = null;
+
+  beforeEach(() => {
+    vi.resetModules();
+    renderFixture();
+    document.body.innerHTML += `
+      <div id="lock-view" hidden></div>
+      <input id="conn-endpoint" />
+      <div id="location-omnibar" data-editing="false">
+        <button id="location-edit-btn" type="button">Edit</button>
+        <input id="location-input" hidden />
+      </div>
+      <input id="conn-saved-filter" />
+    `;
+    unwireKeyboard = null;
+  });
+
+  afterEach(() => {
+    unwireKeyboard?.();
+    unwireKeyboard = null;
+  });
+
+  const browseHandlers = () => ({
+    setSidebarOpen: vi.fn(),
+    handleDelete: vi.fn(async () => {}),
+    handleRefresh: vi.fn(async () => {}),
+    handleRename: vi.fn(async () => {}),
+    handleUploadButton: vi.fn(async () => {}),
+    handleUploadFolderButton: vi.fn(async () => {}),
+    handleCreateFolder: vi.fn(async () => {}),
+  });
+
+  const tabHandlers = () => ({
+    newTab: vi.fn(),
+    closeTab: vi.fn(),
+    nextTab: vi.fn(),
+    previousTab: vi.fn(),
+  });
+
+  /** Dispatch one key and report whether a handler consumed it. */
+  function press(init: KeyboardEventInit): boolean {
+    const event = new KeyboardEvent("keydown", { cancelable: true, ...init });
+    document.dispatchEvent(event);
+    return event.defaultPrevented;
+  }
+
+  async function wire(
+    handlers: ReturnType<typeof browseHandlers>,
+  ): Promise<typeof import("../keyboard.ts")> {
+    const keyboard = await import("../keyboard.ts");
+    unwireKeyboard?.();
+    unwireKeyboard = keyboard.wireKeyboardShortcuts(handlers);
+    return keyboard;
+  }
+
+  it("Ctrl+T, Ctrl+W, Ctrl+Tab and Ctrl+Shift+Tab reach the tab handlers and are consumed", async () => {
+    const { state } = await import("../state.ts");
+    state.platformName = "windows";
+    const keyboard = await wire(browseHandlers());
+    const tabs = tabHandlers();
+    keyboard.setTabCommandHandlers(tabs);
+
+    expect(press({ key: "t", ctrlKey: true })).toBe(true);
+    expect(press({ key: "w", ctrlKey: true })).toBe(true);
+    expect(press({ key: "Tab", ctrlKey: true })).toBe(true);
+    expect(press({ key: "Tab", ctrlKey: true, shiftKey: true })).toBe(true);
+    expect(tabs.newTab).toHaveBeenCalledTimes(1);
+    expect(tabs.closeTab).toHaveBeenCalledTimes(1);
+    expect(tabs.nextTab).toHaveBeenCalledTimes(1);
+    expect(tabs.previousTab).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves Cmd+T and Cmd+W to the native app menu on macOS: no handler call and no preventDefault", async () => {
+    const { state } = await import("../state.ts");
+    state.platformName = "macos";
+    const keyboard = await wire(browseHandlers());
+    const tabs = tabHandlers();
+    keyboard.setTabCommandHandlers(tabs);
+
+    expect(press({ key: "t", metaKey: true })).toBe(false);
+    expect(press({ key: "w", metaKey: true })).toBe(false);
+    expect(tabs.newTab).not.toHaveBeenCalled();
+    expect(tabs.closeTab).not.toHaveBeenCalled();
+
+    expect(press({ key: "t", ctrlKey: true })).toBe(false);
+    expect(tabs.newTab).not.toHaveBeenCalled();
+  });
+
+  it("keeps Ctrl+T and Ctrl+W in the webview on linux", async () => {
+    const { state } = await import("../state.ts");
+    state.platformName = "linux";
+    const keyboard = await wire(browseHandlers());
+    const tabs = tabHandlers();
+    keyboard.setTabCommandHandlers(tabs);
+
+    expect(press({ key: "t", ctrlKey: true })).toBe(true);
+    expect(press({ key: "w", ctrlKey: true })).toBe(true);
+    expect(tabs.newTab).toHaveBeenCalledTimes(1);
+    expect(tabs.closeTab).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps Ctrl+Tab and Ctrl+Shift+Tab in the webview on macOS", async () => {
+    const { state } = await import("../state.ts");
+    state.platformName = "macos";
+    const keyboard = await wire(browseHandlers());
+    const tabs = tabHandlers();
+    keyboard.setTabCommandHandlers(tabs);
+
+    expect(press({ key: "Tab", ctrlKey: true })).toBe(true);
+    expect(press({ key: "Tab", ctrlKey: true, shiftKey: true })).toBe(true);
+    expect(tabs.nextTab).toHaveBeenCalledTimes(1);
+    expect(tabs.previousTab).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports tabCommandsBlocked only while a modal layer, the lock view, or the palette is up", async () => {
+    const keyboard = await import("../keyboard.ts");
+    expect(keyboard.tabCommandsBlocked()).toBe(false);
+
+    const lock = document.getElementById("lock-view");
+    lock?.removeAttribute("hidden");
+    expect(keyboard.tabCommandsBlocked()).toBe(true);
+    lock?.setAttribute("hidden", "");
+    expect(keyboard.tabCommandsBlocked()).toBe(false);
+
+    const palette = document.getElementById(
+      "palette-overlay",
+    ) as HTMLDivElement | null;
+    if (palette) palette.hidden = false;
+    expect(keyboard.tabCommandsBlocked()).toBe(true);
+    if (palette) palette.hidden = true;
+    expect(keyboard.tabCommandsBlocked()).toBe(false);
+  });
+
+  it("opens a tab from the connect screen with no session, and with a live session hidden behind it", async () => {
+    const { state } = await import("../state.ts");
+    state.platformName = "windows";
+    const keyboard = await wire(browseHandlers());
+    const tabs = tabHandlers();
+    keyboard.setTabCommandHandlers(tabs);
+
+    state.connected = false;
+    state.browserVisible = false;
+    press({ key: "t", ctrlKey: true });
+    expect(tabs.newTab).toHaveBeenCalledTimes(1);
+
+    state.connected = true;
+    state.browserVisible = false;
+    press({ key: "t", ctrlKey: true });
+    expect(tabs.newTab).toHaveBeenCalledTimes(2);
+  });
+
+  it("ignores tab chords behind a modal, the lock view, or the palette", async () => {
+    const { state } = await import("../state.ts");
+    state.platformName = "windows";
+    const keyboard = await wire(browseHandlers());
+    const tabs = tabHandlers();
+    keyboard.setTabCommandHandlers(tabs);
+
+    const modal = document.createElement("div");
+    modal.className = "modal-overlay active";
+    document.body.appendChild(modal);
+    expect(press({ key: "t", ctrlKey: true })).toBe(false);
+    modal.remove();
+
+    const lockView = document.getElementById("lock-view") as HTMLElement;
+    lockView.hidden = false;
+    expect(press({ key: "w", ctrlKey: true })).toBe(false);
+    lockView.hidden = true;
+
+    const palette = document.getElementById("palette-overlay") as HTMLElement;
+    palette.hidden = false;
+    expect(press({ key: "Tab", ctrlKey: true })).toBe(false);
+    palette.hidden = true;
+
+    expect(tabs.newTab).not.toHaveBeenCalled();
+    expect(tabs.closeTab).not.toHaveBeenCalled();
+    expect(tabs.nextTab).not.toHaveBeenCalled();
+  });
+
+  it("runTabCommand is a no-op until handlers are registered, then routes to them", async () => {
+    const keyboard = await import("../keyboard.ts");
+    expect(() => keyboard.runTabCommand("newTab")).not.toThrow();
+
+    const tabs = tabHandlers();
+    keyboard.setTabCommandHandlers(tabs);
+    keyboard.runTabCommand("previousTab");
+    expect(tabs.previousTab).toHaveBeenCalledTimes(1);
+    expect(tabs.newTab).not.toHaveBeenCalled();
+  });
+
+  it("browse shortcuts do nothing on the connect screen over a live session", async () => {
+    const { state } = await import("../state.ts");
+    state.platformName = "windows";
+    state.connected = true;
+    state.browserVisible = false;
+    state.selectedKeys.add("one.txt");
+    const browser = await import("../browser.ts");
+    const enterLocationSpy = vi.spyOn(browser, "enterLocationEditMode");
+    const handlers = browseHandlers();
+    await wire(handlers);
+
+    press({ key: "F5" });
+    press({ key: "F2" });
+    press({ key: "Delete" });
+    press({ key: "u", ctrlKey: true });
+    press({ key: "n", ctrlKey: true });
+    press({ key: "l", ctrlKey: true });
+    expect(handlers.handleRefresh).not.toHaveBeenCalled();
+    expect(handlers.handleRename).not.toHaveBeenCalled();
+    expect(handlers.handleDelete).not.toHaveBeenCalled();
+    expect(handlers.handleUploadButton).not.toHaveBeenCalled();
+    expect(handlers.handleCreateFolder).not.toHaveBeenCalled();
+    expect(enterLocationSpy).not.toHaveBeenCalled();
+
+    press({ key: "f", ctrlKey: true });
+    expect(document.activeElement?.id).toBe("conn-saved-filter");
+  });
+
+  it("the same browse keys act once the session is visible", async () => {
+    const { state } = await import("../state.ts");
+    state.platformName = "windows";
+    state.connected = true;
+    state.browserVisible = true;
+    const handlers = browseHandlers();
+    await wire(handlers);
+
+    press({ key: "F5" });
+    press({ key: "n", ctrlKey: true });
+    expect(handlers.handleRefresh).toHaveBeenCalledTimes(1);
+    expect(handlers.handleCreateFolder).toHaveBeenCalledTimes(1);
   });
 });

@@ -12,7 +12,12 @@ import {
   isConnectionAccessLocked,
   type ConnectionSnapshot,
 } from "./connection.ts";
-import { state } from "./state.ts";
+import {
+  isBrowserActive,
+  isTabLocationBlocked,
+  isTabTransitionActive,
+  state,
+} from "./state.ts";
 import { SECURITY_LOCKED_EVENT } from "./security.ts";
 import { protocolLabels, sessionProtocol } from "./protocol-labels.ts";
 import {
@@ -127,7 +132,7 @@ function handleNativeDropEvent(payload: {
   const accepted =
     !escapedNativeDrop &&
     paths.length > 0 &&
-    state.connected &&
+    isBrowserActive() &&
     !isConnectionAccessLocked() &&
     Boolean(state.currentBucket) &&
     !document.body.classList.contains("modal-open");
@@ -258,6 +263,14 @@ function enqueueTargetFromSnapshot(
 }
 
 function captureUploadSnapshot(): ConnectionSnapshot | null {
+  if (isTabTransitionActive()) {
+    setStatus("Wait for the tab to finish opening.", 5000);
+    return null;
+  }
+  if (isTabLocationBlocked()) {
+    setStatus("Retry this tab's location before uploading.", 5000);
+    return null;
+  }
   try {
     return captureConnectionSnapshot();
   } catch {

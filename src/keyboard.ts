@@ -1,4 +1,4 @@
-import { state } from "./state.ts";
+import { isBrowserActive, state } from "./state.ts";
 import { selectionCount } from "./app-selection.ts";
 import { isEditableElement } from "./utils.ts";
 import { hideContextMenu, isContextMenuOpen } from "./context-menu.ts";
@@ -39,6 +39,25 @@ export interface KeyboardHandlers {
   handleCreateFolder: () => Promise<void>;
 }
 
+export interface TabCommandHandlers {
+  newTab: () => void;
+  closeTab: () => void;
+  nextTab: () => void;
+  previousTab: () => void;
+}
+
+let tabCommandHandlers: TabCommandHandlers | null = null;
+
+/** Registered by the tab controller; tab shortcuts and palette entries route here. */
+export function setTabCommandHandlers(handlers: TabCommandHandlers): void {
+  tabCommandHandlers = handlers;
+}
+
+/** Run one tab command. A no-op until the tab controller registers its handlers. */
+export function runTabCommand(command: keyof TabCommandHandlers): void {
+  tabCommandHandlers?.[command]();
+}
+
 /** Show the shortcut list, labelled for the current platform. */
 export function openKeyboardShortcuts(): Promise<void> {
   return showContentDialog(
@@ -53,7 +72,7 @@ function buildShortcutList(platformName: string): HTMLElement {
   const isMac = platformName === "macos";
   const root = document.createElement("div");
   root.className = "shortcut-list";
-  for (const group of shortcutGroups()) {
+  for (const group of shortcutGroups(platformName)) {
     const section = document.createElement("div");
     section.className = "shortcut-group";
     const heading = document.createElement("h3");
@@ -124,9 +143,45 @@ function isSetupWizardVisible(): boolean {
   return !!overlay && !overlay.hasAttribute("hidden");
 }
 
+/** Map a chord to a tab command: Accel+T, Accel+W, Ctrl+Tab and Ctrl+Shift+Tab. */
+function tabCommandForChord(
+  e: KeyboardEvent,
+  key: string,
+): keyof TabCommandHandlers | null {
+  if (e.key === "Tab" && e.ctrlKey && !e.metaKey && !e.altKey) {
+    return e.shiftKey ? "previousTab" : "nextTab";
+  }
+  if (!hasAccelModifier(e) || e.altKey || e.shiftKey) return null;
+  // On macOS the native app menu owns Cmd+T and Cmd+W and emits
+  // menu-tab-command. Handling them here too would run each command twice.
+  if (state.platformName === "macos") return null;
+  if (key === "t") return "newTab";
+  if (key === "w") return "closeTab";
+  return null;
+}
+
 function isLockViewVisible(): boolean {
   const view = document.getElementById("lock-view");
   return !!view && !view.hasAttribute("hidden");
+}
+
+/** A modal layer, the support prompt, the setup wizard or the lock view owns the keyboard. */
+function modalLayerOpen(): boolean {
+  return (
+    isModalLayerActive() ||
+    isSupportOverlayVisible() ||
+    isSetupWizardVisible() ||
+    isLockViewVisible()
+  );
+}
+
+/**
+ * True when the key handler would return before reaching the tab chords: a
+ * context menu, the command palette, a modal layer, the setup wizard or the
+ * lock view. The native menu's tab commands (macOS) use the same gate.
+ */
+export function tabCommandsBlocked(): boolean {
+  return isContextMenuOpen() || isPaletteOpen() || modalLayerOpen();
 }
 
 export function wireKeyboardShortcuts(handlers: KeyboardHandlers): () => void {
@@ -235,11 +290,7 @@ export function wireKeyboardShortcuts(handlers: KeyboardHandlers): () => void {
     if (isContextMenuOpen()) return;
 
     const inInput = isEditableElement(document.activeElement);
-    const modalOpen =
-      isModalLayerActive() ||
-      isSupportOverlayVisible() ||
-      isSetupWizardVisible() ||
-      isLockViewVisible();
+    const modalOpen = modalLayerOpen();
     const accel = hasAccelModifier(e);
     const key = e.key.toLowerCase();
 
@@ -257,7 +308,7 @@ export function wireKeyboardShortcuts(handlers: KeyboardHandlers): () => void {
     const macDeleteChord =
       state.platformName === "macos" && e.key === "Backspace" && e.metaKey;
     if ((e.key === "Delete" || macDeleteChord) && selectionCount() > 0) {
-      if (inInput || modalOpen) return;
+      if (inInput || modalOpen || !isBrowserActive()) return;
       e.preventDefault();
       // Deleting from a listing that is still loading would act on a stale
       // selection, so the key is consumed but does nothing.
@@ -270,14 +321,24 @@ export function wireKeyboardShortcuts(handlers: KeyboardHandlers): () => void {
 
     if (e.key === "F5" || (accel && key === "r")) {
       e.preventDefault();
-      if (modalOpen || !state.connected) return;
+      if (modalOpen || !isBrowserActive()) return;
       void handlers.handleRefresh();
       return;
     }
 
     if (modalOpen) return;
 
-    if (!inInput && state.connected) {
+    // Tab chords work from the connect screen (a new tab opens there), so they
+    // are not gated on a live session. The modal layers and the lock view
+    // (shown while locked) returned above.
+    const tabCommand = tabCommandForChord(e, key);
+    if (tabCommand) {
+      e.preventDefault();
+      runTabCommand(tabCommand);
+      return;
+    }
+
+    if (!inInput && isBrowserActive()) {
       if (e.key === "F2" && selectionCount() === 1) {
         e.preventDefault();
         void handlers.handleRename();
@@ -305,7 +366,7 @@ export function wireKeyboardShortcuts(handlers: KeyboardHandlers): () => void {
     // Ctrl+L / Cmd+L opens the location editor (Ctrl also works on macOS, where
     // the browser convention is Cmd+L; both are accepted).
     if (key === "l" && (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
-      if (!state.connected) return;
+      if (!isBrowserActive()) return;
       e.preventDefault();
       enterLocationEditMode();
       return;
@@ -334,12 +395,12 @@ export function wireKeyboardShortcuts(handlers: KeyboardHandlers): () => void {
         return;
       }
 
-      if (key === "a" && !inInput && state.connected) {
+      if (key === "a" && !inInput && isBrowserActive()) {
         e.preventDefault();
         handleSelectAll(true);
       }
 
-      if (key === "u" && !inInput && state.connected) {
+      if (key === "u" && !inInput && isBrowserActive()) {
         e.preventDefault();
         if (e.shiftKey) {
           void handlers.handleUploadFolderButton();
@@ -348,12 +409,12 @@ export function wireKeyboardShortcuts(handlers: KeyboardHandlers): () => void {
         }
       }
 
-      if (key === "n" && !inInput && state.connected) {
+      if (key === "n" && !inInput && isBrowserActive()) {
         e.preventDefault();
         void handlers.handleCreateFolder();
       }
 
-      if (key === "i" && e.shiftKey && !inInput && state.connected) {
+      if (key === "i" && e.shiftKey && !inInput && isBrowserActive()) {
         e.preventDefault();
         toggleInspector();
         return;
@@ -361,7 +422,9 @@ export function wireKeyboardShortcuts(handlers: KeyboardHandlers): () => void {
 
       if (key === "f") {
         e.preventDefault();
-        const targetId = state.connected ? "filter-input" : "conn-saved-filter";
+        const targetId = isBrowserActive()
+          ? "filter-input"
+          : "conn-saved-filter";
         const filterEl = document.getElementById(
           targetId,
         ) as HTMLInputElement | null;

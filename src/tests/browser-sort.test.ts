@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   compareListingNames,
   parseSortPreference,
+  readSavedSortPreference,
   serializeSortPreference,
 } from "../browser.ts";
 
@@ -41,5 +42,19 @@ describe("persisted sort preference", () => {
     expect(parseSortPreference('{"column":"owner","asc":true}')).toBeNull();
     expect(parseSortPreference('{"column":"name","asc":"yes"}')).toBeNull();
     expect(parseSortPreference("[]")).toBeNull();
+  });
+
+  it("reads the saved preference fresh from storage, or null when none is saved or it is unreadable", () => {
+    const key = "s3-sidekick.browse-sort";
+    window.localStorage.removeItem(key);
+    expect(readSavedSortPreference()).toBeNull();
+    window.localStorage.setItem(
+      key,
+      serializeSortPreference({ column: "size", asc: false }),
+    );
+    expect(readSavedSortPreference()).toEqual({ column: "size", asc: false });
+    window.localStorage.setItem(key, "not json");
+    expect(readSavedSortPreference()).toBeNull();
+    window.localStorage.removeItem(key);
   });
 });

@@ -28,6 +28,7 @@ const refreshObjectsMock = vi.fn(
 );
 
 vi.mock("../connection.ts", () => ({
+  cancelObjectListing: vi.fn(),
   refreshObjects: refreshObjectsMock,
   MAX_ACCUMULATED_LISTING_ITEMS: 5000,
 }));
@@ -1094,5 +1095,49 @@ describe("browser core rendering and selection", () => {
         .querySelector("#sidebar-toggle .lucide-icon")
         ?.getAttribute("data-icon"),
     ).toBe("database");
+  });
+});
+
+describe("failed restore presentation", () => {
+  beforeEach(async () => {
+    vi.resetModules();
+    renderFixture();
+    const { state } = await import("../state.ts");
+    state.connected = true;
+    state.browserVisible = true;
+    state.protocol = "s3";
+    state.connectionId = "conn-1";
+    state.connectionIdentity = "ident-1";
+    state.currentBucket = "bucket-a";
+    state.currentPrefix = "left/";
+  });
+
+  it("ends the skeleton and busy state before showing Retry", async () => {
+    const browser = await import("../browser.ts");
+    const panel = document.getElementById("object-panel") as HTMLElement;
+
+    browser.prepareTabListingRestore();
+    expect(panel.getAttribute("aria-busy")).toBe("true");
+    expect(
+      document.querySelectorAll("#object-tbody .object-row--skeleton").length,
+    ).toBeGreaterThan(0);
+
+    browser.renderObjectTable();
+    browser.reportNavFailure("Failed to open this tab's location.", () => {});
+
+    expect(panel.getAttribute("aria-busy")).toBe("false");
+    expect(
+      document.querySelectorAll("#object-tbody .object-row--skeleton").length,
+    ).toBe(0);
+    expect(
+      document.querySelector("#object-tbody [data-nav-error]"),
+    ).not.toBeNull();
+    expect(
+      document.querySelector("#object-tbody [data-table-placeholder]"),
+    ).toBeNull();
+    expect(
+      document.querySelector("#object-tbody [data-nav-error] button")
+        ?.textContent,
+    ).toBe("Retry");
   });
 });

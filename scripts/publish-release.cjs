@@ -26,6 +26,44 @@ const IS_PRERELEASE = /-beta\.\d+$/.test(VERSION);
 const REPO_OWNER = process.env.GH_REPO_OWNER || "BurntToasters";
 const REPO_NAME = process.env.GH_REPO_NAME || "S3-Sidekick";
 
+function shouldSyncBetaManifestsAfterPublish(version = VERSION) {
+  return /-beta\.\d+$/.test(String(version || ""));
+}
+
+function betaSyncFailureMessage(error, tag = TAG) {
+  const detail = error instanceof Error ? error.message : String(error);
+  return (
+    `Published ${tag} and verified its assets, but syncing the beta manifests to the latest stable release failed: ${detail}. ` +
+    "The release is already published. Recover with exactly: npm run release:sync-beta-manifests"
+  );
+}
+
+async function loadBetaManifestSync() {
+  const { syncBetaManifestsAfterPublish } = await import("./gpg-sign.js");
+  if (typeof syncBetaManifestsAfterPublish !== "function") {
+    throw new Error(
+      "scripts/gpg-sign.js does not export syncBetaManifestsAfterPublish.",
+    );
+  }
+  return syncBetaManifestsAfterPublish;
+}
+
+async function runPostPublishBetaSync(
+  sync,
+  {
+    isPrerelease = shouldSyncBetaManifestsAfterPublish(VERSION),
+    tag = TAG,
+  } = {},
+) {
+  if (!isPrerelease) return false;
+  try {
+    await sync();
+    return true;
+  } catch (error) {
+    throw new Error(betaSyncFailureMessage(error, tag));
+  }
+}
+
 function currentCommit() {
   return execFileSync("git", ["rev-parse", "HEAD"], {
     cwd: ROOT,
@@ -226,6 +264,13 @@ async function main() {
     assertPublishedResponse(published, { commit });
     assertLiveAssetsMatchReceipt(listReleaseAssets(draft.id), receipt);
     console.log(`Published ${TAG}: ${published.html_url || TAG}`);
+    // Beta clients read /releases/latest/download, so the beta feed copy is
+    // the last publication step. Stable publishes never call it. A failure
+    // here must say the release is already public and name the recovery route.
+    await runPostPublishBetaSync(async () => {
+      const syncBetaManifests = await loadBetaManifestSync();
+      await syncBetaManifests();
+    });
   } finally {
     fs.rmSync(receiptPath, { force: true });
   }
@@ -245,10 +290,14 @@ module.exports = {
   assertPublishedResponse,
   assertReceiptMatchesRelease,
   assertReleaseAuthority,
+  betaSyncFailureMessage,
   currentCommit,
   findDraft,
   listReleaseAssets,
+  loadBetaManifestSync,
   main,
   readVerificationReceipt,
+  runPostPublishBetaSync,
+  shouldSyncBetaManifestsAfterPublish,
   verifyDraft,
 };

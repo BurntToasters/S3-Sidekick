@@ -1,6 +1,6 @@
 import { invoke, type InvokeCall, type S3InvokeCall } from "./ipc.ts";
 import { clearAllSelection } from "./app-selection.ts";
-import { state } from "./state.ts";
+import { isTabLocationBlocked, isTabTransitionActive, state } from "./state.ts";
 import { showToast } from "./toast.ts";
 import type { BucketInfo, ObjectInfo } from "./state.ts";
 import {
@@ -82,6 +82,15 @@ function invalidateListingOwnership(): void {
   const trailing = trailingListingRefresh;
   trailingListingRefresh = null;
   trailing?.settle(false);
+}
+
+/**
+ * Cancel the object listing that is in flight or queued, so it resolves false
+ * and writes no location or objects. Used when the view leaves the object
+ * listing, such as a switch to the bucket list.
+ */
+export function cancelObjectListing(): void {
+  invalidateListingOwnership();
 }
 
 function parseCreateOnlyCapabilities(value: unknown): CreateOnlyCapabilities {
@@ -219,6 +228,8 @@ export interface ConnectionSnapshot {
 export function captureConnectionSnapshot(): ConnectionSnapshot {
   if (
     !state.connected ||
+    isTabTransitionActive() ||
+    isTabLocationBlocked() ||
     !state.connectionId ||
     !state.connectionIdentity ||
     !state.currentBucket
@@ -242,6 +253,8 @@ export function connectionIdentityChanged(
 ): boolean {
   return (
     !state.connected ||
+    isTabTransitionActive() ||
+    isTabLocationBlocked() ||
     state.connectionId !== snap.connectionId ||
     state.connectionIdentity !== snap.connectionIdentity ||
     state.endpoint !== snap.endpoint ||

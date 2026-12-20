@@ -1,0 +1,138 @@
+/* Workspace tab strip: one row under the header, above both screens. It is a
+   flex sibling of .app-main, so the screens fill the rest of the window. */
+
+.tab-strip {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-shrink: 0;
+  min-width: 0;
+  height: 32px;
+  padding: 0 var(--space-3);
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border);
+}
+
+.tab-strip[hidden] {
+  display: none;
+}
+
+/* The list scrolls sideways and never wraps; #tab-new stays pinned at the end. */
+.tab-strip__list {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: var(--space-0-5);
+  min-width: 0;
+  height: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  flex-wrap: nowrap;
+  scrollbar-width: thin;
+}
+
+#tab-new {
+  flex-shrink: 0;
+}
+
+.tab-strip__tab {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  max-width: 200px;
+  height: 26px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+  transition:
+    background-color var(--duration-fast) var(--ease-standard),
+    opacity var(--duration-fast) var(--ease-standard);
+}
+
+.tab-strip__tab:hover {
+  background: var(--bg-hover);
+}
+
+.tab-strip__tab[data-active="true"] {
+  background: var(--bg-active);
+  border-color: var(--border);
+  color: var(--text-primary);
+}
+
+/* An offline tab keeps its place but reads as not connected. */
+.tab-strip__tab[data-live="false"] {
+  opacity: 0.55;
+}
+
+.tab-strip__select {
+  min-width: 0;
+  flex: 0 1 auto;
+  padding: 0 var(--space-1) 0 var(--space-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: inherit;
+  font-size: var(--text-sm);
+  color: inherit;
+  background: none;
+  border: 0;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+
+.tab-strip__close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+  margin-right: var(--space-1);
+  padding: 0;
+  color: var(--text-muted);
+  background: none;
+  border: 0;
+  border-radius: var(--radius-xs);
+  cursor: pointer;
+  opacity: 0;
+}
+
+/* The close button shows on hover and focus, and always on the active tab. */
+.tab-strip__tab:hover .tab-strip__close,
+.tab-strip__tab[data-active="true"] .tab-strip__close,
+.tab-strip__close:focus-visible {
+  opacity: 1;
+}
+
+.tab-strip__close:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.tab-strip__close .lucide-icon {
+  width: var(--icon-xs);
+  height: var(--icon-xs);
+}
+
+.tab-strip__select:focus-visible,
+.tab-strip__close:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset);
+}
+
+@media (max-width: 700px) {
+  .tab-strip {
+    gap: var(--space-1);
+    padding: 0 var(--space-2);
+  }
+
+  .tab-strip__tab {
+    max-width: 160px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tab-strip__tab {
+    transition: none;
+  }
+}
