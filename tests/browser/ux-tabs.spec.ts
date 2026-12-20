@@ -104,6 +104,14 @@
  *     "a new tab keeps its typed SFTP form across a switch, without the password"; the store keeps only the
  *     non-secret fields (src/tests/tabs.test.ts, "setTabDraft").
  *
+ * Gate, form, sort, and shortcut audit (E2E for the 0.13.1 beta 1 fixes):
+ *
+ * 37. A native menu newTab or closeTab runs while a dialog or the lock view is up.
+ * 38. Closing a live background tab rewrites the active tab's typed endpoint, key, secret, or name.
+ * 39. Disconnecting the live active tab leaves its secret in the connect form, or drops its identity.
+ * 40. A first connect in a new tab ignores the saved sort preference and shows name ascending.
+ * 41. The keyboard shortcut dialog omits "Close window" on macOS, or lists it on other platforms.
+ *
  * Extra checks not in the inventory: tab labels and aria-selected stay correct after switching; the strip's
  * DOM contract (no `#conn-switcher-add`).
  */
@@ -2115,6 +2123,247 @@ test.describe("workspace tabs", () => {
       testInfo,
       ARTIFACT_SUITE,
       "cross-server-view-restore",
+      await readMockCallLog(page),
+    );
+  });
+
+  // Failure mode 37: the native menu's tab commands skip the gate that the
+  // keyboard chords use. Each blocked command is followed by an allowed one, so
+  // the exact count proves the blocked commands changed nothing.
+  test("menu tab commands do nothing while a dialog is open, and the next allowed newTab adds exactly one tab", async ({
+    page,
+  }, testInfo) => {
+    await openMockListing(page, { bookmarks: [PRODUCTION] });
+    await openNewTab(page);
+    await connectMockListing(page, ENDPOINT);
+    await expect(tabs(page)).toHaveCount(2);
+    const disconnects = await callCount(page, "disconnect");
+
+    await page.keyboard.press("Control+/");
+    await expect(page.locator("#dialog-overlay")).toHaveClass(/active/);
+    await emitMenuTabCommand(page, "newTab");
+    await emitMenuTabCommand(page, "closeTab");
+    await expect(page.locator("#dialog-overlay")).toHaveClass(/active/);
+    await expect(tabs(page)).toHaveCount(2);
+    await expect(tabs(page).nth(1)).toHaveAttribute("data-live", "true");
+    expect(await callCount(page, "disconnect")).toBe(disconnects);
+
+    await page.keyboard.press("Escape");
+    await expect(page.locator("#dialog-overlay")).not.toHaveClass(/active/);
+    await emitMenuTabCommand(page, "newTab");
+    await expect(tabs(page)).toHaveCount(3);
+    await expect(tabSelect(page, 2)).toHaveAttribute("aria-selected", "true");
+    expect(await callCount(page, "disconnect")).toBe(disconnects);
+    await saveArtifact(
+      page,
+      testInfo,
+      ARTIFACT_SUITE,
+      "menu-tab-commands-blocked-by-dialog",
+      await readMockCallLog(page),
+    );
+  });
+
+  // Failure mode 37 again, for the lock view. Tabs are still counted while the
+  // strip is hidden, so the exact count after unlock is the check.
+  test("menu tab commands do nothing while the lock view shows, and tabs are unchanged after unlock", async ({
+    page,
+  }, testInfo) => {
+    await openMockListing(page, {
+      bookmarks: [PRODUCTION],
+      security: { encryption_enabled: true, unlocked: true },
+      unlockPasswords: ["correct-password"],
+    });
+    await openNewTab(page);
+    await connectMockListing(page, ENDPOINT);
+    await expect(tabs(page)).toHaveCount(2);
+
+    await page.locator("#settings-btn").click();
+    await page.locator("#settings-tab-security").click();
+    await page.locator("#security-lock-btn").click();
+    await expect(page.locator("#tab-strip")).toBeHidden();
+    await page.locator("#settings-btn").click();
+    await page.locator("#settings-tab-security").click();
+    await page.locator("#security-unlock-btn").click();
+    await expect(page.locator("#lock-view")).toBeVisible();
+    // Locking closes the live session, so the baseline is taken after the lock.
+    const disconnects = await callCount(page, "disconnect");
+
+    await emitMenuTabCommand(page, "newTab");
+    await emitMenuTabCommand(page, "closeTab");
+    await expect(page.locator("#lock-view")).toBeVisible();
+    await expect(tabs(page)).toHaveCount(2);
+    expect(await callCount(page, "disconnect")).toBe(disconnects);
+
+    await page.locator("#lock-view-password").fill("correct-password");
+    await page.locator("#lock-view-unlock").click();
+    await expect(page.locator("#lock-view")).toBeHidden();
+    await expect(page.locator("#tab-strip")).toBeVisible();
+    // The settings overlay that opened the lock view stays open after unlock,
+    // and an open modal blocks tab commands. Close it before the allowed newTab.
+    await expect(page.locator("#settings-overlay")).toHaveClass(/active/);
+    await page.locator("#settings-close").click();
+    await expect(page.locator("#settings-overlay")).not.toHaveClass(/active/);
+    await emitMenuTabCommand(page, "newTab");
+    await expect(tabs(page)).toHaveCount(3);
+    await expect(tabSelect(page, 2)).toHaveAttribute("aria-selected", "true");
+    expect(await callCount(page, "disconnect")).toBe(disconnects);
+    await saveArtifact(
+      page,
+      testInfo,
+      ARTIFACT_SUITE,
+      "menu-tab-commands-blocked-by-lock",
+      await readMockCallLog(page),
+    );
+  });
+
+  // Failure mode 38: closing a background tab that owns the live session
+  // re-prefills the shared form with the closed tab's identity.
+  test("closing a live background tab keeps the active tab's typed endpoint, key, secret, and name", async ({
+    page,
+  }, testInfo) => {
+    await openMockListing(page, { bookmarks: [PRODUCTION] });
+    await openNewTab(page);
+    await page.locator("#conn-endpoint").fill(OTHER_ENDPOINT);
+    await page.locator("#conn-access-key").fill("draft-access-key");
+    await page.locator("#conn-secret-key").fill("draft-secret-key");
+    await page.locator("#conn-name").fill("Draft connection");
+    await expect(tabs(page).nth(0)).toHaveAttribute("data-live", "true");
+    const connects = await callCount(page, "connect");
+    const disconnects = await callCount(page, "disconnect");
+
+    await tabClose(page, 0).click();
+    await expect(tabs(page)).toHaveCount(1);
+    await expect(tabSelect(page, 0)).toHaveAttribute("aria-selected", "true");
+    await expect(page.locator("#connection-screen")).toBeVisible();
+    await expect(page.locator("#main-layout")).toBeHidden();
+    await expect
+      .poll(() => callCount(page, "disconnect"))
+      .toBe(disconnects + 1);
+    expect(await callCount(page, "connect")).toBe(connects);
+
+    await expect(page.locator("#conn-endpoint")).toHaveValue(OTHER_ENDPOINT);
+    await expect(page.locator("#conn-access-key")).toHaveValue(
+      "draft-access-key",
+    );
+    await expect(page.locator("#conn-secret-key")).toHaveValue(
+      "draft-secret-key",
+    );
+    await expect(page.locator("#conn-name")).toHaveValue("Draft connection");
+    await saveArtifact(
+      page,
+      testInfo,
+      ARTIFACT_SUITE,
+      "background-close-keeps-form",
+      await readMockCallLog(page),
+    );
+  });
+
+  // Failure mode 39: the counterpart. Disconnecting the live active tab must
+  // show that tab's identity, and the secret must not survive the disconnect.
+  test("disconnecting the live active tab shows its identity in the form, with the secret empty", async ({
+    page,
+  }, testInfo) => {
+    await openMockListing(page, { bookmarks: [PRODUCTION] });
+    await expect(tabs(page).nth(0)).toHaveAttribute("data-live", "true");
+    const disconnects = await callCount(page, "disconnect");
+
+    await page.locator("#conn-switcher-btn").click();
+    await page.locator("#conn-switcher-disconnect").click();
+    await expect(page.locator("#connection-screen")).toBeVisible();
+    await expect(page.locator("#main-layout")).toBeHidden();
+    await expect(tabs(page).nth(0)).toHaveAttribute("data-live", "false");
+    await expect(page.locator("#conn-endpoint")).toHaveValue(ENDPOINT);
+    await expect(page.locator("#conn-access-key")).toHaveValue(ACCESS_KEY);
+    await expect(page.locator("#conn-secret-key")).toHaveValue("");
+    expect(await callCount(page, "disconnect")).toBe(disconnects + 1);
+    await saveArtifact(
+      page,
+      testInfo,
+      ARTIFACT_SUITE,
+      "live-disconnect-prefills-identity",
+      await readMockCallLog(page),
+    );
+  });
+
+  // Failure mode 40: a tab with no saved view must read the saved sort
+  // preference. toggleSort writes that preference when the header is clicked.
+  test("a first connect in a new tab uses the saved size sort, not name ascending", async ({
+    page,
+  }, testInfo) => {
+    await openMockListing(page, { bookmarks: [PRODUCTION] });
+    await page.locator('th[data-sort="size"] .sort-trigger').click();
+    await expect(page.locator('th[data-sort="size"]')).toHaveAttribute(
+      "aria-sort",
+      "descending",
+    );
+
+    await page.locator("#conn-switcher-btn").click();
+    await page.locator("#conn-switcher-disconnect").click();
+    await expect(page.locator("#connection-screen")).toBeVisible();
+
+    await openNewTab(page);
+    await connectMockListing(page, ENDPOINT);
+    await expect(page.locator('th[data-sort="size"]')).toHaveAttribute(
+      "aria-sort",
+      "descending",
+    );
+    await expect(page.locator('th[data-sort="name"]')).toHaveAttribute(
+      "aria-sort",
+      "none",
+    );
+    await saveArtifact(
+      page,
+      testInfo,
+      ARTIFACT_SUITE,
+      "first-connect-uses-saved-sort",
+      await readMockCallLog(page),
+    );
+  });
+
+  // Failure mode 41: the shortcut list is platform-specific. Close window is
+  // ⇧⌘W on macOS and has no binding elsewhere, so it must not be listed there.
+  test("on macOS the keyboard shortcut dialog lists Close window as Command Shift W", async ({
+    page,
+  }, testInfo) => {
+    await openMockListing(page, { bookmarks: [PRODUCTION], platform: "macos" });
+    await page.keyboard.press("Meta+/");
+    await expect(page.locator("#dialog-overlay")).toHaveClass(/active/);
+    await expect(page.locator("#dialog-title")).toHaveText(
+      "Keyboard shortcuts",
+    );
+    const row = page.locator("#dialog-message .shortcut-row", {
+      hasText: "Close window",
+    });
+    await expect(row).toHaveCount(1);
+    await expect(row.locator(".shortcut-row__keys")).toHaveText("⌘⇧W");
+    await saveArtifact(
+      page,
+      testInfo,
+      ARTIFACT_SUITE,
+      "macos-close-window-row",
+      await readMockCallLog(page),
+    );
+  });
+
+  test("off macOS the keyboard shortcut dialog has no Close window row", async ({
+    page,
+  }, testInfo) => {
+    await openMockListing(page, { bookmarks: [PRODUCTION] });
+    await page.keyboard.press("Control+/");
+    await expect(page.locator("#dialog-overlay")).toHaveClass(/active/);
+    await expect(
+      page.locator("#dialog-message .shortcut-row", { hasText: "Close tab" }),
+    ).toHaveCount(1);
+    await expect(
+      page.locator("#dialog-message .shortcut-row", {
+        hasText: "Close window",
+      }),
+    ).toHaveCount(0);
+    await saveArtifact(
+      page,
+      testInfo,
+      ARTIFACT_SUITE,
+      "non-macos-no-close-window-row",
       await readMockCallLog(page),
     );
   });

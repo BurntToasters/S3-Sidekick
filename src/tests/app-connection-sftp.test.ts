@@ -102,6 +102,7 @@ vi.mock("../browser.ts", () => ({
   navigateToFolder: navigateToFolderMock,
   currentNavigationGeneration: vi.fn(() => 0),
   setListingSort: vi.fn(),
+  readSavedSortPreference: vi.fn(() => null),
   updateFilterClearButton: vi.fn(),
   renderObjectTable: vi.fn(),
   restoreNavHistory: vi.fn(),

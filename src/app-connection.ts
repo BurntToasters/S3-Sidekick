@@ -60,6 +60,8 @@ import {
   currentNavigationGeneration,
   prepareTabListingRestore,
   readLastBucket,
+  readSavedSortPreference,
+  type SortPreference,
   navigateToFolder,
   captureNavHistory,
   restoreNavHistory,
@@ -1988,10 +1990,12 @@ async function rememberAgreedSecretS3(
   const connectionId = state.connectionId;
   if (!connectionId) return;
   try {
+    // The live session's region: the connect form may have changed while the
+    // store offer was open, or a new tab may have replaced it.
     await saveConnection(
       connectionId,
       endpoint,
-      getConnectionInputs().region,
+      state.region,
       accessKey,
       secret,
       sessionToken,
@@ -2785,7 +2789,7 @@ async function restoreSftpLocation(
     const committed = await openFolder(remembered ? remembered.prefix : home);
     if (!committed) return false;
     if (view) {
-      applyRestoredTabListing(view);
+      applyRestoredTabListing(view, DEFAULT_LISTING_SORT);
     } else {
       clearNavHistory();
     }
@@ -2814,7 +2818,7 @@ async function restoreSftpLocation(
     setStatus(notice, 8000);
     logActivity(notice, "warning");
     if (view) {
-      applyRestoredTabListing(view);
+      applyRestoredTabListing(view, DEFAULT_LISTING_SORT);
     } else {
       clearNavHistory();
     }
@@ -2858,6 +2862,14 @@ async function restoreLastBucketCore(
   // A reconnect may follow another server. Its rows, selection, and history
   // must not stay visible while the new session restores its own location.
   clearStaleTabListing();
+  // An initial connect with no view shows the persisted sort preference, else
+  // name ascending. The sort is shown before the location commits, so the first
+  // render uses it. A saved view's own sort wins, and no later step in this
+  // restore applies the no-view sort: every restore call below is guarded by a view.
+  applyViewSort(
+    getActiveTab().view,
+    readSavedSortPreference() ?? DEFAULT_LISTING_SORT,
+  );
   if (state.protocol === "sftp") {
     return restoreSftpLocation(generation, connectionId);
   }
@@ -2888,7 +2900,7 @@ async function restoreLastBucketCore(
     // usable and must leave the fetched buckets available for selection.
     renderBucketList();
     if (view) {
-      applyRestoredTabListing(view);
+      applyRestoredTabListing(view, DEFAULT_LISTING_SORT);
     } else {
       clearNavHistory();
     }
@@ -2916,7 +2928,7 @@ async function restoreLastBucketCore(
     }
     if (!stillCurrent()) return false;
     if (view) {
-      applyRestoredTabListing(view);
+      applyRestoredTabListing(view, DEFAULT_LISTING_SORT);
     } else {
       clearNavHistory();
     }
@@ -3044,9 +3056,13 @@ async function openTabLocation(view: TabView | null): Promise<boolean> {
 
 /**
  * Apply a tab's sort and filters to state and to the controls that show them.
- * Navigation clears the object filter itself, so this runs after it.
+ * Navigation clears the object filter itself, so this runs after it. A saved
+ * view's sort wins; with no view, noViewSort applies.
  */
-function applyTabListing(view: TabView | null): void {
+function applyTabListing(
+  view: TabView | null,
+  noViewSort: SortPreference,
+): void {
   clearFilterInputDebounce();
   state.filterText = view?.filterText ?? "";
   state.bucketFilterText = view?.bucketFilterText ?? "";
@@ -3058,16 +3074,32 @@ function applyTabListing(view: TabView | null): void {
     "bucket-filter-input",
   ) as HTMLInputElement | null;
   if (bucketFilterInput) bucketFilterInput.value = state.bucketFilterText;
-  // A tab with no saved view shows the default name ascending sort.
-  setListingSort(view?.sortColumn ?? "name", view?.sortAsc ?? true);
+  applyViewSort(view, noViewSort);
   updateFilterClearButton();
   renderBucketList();
   if (state.currentBucket !== "") renderObjectTable();
 }
 
+/** The sort for a tab with no saved view: name ascending. */
+const DEFAULT_LISTING_SORT: SortPreference = { column: "name", asc: true };
+
+/**
+ * The sort a tab shows: its saved view's sort, else noViewSort. setListingSort
+ * does not write the preference back.
+ */
+function applyViewSort(view: TabView | null, noViewSort: SortPreference): void {
+  setListingSort(
+    view?.sortColumn ?? noViewSort.column,
+    view?.sortAsc ?? noViewSort.asc,
+  );
+}
+
 /** Re-apply the tab's filters, sort, and history after its location is committed. */
-function applyRestoredTabListing(view: TabView | null): void {
-  applyTabListing(view);
+function applyRestoredTabListing(
+  view: TabView | null,
+  noViewSort: SortPreference,
+): void {
+  applyTabListing(view, noViewSort);
   if (view) {
     restoreNavHistory({ entries: view.history, index: view.historyIndex });
   } else {
@@ -3130,7 +3162,9 @@ export async function restoreActiveTabLocation(): Promise<void> {
       // This restore must not settle the tab at someone else's destination.
       return;
     }
-    applyRestoredTabListing(view);
+    // A tab joining the live session with no view shows name ascending, not the
+    // saved preference.
+    applyRestoredTabListing(view, DEFAULT_LISTING_SORT);
     markActiveTabRestored();
     setConnectionUI(state.connected);
   } catch (err) {
@@ -3700,6 +3734,14 @@ export async function handleDisconnect(
   // Snapshot the location under the saved connection's name+endpoint before
   // the teardown clears state, so switching back restores it.
   rememberActiveConnectionLocation();
+  // Decide before the teardown whether the active tab owns the live session.
+  // A background tab's connect form is the user's work and stays untouched.
+  // Ownership, not browse readiness: a live tab that is transitioning or blocked
+  // still gets its own identity back.
+  const teardownShowsBrowser = tabIsLive(
+    getActiveTab(),
+    liveConnectionIdentity(),
+  );
   let disconnected: boolean;
   try {
     disconnected = await disconnect();
@@ -3743,12 +3785,16 @@ export async function handleDisconnect(
   setSidebarOpen(false);
   setConnectionUI(false);
   setConnectButtonBusy(false);
-  dom.connectBtn.focus();
+  if (teardownShowsBrowser) dom.connectBtn.focus();
   showEmptyState();
   // The shared form must not keep another tab's secret material behind the
   // connect screen. Show the identity of the tab that just went offline; its
   // secret is never retained.
-  if (!isSavedConnectionsLocked() && !isConnectionAccessLocked()) {
+  if (
+    teardownShowsBrowser &&
+    !isSavedConnectionsLocked() &&
+    !isConnectionAccessLocked()
+  ) {
     const active = getActiveTab();
     if (active.identity !== null) {
       prefillConnectionForm(active.identity);

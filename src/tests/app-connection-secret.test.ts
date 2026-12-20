@@ -61,6 +61,7 @@ vi.mock("../browser.ts", () => ({
   captureNavHistory: vi.fn(() => ({ entries: [], index: -1 })),
   restoreNavHistory: vi.fn(),
   setListingSort: vi.fn(),
+  readSavedSortPreference: vi.fn(() => null),
   renderObjectTable: vi.fn(),
   updateFilterClearButton: vi.fn(),
 }));
@@ -103,6 +104,8 @@ vi.mock("../transfers.ts", () => ({
 
 const ENDPOINT = "https://alpha.example.com";
 const ACCESS_KEY = "AKIA-SECRET-TEST";
+const BETA_ENDPOINT = "https://beta.example.com";
+const BETA_ACCESS_KEY = "AKIA-BETA-TEST";
 const SECRET_A = "wJalrXUtnFEMI-SECRET-A-DO-NOT-STORE";
 const SECRET_B = "wJalrXUtnFEMI-SECRET-B-DO-NOT-STORE";
 const SFTP_ENDPOINT = "sftp://files.example.test:22";
@@ -155,6 +158,7 @@ async function publishS3Session(): Promise<string> {
   state.protocol = "s3";
   state.endpoint = ENDPOINT;
   state.connectionId = "s3-session-1";
+  state.region = "us-east-1";
   return "us-east-1";
 }
 
@@ -541,6 +545,178 @@ describe("form reuse of the live session checks the typed secret", () => {
     expect(
       (document.getElementById("conn-secret-key") as HTMLInputElement).value,
     ).toBe("");
+  });
+
+  describe("teardown of a tab that is not showing the live session", () => {
+    it("leaves the active tab's typed form, name, and focus alone when a background tab's session is torn down", async () => {
+      const app = await import("../app-connection.ts");
+      const tabs = await import("../tabs.ts");
+      fillS3Form(SECRET_A);
+      (document.getElementById("conn-name") as HTMLInputElement).value =
+        "Alpha";
+      await app.handleConnect();
+      tabs.createTab();
+      app.refreshConnectionSurface();
+      const endpoint = document.getElementById(
+        "conn-endpoint",
+      ) as HTMLInputElement;
+      const accessKey = document.getElementById(
+        "conn-access-key",
+      ) as HTMLInputElement;
+      const secret = document.getElementById(
+        "conn-secret-key",
+      ) as HTMLInputElement;
+      const name = document.getElementById("conn-name") as HTMLInputElement;
+      endpoint.value = BETA_ENDPOINT;
+      accessKey.value = BETA_ACCESS_KEY;
+      secret.value = SECRET_B;
+      name.value = "Beta";
+      endpoint.focus();
+
+      await app.handleDisconnect();
+
+      expect(disconnectMock).toHaveBeenCalledTimes(1);
+      expect(app.liveConnectionIdentity()).toBeNull();
+      expect(endpoint.value).toBe(BETA_ENDPOINT);
+      expect(accessKey.value).toBe(BETA_ACCESS_KEY);
+      expect(secret.value).toBe(SECRET_B);
+      expect(name.value).toBe("Beta");
+      expect(document.activeElement).toBe(endpoint);
+    });
+
+    it("prefills the offline tab, restores its name, clears secrets, and focuses Connect when the live session was showing", async () => {
+      const app = await import("../app-connection.ts");
+      fillS3Form(SECRET_A);
+      (document.getElementById("conn-name") as HTMLInputElement).value =
+        "Alpha";
+      await app.handleConnect();
+      const secret = document.getElementById(
+        "conn-secret-key",
+      ) as HTMLInputElement;
+      const name = document.getElementById("conn-name") as HTMLInputElement;
+      const endpoint = document.getElementById(
+        "conn-endpoint",
+      ) as HTMLInputElement;
+
+      await app.handleDisconnect();
+
+      expect(endpoint.value).toBe(ENDPOINT);
+      expect(name.value).toBe("Alpha");
+      expect(secret.value).toBe("");
+      expect(document.activeElement).toBe(
+        document.getElementById("connect-btn"),
+      );
+    });
+
+    it.each(["location-blocked", "transitioning"] as const)(
+      "prefills the live tab's identity and focuses Connect when that tab is %s at disconnect",
+      async (condition) => {
+        const app = await import("../app-connection.ts");
+        const state = await import("../state.ts");
+        fillS3Form(SECRET_A);
+        (document.getElementById("conn-name") as HTMLInputElement).value =
+          "Alpha";
+        await app.handleConnect();
+        const endpoint = document.getElementById(
+          "conn-endpoint",
+        ) as HTMLInputElement;
+        endpoint.value = BETA_ENDPOINT;
+        if (condition === "location-blocked") {
+          state.setTabLocationBlocked(true);
+        } else {
+          state.beginTabTransition();
+        }
+
+        await app.handleDisconnect();
+
+        expect(disconnectMock).toHaveBeenCalledTimes(1);
+        expect(endpoint.value).toBe(ENDPOINT);
+        expect(
+          (document.getElementById("conn-access-key") as HTMLInputElement)
+            .value,
+        ).toBe(ACCESS_KEY);
+        expect(
+          (document.getElementById("conn-name") as HTMLInputElement).value,
+        ).toBe("Alpha");
+        expect(document.activeElement).toBe(
+          document.getElementById("connect-btn"),
+        );
+      },
+    );
+  });
+
+  describe("cross-server failure keeps the form", () => {
+    it("keeps the typed endpoint, key, secret, and name when a cross-server connect from a background tab fails", async () => {
+      const app = await import("../app-connection.ts");
+      const tabs = await import("../tabs.ts");
+      fillS3Form(SECRET_A);
+      (document.getElementById("conn-name") as HTMLInputElement).value =
+        "Alpha";
+      await app.handleConnect();
+      tabs.createTab();
+      app.refreshConnectionSurface();
+      connectMock.mockClear();
+      disconnectMock.mockClear();
+      connectMock.mockRejectedValueOnce(new Error("endpoint unreachable"));
+      const endpoint = document.getElementById(
+        "conn-endpoint",
+      ) as HTMLInputElement;
+      const accessKey = document.getElementById(
+        "conn-access-key",
+      ) as HTMLInputElement;
+      const secret = document.getElementById(
+        "conn-secret-key",
+      ) as HTMLInputElement;
+      const name = document.getElementById("conn-name") as HTMLInputElement;
+      endpoint.value = BETA_ENDPOINT;
+      accessKey.value = BETA_ACCESS_KEY;
+      secret.value = SECRET_B;
+      name.value = "Beta";
+
+      await app.handleConnect();
+
+      expect(disconnectMock).toHaveBeenCalledTimes(1);
+      expect(connectMock).toHaveBeenCalledTimes(1);
+      expect(endpoint.value).toBe(BETA_ENDPOINT);
+      expect(accessKey.value).toBe(BETA_ACCESS_KEY);
+      expect(secret.value).toBe(SECRET_B);
+      expect(name.value).toBe("Beta");
+    });
+  });
+
+  describe("the store offer after a prompted secret", () => {
+    it("saves the live session's region even when the connect form's region changed before the offer", async () => {
+      const app = await import("../app-connection.ts");
+      const { state } = await import("../state.ts");
+      connectMock.mockImplementationOnce(async () => {
+        await publishS3Session();
+        state.region = "eu-west-1";
+        return "eu-west-1";
+      });
+      showPromptMock.mockResolvedValueOnce(SECRET_B);
+      showConfirmMock.mockImplementationOnce(async () => {
+        (document.getElementById("conn-region") as HTMLInputElement).value =
+          "ap-south-1";
+        return true;
+      });
+
+      await app.switchToBookmark(
+        "alpha",
+        ENDPOINT,
+        "us-east-1",
+        ACCESS_KEY,
+        "",
+      );
+
+      expect(saveConnectionMock).toHaveBeenLastCalledWith(
+        "s3-session-1",
+        ENDPOINT,
+        "eu-west-1",
+        ACCESS_KEY,
+        SECRET_B,
+        "",
+      );
+    });
   });
 
   describe("saved-row clicks", () => {

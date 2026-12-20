@@ -72,7 +72,7 @@ function buildShortcutList(platformName: string): HTMLElement {
   const isMac = platformName === "macos";
   const root = document.createElement("div");
   root.className = "shortcut-list";
-  for (const group of shortcutGroups()) {
+  for (const group of shortcutGroups(platformName)) {
     const section = document.createElement("div");
     section.className = "shortcut-group";
     const heading = document.createElement("h3");

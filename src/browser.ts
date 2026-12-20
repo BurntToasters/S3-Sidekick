@@ -261,14 +261,19 @@ function writeSortPreference(): void {
   }
 }
 
-function restoreSortPreference(): void {
+/** The saved sort preference, read fresh from storage; null when none is saved or it is unreadable. */
+export function readSavedSortPreference(): SortPreference | null {
   let raw: string | null = null;
   try {
     raw = window.localStorage.getItem(SORT_PREFERENCE_KEY);
   } catch {
-    return;
+    return null;
   }
-  const preference = parseSortPreference(raw);
+  return parseSortPreference(raw);
+}
+
+function restoreSortPreference(): void {
+  const preference = readSavedSortPreference();
   if (!preference) return;
   state.sortColumn = preference.column;
   state.sortAsc = preference.asc;

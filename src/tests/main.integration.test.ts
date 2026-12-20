@@ -302,6 +302,7 @@ vi.mock("../browser.ts", () => ({
   updateFilterClearButton: mockUpdateFilterClearButton,
   prepareTabListingRestore: vi.fn(),
   setListingSort: vi.fn(),
+  readSavedSortPreference: vi.fn(() => null),
   setLastClickedEntry: vi.fn(),
   updateSelectionUI: mockUpdateSelectionUI,
   invalidateInspectorSelectionSync: vi.fn(),

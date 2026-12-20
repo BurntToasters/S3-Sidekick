@@ -248,7 +248,8 @@ describe("shortcut key chips and groups", () => {
   it("groups every shortcut once, under a heading, in a stable order", async () => {
     const catalog = await import("../shortcut-catalog.ts");
 
-    const groups = catalog.shortcutGroups();
+    // macOS has every shortcut, so it is the platform that lists them all.
+    const groups = catalog.shortcutGroups("macos");
     const grouped = groups.flatMap((group) => group.entries);
     expect(grouped.length).toBe(catalog.SHORTCUTS.length);
     expect(new Set(grouped.map((entry) => entry.action)).size).toBe(
@@ -300,8 +301,44 @@ describe("shortcut catalog", () => {
     expect(new Set(actions).size).toBe(actions.length);
     for (const entry of catalog.SHORTCUTS) {
       expect(entry.macos.length).toBeGreaterThan(0);
-      expect(entry.other.length).toBeGreaterThan(0);
     }
+    // An empty `other` list marks a macOS-only shortcut. Only the macOS
+    // Close Window item is one; a stray empty list elsewhere would fail here.
+    const macosOnly = catalog.SHORTCUTS.filter(
+      (entry) => entry.other.length === 0,
+    ).map((entry) => entry.action);
+    expect(macosOnly).toEqual(["Close window"]);
+  });
+
+  // Failure modes checked before implementation:
+  // - Close Window (⇧⌘W) is missing from the list the dialog shows on macOS.
+  // - Close Window shows on Windows or Linux, where no such menu item exists.
+  // - The macOS-only row renders with no keys on other platforms, because an
+  //   empty label list is not skipped.
+  it("lists Close window as Command-Shift-W on macOS only", async () => {
+    const catalog = await import("../shortcut-catalog.ts");
+
+    const entry = catalog.SHORTCUTS.find(
+      (candidate) => candidate.action === "Close window",
+    );
+    expect(entry?.group).toBe("App");
+    expect(entry?.macos).toEqual(["⌘⇧W"]);
+    expect(entry?.other).toEqual([]);
+
+    expect(catalog.shortcutListText("macos")).toContain("Close window: ⌘⇧W");
+    for (const platform of ["windows", "linux", ""]) {
+      expect(catalog.shortcutListText(platform)).not.toContain("Close window");
+    }
+
+    const listed = (platform: string) =>
+      catalog
+        .shortcutGroups(platform)
+        .flatMap((group) => group.entries)
+        .map((candidate) => candidate.action);
+    expect(listed("macos")).toContain("Close window");
+    expect(listed("windows")).not.toContain("Close window");
+    expect(listed("linux")).not.toContain("Close window");
+    expect(listed("windows")).toContain("Close tab");
   });
 });
 

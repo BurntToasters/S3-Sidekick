@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Bookmark } from "../bookmarks.ts";
+import type { SortPreference } from "../browser.ts";
 
 const connectMock = vi.fn(async () => "us-east-1");
 const disconnectMock = vi.fn(async () => true);
@@ -28,6 +29,7 @@ const requestCloseInspectorMock = vi.fn<() => Promise<boolean>>(
   async () => true,
 );
 const readLastBucketMock = vi.fn((): string | null => null);
+const readSavedSortPreferenceMock = vi.fn((): SortPreference | null => null);
 
 vi.mock("../connection.ts", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../connection.ts")>();
@@ -57,6 +59,7 @@ vi.mock("../browser.ts", () => ({
   captureNavHistory: vi.fn(() => ({ entries: [], index: -1 })),
   restoreNavHistory: vi.fn(),
   setListingSort: vi.fn(),
+  readSavedSortPreference: readSavedSortPreferenceMock,
   renderObjectTable: vi.fn(),
   updateFilterClearButton: vi.fn(),
 }));
@@ -150,6 +153,7 @@ describe("connection UX polish", () => {
     clearNavHistoryMock.mockReset();
     renderBookmarkBarMock.mockReset();
     renderBookmarkListMock.mockReset();
+    readSavedSortPreferenceMock.mockReset().mockReturnValue(null);
     logActivityMock.mockReset();
     setStatusMock.mockReset();
     clearFilterInputDebounceMock.mockReset();
@@ -1139,6 +1143,7 @@ describe("busy state, form reset, and saved-connection controls", () => {
       state.connected = true;
       state.connectionId = "conn-1";
       state.endpoint = "https://s3.example.test";
+      state.region = "us-east-1";
       return "us-east-1";
     });
   }
@@ -1993,13 +1998,42 @@ describe("workspace tab transition and connect ownership", () => {
     expect(isBrowserActive()).toBe(true);
   });
 
-  it("keeps the loaded sort when an initial connect has no tab view", async () => {
+  it("a tab that joins the live session with no view shows name ascending, even with a saved size preference", async () => {
+    const { app, tabs } = await connectAlpha();
+    const browser = await import("../browser.ts");
+    readSavedSortPreferenceMock.mockReturnValue({ column: "size", asc: false });
+    tabs.createTab();
+    app.refreshConnectionSurface();
+    (document.getElementById("conn-endpoint") as HTMLInputElement).value =
+      ENDPOINT;
+    (document.getElementById("conn-access-key") as HTMLInputElement).value =
+      ACCESS_KEY;
+    (document.getElementById("conn-secret-key") as HTMLInputElement).value =
+      SECRET;
+    vi.mocked(browser.setListingSort).mockClear();
+
+    await app.handleConnect();
+
+    await vi.waitFor(() =>
+      expect(vi.mocked(browser.setListingSort)).toHaveBeenLastCalledWith(
+        "name",
+        true,
+      ),
+    );
+    expect(vi.mocked(browser.setListingSort)).not.toHaveBeenCalledWith(
+      "size",
+      false,
+    );
+  });
+
+  it("applies the saved sort preference on an initial connect with no tab view", async () => {
     renderFixture();
     const app = await import("../app-connection.ts");
     const browser = await import("../browser.ts");
     const { state } = await import("../state.ts");
-    state.sortColumn = "size";
-    state.sortAsc = false;
+    readSavedSortPreferenceMock.mockReturnValue({ column: "size", asc: false });
+    // Another tab left the shared display on name ascending.
+    browser.setListingSort("name", true);
     readLastBucketMock.mockReturnValue("bucket-a");
     state.buckets = [{ name: "bucket-a", creation_date: "2024-01-01" }];
     selectBucketMock.mockImplementationOnce(async () => {
@@ -2016,9 +2050,39 @@ describe("workspace tab transition and connect ownership", () => {
 
     await app.handleConnect();
 
-    expect(state.sortColumn).toBe("size");
-    expect(state.sortAsc).toBe(false);
-    expect(vi.mocked(browser.setListingSort)).not.toHaveBeenCalledWith(
+    expect(vi.mocked(browser.setListingSort)).toHaveBeenLastCalledWith(
+      "size",
+      false,
+    );
+    expect(vi.mocked(browser.setListingSort)).not.toHaveBeenLastCalledWith(
+      "name",
+      true,
+    );
+  });
+
+  it("shows name ascending on an initial connect with no tab view when no sort preference is saved", async () => {
+    renderFixture();
+    const app = await import("../app-connection.ts");
+    const browser = await import("../browser.ts");
+    const { state } = await import("../state.ts");
+    readSavedSortPreferenceMock.mockReturnValue(null);
+    readLastBucketMock.mockReturnValue("bucket-a");
+    state.buckets = [{ name: "bucket-a", creation_date: "2024-01-01" }];
+    selectBucketMock.mockImplementationOnce(async () => {
+      state.currentBucket = "bucket-a";
+      state.currentPrefix = "";
+      return true;
+    });
+    (document.getElementById("conn-endpoint") as HTMLInputElement).value =
+      ENDPOINT;
+    (document.getElementById("conn-access-key") as HTMLInputElement).value =
+      ACCESS_KEY;
+    (document.getElementById("conn-secret-key") as HTMLInputElement).value =
+      SECRET;
+
+    await app.handleConnect();
+
+    expect(vi.mocked(browser.setListingSort)).toHaveBeenLastCalledWith(
       "name",
       true,
     );

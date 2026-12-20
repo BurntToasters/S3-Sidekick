@@ -313,6 +313,52 @@ describe("keyboard shortcuts dialog chord", () => {
     expect(chips).not.toContain("Ctrl");
   });
 
+  // Failure modes checked before implementation:
+  // - Windows or Linux show a "Close window" row with no keys, because the
+  //   dialog does not filter by platform.
+  // - macOS drops the Close window row, or its keys are not ⌘ ⇧ W.
+  it("lists Close window with ⌘⇧W on macOS and omits it on other platforms", async () => {
+    const { state } = await import("../state.ts");
+    const keyboard = await import("../keyboard.ts");
+    unwires.push(keyboard.wireKeyboardShortcuts(createHandlers()));
+
+    const closeWindowRow = (body: HTMLElement) =>
+      Array.from(body.querySelectorAll<HTMLElement>(".shortcut-row")).find(
+        (row) =>
+          row.querySelector(".shortcut-row__action")?.textContent ===
+          "Close window",
+      );
+
+    for (const platform of ["windows", "linux"]) {
+      mockShowContentDialog.mockClear();
+      state.platformName = platform;
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "/",
+          ctrlKey: true,
+          cancelable: true,
+        }),
+      );
+      expect(mockShowContentDialog).toHaveBeenCalledTimes(1);
+      const body = mockShowContentDialog.mock.calls[0][1];
+      expect(closeWindowRow(body), platform).toBeUndefined();
+    }
+
+    mockShowContentDialog.mockClear();
+    state.platformName = "macos";
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "/", metaKey: true }),
+    );
+    expect(mockShowContentDialog).toHaveBeenCalledTimes(1);
+    const macBody = mockShowContentDialog.mock.calls[0][1];
+    const row = closeWindowRow(macBody);
+    expect(row).toBeDefined();
+    const chips = Array.from(row?.querySelectorAll("kbd") ?? []).map(
+      (chip) => chip.textContent,
+    );
+    expect(chips).toEqual(["⌘", "⇧", "W"]);
+  });
+
   it("is ignored while an editable field has focus", async () => {
     const keyboard = await import("../keyboard.ts");
     unwires.push(keyboard.wireKeyboardShortcuts(createHandlers()));

@@ -102,6 +102,13 @@ function expectedBetaManifestNames() {
   return BETA_MANIFEST_TARGETS.map((target) => `latest-${target}.json`);
 }
 
+function expectedBetaChecksumNames() {
+  return expectedBetaManifestNames().map((name) => {
+    const target = name.slice("latest-".length, -".json".length);
+    return `SHA256SUMS-${target}.txt`;
+  });
+}
+
 function betaSyncAssetNames() {
   return BETA_MANIFEST_TARGETS.flatMap((target) => {
     const manifest = `latest-${target}.json`;
@@ -779,11 +786,15 @@ async function findBetaManifestSyncLock(releaseId) {
   );
 }
 
-async function assertOwnsBetaManifestSyncLock(release, acquired) {
+async function assertOwnsBetaManifestSyncLock(
+  release,
+  acquired,
+  find = findBetaManifestSyncLock,
+) {
   if (!acquired || typeof acquired.id !== "number") {
     throw new Error("Beta-manifest synchronization lock was not acquired.");
   }
-  const current = await findBetaManifestSyncLock(release.id);
+  const current = await find(release.id);
   if (!current || current.id !== acquired.id) {
     throw new Error(
       "Lost the beta-manifest synchronization lock before mutating live feeds.",
@@ -934,7 +945,48 @@ async function replaceReleaseAssetsTransactionally(
   }
 }
 
-async function withBetaManifestSyncLock(release, operation) {
+const betaManifestSyncLockIo = {
+  find: findBetaManifestSyncLock,
+  remove: (asset) => deleteReleaseAssetById(REPOSITORY, asset.id),
+  upload: uploadAsset,
+};
+
+// Cleanup runs after the sync has already succeeded or failed. Its lookup or
+// delete can fail on its own, so it throws a manual-cleanup error for the caller
+// to log or surface, and it deletes only the lock this run acquired.
+async function releaseBetaManifestSyncLock(
+  release,
+  acquired,
+  io = betaManifestSyncLockIo,
+) {
+  if (!acquired || typeof acquired.id !== "number") return;
+  const manualCleanup = (detail) =>
+    new Error(
+      `Could not clean up beta-manifest sync lock asset "${BETA_SYNC_LOCK_NAME}" on the latest stable release (${detail}). Confirm no release signer is still running, then manually delete that GitHub release asset before retrying.`,
+    );
+  let current;
+  try {
+    current = await io.find(release.id);
+  } catch (error) {
+    throw manualCleanup(
+      `lookup failed: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  if (current?.id !== acquired.id) return;
+  try {
+    await io.remove(acquired);
+  } catch (error) {
+    throw manualCleanup(
+      `delete failed: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+async function withBetaManifestSyncLock(
+  release,
+  operation,
+  io = betaManifestSyncLockIo,
+) {
   const temporaryDirectory = fs.mkdtempSync(
     path.join(os.tmpdir(), "s3-sidekick-beta-sync-lock-"),
   );
@@ -952,40 +1004,57 @@ async function withBetaManifestSyncLock(release, operation) {
 
   let acquired = null;
   try {
-    for (let attempt = 1; attempt <= BETA_SYNC_LOCK_RETRIES; attempt += 1) {
-      try {
-        acquired = await uploadAsset(release, lockPath);
-        break;
-      } catch (error) {
-        if (!isGitHubConflict(error)) throw error;
-        if (attempt === BETA_SYNC_LOCK_RETRIES) {
-          const lock = await findBetaManifestSyncLock(release.id);
-          const createdAt = lock?.created_at
-            ? ` (created ${lock.created_at})`
-            : "";
-          throw new Error(
-            `Timed out waiting for another release VM to finish beta-manifest synchronization${createdAt}. If no release signer is still running, manually delete the GitHub release asset named "${BETA_SYNC_LOCK_NAME}" from the latest stable release, then retry. Never remove the lock while another signer is active.`,
-          );
+    let outcome;
+    try {
+      for (let attempt = 1; attempt <= BETA_SYNC_LOCK_RETRIES; attempt += 1) {
+        try {
+          acquired = await io.upload(release, lockPath);
+          break;
+        } catch (error) {
+          if (!isGitHubConflict(error)) throw error;
+          if (attempt === BETA_SYNC_LOCK_RETRIES) {
+            // The timeout is the error to report; a failed lookup must not replace it.
+            let lock = null;
+            try {
+              lock = await io.find(release.id);
+            } catch {
+              lock = null;
+            }
+            const createdAt = lock?.created_at
+              ? ` (created ${lock.created_at})`
+              : "";
+            throw new Error(
+              `Timed out waiting for another release VM to finish beta-manifest synchronization${createdAt}. If no release signer is still running, manually delete the GitHub release asset named "${BETA_SYNC_LOCK_NAME}" from the latest stable release, then retry. Never remove the lock while another signer is active.`,
+            );
+          }
+          await sleep(2000);
         }
-        await sleep(2000);
       }
-    }
-    if (!acquired) {
-      throw new Error(
-        "Could not acquire the beta-manifest synchronization lock.",
+      if (!acquired) {
+        throw new Error(
+          "Could not acquire the beta-manifest synchronization lock.",
+        );
+      }
+      await assertOwnsBetaManifestSyncLock(release, acquired, io.find);
+      outcome = await operation({
+        assertStillHeld: () =>
+          assertOwnsBetaManifestSyncLock(release, acquired, io.find),
+      });
+    } catch (error) {
+      // The sync failure is the one to report. A cleanup failure is logged so it
+      // cannot replace it; the message names the lock for manual removal.
+      await releaseBetaManifestSyncLock(release, acquired, io).catch(
+        (cleanupError) => {
+          console.warn(
+            `  ! ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`,
+          );
+        },
       );
+      throw error;
     }
-    await assertOwnsBetaManifestSyncLock(release, acquired);
-    return await operation({
-      assertStillHeld: () => assertOwnsBetaManifestSyncLock(release, acquired),
-    });
+    await releaseBetaManifestSyncLock(release, acquired, io);
+    return outcome;
   } finally {
-    if (acquired && typeof acquired.id === "number") {
-      const current = await findBetaManifestSyncLock(release.id);
-      if (current?.id === acquired.id) {
-        await removeAssetBestEffort(acquired, "beta-manifest sync lock");
-      }
-    }
     fs.rmSync(temporaryDirectory, { recursive: true, force: true });
   }
 }
@@ -1031,7 +1100,32 @@ function assertLatestStableSyncTarget(latestStable, currentReleaseId) {
       `Latest stable resolves to the beta release ${TAG} itself; refusing to copy beta manifests onto their own release.`,
     );
   }
+  assertBetaAheadOfLatestStable(latestStable);
   return latestStable;
+}
+
+// Beta versions are synced only when they have higher semver precedence than
+// the latest stable. Stable tags are strict vX.Y.Z, so comparing the numeric
+// core is exact: 0.13.1-beta.1 sorts below 0.13.1 and must not overwrite it.
+function assertBetaAheadOfLatestStable(latestStable) {
+  const tag = String(latestStable.tag_name ?? "");
+  const stableVersion = tag.startsWith("v") ? semverPrecedenceKey(tag) : null;
+  if (!stableVersion || !STABLE_VERSION.test(stableVersion)) {
+    throw new Error(
+      `Latest stable tag ${JSON.stringify(tag)} is not a vX.Y.Z release tag; refusing the beta feed sync because version order cannot be verified.`,
+    );
+  }
+  const betaCore = VERSION.split("-")[0].split(".").map(Number);
+  const stableCore = stableVersion.split(".").map(Number);
+  let order = 0;
+  for (let index = 0; index < 3 && order === 0; index += 1) {
+    order = Math.sign(betaCore[index] - stableCore[index]);
+  }
+  if (order <= 0) {
+    throw new Error(
+      `Beta ${TAG} does not have higher semver precedence than latest stable ${tag}; refusing to sync beta manifests over a newer or equal stable feed.`,
+    );
+  }
 }
 
 async function syncBetaManifestsToLatestStable(
@@ -1264,6 +1358,25 @@ function assertBetaManifestBinding(manifest, name, assetNames) {
   return true;
 }
 
+// Shared by draft verification and the post-publish feed sync: every beta
+// checksum must carry only its own manifest, and every manifest must bind to
+// its platform/arch, tag, and version before its bytes can reach /latest.
+function assertBetaManifestSetBinding(manifestNames, directory, assetNames) {
+  verifyBetaManifestChecksums(manifestNames, directory);
+  for (const name of manifestNames) {
+    let manifest;
+    try {
+      manifest = JSON.parse(
+        fs.readFileSync(path.join(directory, name), "utf8"),
+      );
+    } catch {
+      throw new Error(`Beta manifest ${name} is not valid JSON.`);
+    }
+    assertBetaManifestBinding(manifest, name, assetNames);
+  }
+  return true;
+}
+
 function verifyBetaManifestAssets(assets, manifestNames, destination) {
   const byName = new Map();
   for (const asset of assets) {
@@ -1293,12 +1406,7 @@ function verifyBetaManifestAssets(assets, manifestNames, destination) {
       `Published beta release must contain exactly the expected beta manifest assets; found ${betaAssetNames.join(", ") || "none"}.`,
     );
   }
-  const expectedChecksums = expected
-    .map((name) => {
-      const target = name.slice("latest-".length, -".json".length);
-      return `SHA256SUMS-${target}.txt`;
-    })
-    .sort();
+  const expectedChecksums = expectedBetaChecksumNames().sort();
   const betaChecksumAssets = assets
     .map((asset) => asset?.name ?? "")
     .filter((name) =>
@@ -1339,19 +1447,11 @@ function verifyBetaManifestAssets(assets, manifestNames, destination) {
       process.env,
     );
   }
-  verifyBetaManifestChecksums(expectedBetaManifestNames(), destination);
-  const assetNames = new Set(byName.keys());
-  for (const name of expectedBetaManifestNames()) {
-    let manifest;
-    try {
-      manifest = JSON.parse(
-        fs.readFileSync(path.join(destination, name), "utf8"),
-      );
-    } catch {
-      throw new Error(`Beta manifest ${name} is not valid JSON.`);
-    }
-    assertBetaManifestBinding(manifest, name, assetNames);
-  }
+  assertBetaManifestSetBinding(
+    expectedBetaManifestNames(),
+    destination,
+    new Set(byName.keys()),
+  );
   return requiredNames.map((name) => path.join(destination, name));
 }
 
@@ -1470,6 +1570,7 @@ if (isDirectExecution(import.meta.url)) {
 export {
   artifactMatchesVersion,
   assertBetaManifestBinding,
+  assertBetaManifestSetBinding,
   assertBetaSyncFileSet,
   assertLatestStableSyncTarget,
   assertLinuxX64PackageSet,
@@ -1478,6 +1579,7 @@ export {
   betaSyncAssetNames,
   cleanArtifactName,
   collectArtifacts,
+  expectedBetaChecksumNames,
   expectedBetaManifestNames,
   generateChecksums,
   generateUpdaterManifests,
@@ -1487,10 +1589,12 @@ export {
   isTransactionalStagingAssetName,
   normalizeUpdaterSignature,
   releaseArtifactSearchDirs,
+  releaseBetaManifestSyncLock,
   resolveUpdaterTargets,
   syncBetaManifestsAfterPublish,
   targetKeysForArtifact,
   verifyBetaManifestAssets,
   verifyBetaManifestChecksums,
   verifyUpdaterSignature,
+  withBetaManifestSyncLock,
 };

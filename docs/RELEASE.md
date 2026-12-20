@@ -124,8 +124,11 @@ feed, the sync requires the exact five beta platform manifests, verifies every
 manifest, its `.asc`, its beta checksum, and the checksum `.asc`, requires each
 beta checksum to contain only its corresponding manifest, and binds every
 manifest to the beta tag and version. It then copies all four files per beta
-target together under the existing beta-sync lock and rollback. Stable publish
-never runs the beta sync, and a missing latest stable release is an error.
+target together under the existing beta-sync lock and rollback. The sync also
+refuses a beta version that does not have higher semver precedence than the
+latest stable `vX.Y.Z` tag, and an unparsable stable tag, before any live
+mutation. Stable publish never runs the beta sync, and a missing latest stable
+release is an error.
 
 Normal `SHA256SUMS-<os>-<arch>.txt` files remain the only checksum files that
 cover installers, updater payloads, and their `.sig` files. Beta checksums are
@@ -159,7 +162,10 @@ npm run release:verify:published
 ```
 
 `release:verify:draft` checks draft identity, required S3 package matrix,
-checksums, detached signatures, updater manifests, and updater signatures.
+checksums, detached signatures, updater manifests, and updater signatures. For
+beta drafts it also applies the same manifest-only beta checksum and
+platform/arch/tag/version binding checks the feed sync uses, so a mismatch fails
+before publish.
 `release:publish` refuses a stale or incomplete draft and requires the verified
 build session and local quality-gate proof.
 `release:verify:published` checks the tagged release matrix, that
