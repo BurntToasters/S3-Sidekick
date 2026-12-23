@@ -111,6 +111,9 @@
  * 39. Disconnecting the live active tab leaves its secret in the connect form, or drops its identity.
  * 40. A first connect in a new tab ignores the saved sort preference and shows name ascending.
  * 41. The keyboard shortcut dialog omits "Close window" on macOS, or lists it on other platforms.
+ * 42. "+" is pinned to the far edge of the window instead of following the last tab, or is pushed out of view when
+ *     the tabs overflow. Covered by "the tab strip does not overlap +, the brand, or the switcher at 820px and
+ *     700px" and "the strip caps at 12 tabs".
  *
  * Extra checks not in the inventory: tab labels and aria-selected stay correct after switching; the strip's
  * DOM contract (no `#conn-switcher-add`).
@@ -195,6 +198,20 @@ function tabClose(page: Page, index: number): Locator {
 
 function tabNew(page: Page): Locator {
   return page.locator("#tab-new");
+}
+
+/** Gap in px between the last tab's right edge and the + button's left edge. */
+async function trailingTabGap(page: Page): Promise<number> {
+  return page.evaluate(() => {
+    const last = Array.from(
+      document.querySelectorAll("#tab-list .tab-strip__tab"),
+    )
+      .map((el) => el.getBoundingClientRect())
+      .sort((a, b) => b.right - a.right)[0];
+    const add = document.getElementById("tab-new")?.getBoundingClientRect();
+    if (!last || !add) throw new Error("tab strip elements missing");
+    return add.left - last.right;
+  });
 }
 
 function breadcrumbs(page: Page): Locator {
@@ -1116,13 +1133,23 @@ test.describe("workspace tabs", () => {
     page,
   }, testInfo) => {
     await openMockListing(page, { bookmarks: [PRODUCTION] });
+    await expect(tabs(page)).toHaveCount(1);
+    const singleTabGap = await trailingTabGap(page);
+    expect(singleTabGap).toBeGreaterThanOrEqual(0);
+    expect(singleTabGap).toBeLessThanOrEqual(12);
     await openNewTab(page);
     await openNewTab(page);
     await expect(tabs(page)).toHaveCount(3);
+    const defaultGap = await trailingTabGap(page);
+    expect(defaultGap).toBeGreaterThanOrEqual(0);
+    expect(defaultGap).toBeLessThanOrEqual(12);
 
     for (const width of [820, 700]) {
       await page.setViewportSize({ width, height: 640 });
       await expect(tabNew(page)).toBeVisible();
+      const narrowGap = await trailingTabGap(page);
+      expect(narrowGap, `width ${width}`).toBeGreaterThanOrEqual(0);
+      expect(narrowGap, `width ${width}`).toBeLessThanOrEqual(12);
       const overlaps = await page.evaluate(() => {
         const named: Array<[string, DOMRect | null]> = [];
         document
@@ -1176,6 +1203,32 @@ test.describe("workspace tabs", () => {
     // Either the button is disabled or the extra click adds nothing.
     await tabNew(page).click({ force: true });
     await expect(tabs(page)).toHaveCount(12);
+
+    await page.setViewportSize({ width: 700, height: 640 });
+    const overflow = await page.evaluate(() => {
+      const list = document.getElementById("tab-list");
+      const strip = document.getElementById("tab-strip");
+      const add = document.getElementById("tab-new");
+      if (!list || !strip || !add) throw new Error("tab strip missing");
+      const listRect = list.getBoundingClientRect();
+      const stripRect = strip.getBoundingClientRect();
+      const addRect = add.getBoundingClientRect();
+      // 1px tolerance covers subpixel rounding from centering the button.
+      const rounding = 1;
+      return {
+        overflows: list.scrollWidth > list.clientWidth,
+        listRight: listRect.right,
+        addLeft: addRect.left,
+        addInsideStrip:
+          addRect.left >= stripRect.left - rounding &&
+          addRect.right <= stripRect.right + rounding &&
+          addRect.top >= stripRect.top - rounding &&
+          addRect.bottom <= stripRect.bottom + rounding,
+      };
+    });
+    expect(overflow.overflows).toBe(true);
+    expect(overflow.addInsideStrip).toBe(true);
+    expect(overflow.addLeft).toBeGreaterThanOrEqual(overflow.listRight - 1);
     await saveArtifact(
       page,
       testInfo,
