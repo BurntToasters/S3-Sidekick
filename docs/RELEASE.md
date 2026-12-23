@@ -77,6 +77,8 @@ Each command checks branch/upstream state, bootstraps dependencies, runs
 creates or waits for the draft, builds current artifacts, signs updater
 payloads, creates checksums and GPG signatures, uploads to the draft, mirrors
 stable artifacts when configured, and cleans checkout.
+For betas, the Windows command ends by printing the `npm run release:publish`
+reminder; run it after the macOS and Linux uploads complete.
 
 `release:prepare` runs local quality and supply-chain gates. The local `test:all` gate covers typecheck,
 lint, formatting (including `scripts/*.mjs`), Cargo update policy, Tauri
