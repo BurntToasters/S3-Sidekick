@@ -17,10 +17,11 @@
   display: none;
 }
 
-/* The list scrolls sideways and never wraps; #tab-new stays pinned at the end. */
+/* The list is only as wide as its tabs, so #tab-new sits right after the last
+   one. When space runs out the list shrinks and scrolls sideways, never wraps. */
 .tab-strip__list {
   display: flex;
-  flex: 1 1 auto;
+  flex: 0 1 auto;
   align-items: center;
   gap: var(--space-0-5);
   min-width: 0;

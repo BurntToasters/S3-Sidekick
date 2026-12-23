@@ -19,6 +19,8 @@
 
 ## Changes in `v0.13.1-beta.2:`
 
+- **Fixed, + button:** The **+** button now sits right after the last tab instead of at the far right edge of the window, and stays visible when the tabs overflow.
+
 ## Changes in `v0.13.1-beta.1:`
 
 - **Fixed, + button:** The **+** button no longer disconnects the live connection and returns to the connection screen. It now sits at the end of the new tab strip and opens a new tab on the connection screen, the same as **New…** in the switcher menu.
