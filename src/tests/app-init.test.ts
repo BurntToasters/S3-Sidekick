@@ -40,6 +40,7 @@ const mockPrepareTransferRecovery = vi.fn();
 const mockRecoverPendingTransfers = vi.fn<() => Promise<void>>();
 const mockInitializeIcons = vi.fn();
 const mockWireTitlebar = vi.fn();
+const mockInitTabs = vi.fn();
 const mockIsSavedConnectionsLocked = vi.fn<() => boolean>();
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -157,6 +158,10 @@ vi.mock("../titlebar.ts", () => ({
   wireTitlebar: mockWireTitlebar,
 }));
 
+vi.mock("../app-tabs.ts", () => ({
+  initTabs: mockInitTabs,
+}));
+
 async function flushMicrotasks(cycles = 6): Promise<void> {
   for (let i = 0; i < cycles; i += 1) await Promise.resolve();
   await new Promise<void>((resolve) => setTimeout(resolve, 0));
@@ -198,6 +203,7 @@ describe("app-init startup waterfall", () => {
     mockRefreshBookmarkBar.mockReset();
     mockSetConnectionUI.mockReset();
     mockWireEvents.mockReset();
+    mockInitTabs.mockReset();
     mockPrepareTransferRecovery.mockReset();
     mockRecoverPendingTransfers.mockReset();
     mockInitializeIcons.mockReset();
@@ -265,6 +271,7 @@ describe("app-init startup waterfall", () => {
     expect(mockPrepareTransferRecovery).toHaveBeenCalledTimes(1);
     expect(mockWireEvents).toHaveBeenCalledTimes(1);
     expect(mockWireTitlebar).toHaveBeenCalledTimes(1);
+    expect(mockInitTabs).toHaveBeenCalledTimes(1);
     expect(mockSetLockNowHandler).toHaveBeenCalledWith(mockRunManualLockNow);
     expect(document.getElementById("version-label")?.textContent).toBe(
       "v0.11.0",

@@ -8,6 +8,9 @@ import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { isDirectExecution } from "./direct-execution.js";
 import {
+  assertBetaManifestSetBinding,
+  expectedBetaChecksumNames,
+  expectedBetaManifestNames,
   normalizeUpdaterSignature,
   verifyUpdaterSignature,
 } from "./gpg-sign.js";
@@ -40,6 +43,7 @@ const packageJson = JSON.parse(
 );
 const VERSION = packageJson.version;
 const TAG = `v${VERSION}`;
+const IS_BETA_VERSION = /-beta\.\d+$/.test(VERSION);
 const REPO_OWNER = process.env.GH_REPO_OWNER || "BurntToasters";
 const REPO_NAME = process.env.GH_REPO_NAME || "S3-Sidekick";
 
@@ -259,6 +263,31 @@ export function assertManifestReferences(
   }
 }
 
+// Beta drafts run the same manifest-only checksum and platform/arch/tag/version
+// binding as the post-publish feed sync, so a bad beta feed fails here instead
+// of after PATCH publish. The caller must already have written the beta
+// manifests into `directory`; this downloads their beta checksums.
+export function assertDraftBetaManifestSet({
+  assets,
+  directory,
+  repository = `${REPO_OWNER}/${REPO_NAME}`,
+  download = downloadReleaseAsset,
+}) {
+  const byName = new Map(assets.map((asset) => [asset.name, asset]));
+  for (const name of expectedBetaChecksumNames()) {
+    const asset = byName.get(name);
+    if (!asset) {
+      throw new Error(`Draft ${TAG} is missing beta checksum ${name}.`);
+    }
+    download(repository, asset.id, path.join(directory, name));
+  }
+  return assertBetaManifestSetBinding(
+    expectedBetaManifestNames(),
+    directory,
+    new Set(byName.keys()),
+  );
+}
+
 async function verifyUpdaterArtifacts(release, assets, manifests) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), "s3-sidekick-draft-"));
   try {
@@ -407,6 +436,12 @@ async function main() {
       const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
       assertManifestReferences(manifest, asset.name, assetNames);
       manifests.push({ manifest, name: asset.name });
+    }
+    if (IS_BETA_VERSION) {
+      assertDraftBetaManifestSet({
+        assets,
+        directory: manifestDirectory,
+      });
     }
   } finally {
     fs.rmSync(manifestDirectory, { force: true, recursive: true });

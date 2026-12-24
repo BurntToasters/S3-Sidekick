@@ -20,6 +20,8 @@ const calls = vi.hoisted(() => ({
   openInfoPanel: vi.fn(),
   setStatus: vi.fn(),
   registerCommands: vi.fn(),
+  captureActiveTabView: vi.fn(),
+  rememberActiveConnectionLocation: vi.fn(),
 }));
 
 const dragDrop = vi.hoisted(() => ({
@@ -56,6 +58,8 @@ vi.mock("../settings.ts", async (importOriginal) => ({
 vi.mock("../app-connection.ts", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../app-connection.ts")>()),
   clearConnectionFormForLock: calls.clearConnectionFormForLock,
+  captureActiveTabView: calls.captureActiveTabView,
+  rememberActiveConnectionLocation: calls.rememberActiveConnectionLocation,
 }));
 
 vi.mock("../app-copy-move.ts", async (importOriginal) => ({
@@ -174,6 +178,7 @@ describe("lock teardown (H-09)", () => {
 
     const { state } = await import("../state.ts");
     state.connected = true;
+    state.browserVisible = true;
     state.connectionId = "conn-1";
     state.connectionIdentity = "ident-1";
     state.currentBucket = "bucket-a";
@@ -201,6 +206,7 @@ describe("object table and command palette wiring (H-17)", () => {
     calls.openInfoPanel.mockResolvedValue(undefined);
     const { state } = await import("../state.ts");
     state.connected = true;
+    state.browserVisible = true;
     state.protocol = "sftp";
     state.currentBucket = "box";
     state.currentPrefix = "";
@@ -307,6 +313,7 @@ describe("drop zone Escape and location text (M-29, M-31)", () => {
     mountIndexFixture();
     const { state } = await import("../state.ts");
     state.connected = true;
+    state.browserVisible = true;
     state.protocol = "sftp";
     state.currentBucket = "box";
     state.currentPrefix = "docs/";
@@ -383,6 +390,7 @@ describe("SFTP sidebar context menu (H16)", () => {
     mountIndexFixture();
     const { state } = await import("../state.ts");
     state.connected = true;
+    state.browserVisible = true;
     state.protocol = "sftp";
     state.endpoint = "sftp://s3.us-east-1.amazonaws.com:22";
     state.currentBucket = "sftp.us-east-1.amazonaws.com";
@@ -410,6 +418,7 @@ describe("SFTP sidebar context menu (H16)", () => {
     mountIndexFixture();
     const { state } = await import("../state.ts");
     state.connected = true;
+    state.browserVisible = true;
     state.protocol = "s3";
     state.currentBucket = "test-bucket";
     state.selectedKeys.add("file.txt");
@@ -443,5 +452,67 @@ describe("SFTP sidebar context menu (H16)", () => {
     } finally {
       styleSpy.mockRestore();
     }
+  });
+});
+
+describe("auto-lock location capture", () => {
+  beforeEach(() => {
+    mountIndexFixture();
+    calls.captureActiveTabView.mockReset();
+    calls.rememberActiveConnectionLocation.mockReset();
+  });
+
+  it("captures the tab view before the location snapshot, while the browser is still shown", async () => {
+    const events = await import("../app-events.ts");
+    const order: string[] = [];
+    calls.captureActiveTabView.mockImplementation(() => {
+      order.push("capture");
+    });
+    calls.rememberActiveConnectionLocation.mockImplementation(() => {
+      order.push("remember");
+    });
+
+    await events.clearSessionAfterAutoLock();
+
+    expect(order).toEqual(["capture", "remember"]);
+  });
+});
+
+describe("connect-screen palette availability", () => {
+  beforeEach(async () => {
+    mountIndexFixture();
+    calls.registerCommands.mockClear();
+    const { state } = await import("../state.ts");
+    state.connected = true;
+    state.browserVisible = false;
+    const connection = await import("../connection.ts");
+    connection.setConnectionAccessLocked(false);
+  });
+
+  it("offers browse commands only while the session is shown, and tab commands while unlocked", async () => {
+    const { state } = await import("../state.ts");
+    const events = await import("../app-events.ts");
+    events.wireEvents();
+    const registered = calls.registerCommands.mock.calls.flatMap(
+      (call) => call[0] as { id: string; available?: () => boolean }[],
+    );
+    const available = (id: string): boolean | undefined =>
+      registered.find((command) => command.id === id)?.available?.();
+
+    expect(available("refresh")).toBe(false);
+    expect(available("upload-files")).toBe(false);
+    expect(available("new-tab")).toBe(true);
+    expect(available("close-tab")).toBe(true);
+    expect(available("next-tab")).toBe(true);
+    expect(available("previous-tab")).toBe(true);
+
+    const connection = await import("../connection.ts");
+    connection.setConnectionAccessLocked(true);
+    expect(available("new-tab")).toBe(false);
+    // Locking drops the live connection flag, so the session is restored here.
+    connection.setConnectionAccessLocked(false);
+    state.connected = true;
+    state.browserVisible = true;
+    expect(available("refresh")).toBe(true);
   });
 });

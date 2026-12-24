@@ -1,6 +1,6 @@
 {
   "name": "s3-sidekick",
-  "version": "0.13.0",
+  "version": "0.13.1",
   "private": true,
   "license": "MPL-2.0",
   "packageManager": "npm@12.2.1",
@@ -134,7 +134,7 @@
     "workspace:prepare": "npm run workspace:bootstrap && npm run test:all",
     "release:session:verify": "node scripts/release-session.js",
     "release:session:start": "node scripts/release-session.js start",
-    "release:win:continue": "npm run release:session:verify && npm run release:draft && npm run rust:targets:win && npm run build:win:prepared && npm run release:sign:updater && npm run release:sign:gpg && npm run release:finalize",
+    "release:win:continue": "npm run release:session:verify && npm run release:draft && npm run rust:targets:win && npm run build:win:prepared && npm run release:sign:updater && npm run release:sign:gpg && npm run release:finalize && node scripts/release-next-step.js",
     "release:win:resume": "npm run prerelease:prepare && npm run release:win:continue",
     "release:mac:continue": "npm run release:session:verify && npm run release:wait-draft && npm run rust:targets:mac && npm run build:mac:universal:prepared && npm run build:mac:zip && npm run release:sign:gpg && npm run release:finalize",
     "release:mac:resume": "npm run prerelease:prepare && npm run release:mac:continue",

@@ -90,6 +90,32 @@ const ARTIFACT_RULES = [
 const SIGN_RULES = ARTIFACT_RULES;
 const MANIFEST_PATTERN = /^latest-[a-z0-9_-]+\.json$/i;
 const CHECKSUM_PATTERN = /^SHA256SUMS-[a-z0-9_-]+\.txt$/i;
+const BETA_MANIFEST_TARGETS = [
+  "windows-beta-x86_64",
+  "windows-beta-aarch64",
+  "darwin-beta-x86_64",
+  "darwin-beta-aarch64",
+  "linux-beta-x86_64",
+];
+
+function expectedBetaManifestNames() {
+  return BETA_MANIFEST_TARGETS.map((target) => `latest-${target}.json`);
+}
+
+function expectedBetaChecksumNames() {
+  return expectedBetaManifestNames().map((name) => {
+    const target = name.slice("latest-".length, -".json".length);
+    return `SHA256SUMS-${target}.txt`;
+  });
+}
+
+function betaSyncAssetNames() {
+  return BETA_MANIFEST_TARGETS.flatMap((target) => {
+    const manifest = `latest-${target}.json`;
+    const checksum = `SHA256SUMS-${target}.txt`;
+    return [manifest, `${manifest}.asc`, checksum, `${checksum}.asc`];
+  });
+}
 
 function currentCommit() {
   const commit = execFileSync("git", ["rev-parse", "HEAD"], {
@@ -494,28 +520,24 @@ function generateUpdaterManifests(files, outputDirectory = releaseDir) {
 function targetKeysForArtifact(name) {
   const manifest = name.match(/^latest-([a-z0-9_-]+)\.json$/i);
   if (manifest) return [manifest[1].toLowerCase()];
+  // Installers, updater payloads, and their .sig files belong only to the
+  // normal platform checksum files. Those sums already cover every stable
+  // payload, so a beta checksum can never replace stable payload hashes when
+  // it is copied to the latest stable feed.
   const baseName = name.endsWith(".sig") ? name.slice(0, -4) : name;
   const targets = resolveUpdaterTargets(baseName);
   if (targets.length > 0) {
-    return targets.flatMap((target) => [
-      `${target.os}-${target.arch}`,
-      `${target.os}-beta-${target.arch}`,
-    ]);
+    return targets.map((target) => `${target.os}-${target.arch}`);
   }
   const arch = inferArch(baseName);
   if (/^S3-Sidekick-Linux-(?:x64|arm64)\.flatpak$/i.test(baseName)) {
-    return [`linux-${arch}`, `linux-beta-${arch}`];
+    return [`linux-${arch}`];
   }
   if (/^S3-Sidekick-Windows-(?:x64|arm64)\.msi$/i.test(baseName)) {
-    return [`windows-${arch}`, `windows-beta-${arch}`];
+    return [`windows-${arch}`];
   }
   if (/^S3-Sidekick-macOS\.(?:dmg|zip)$/i.test(baseName)) {
-    return [
-      "darwin-x86_64",
-      "darwin-aarch64",
-      "darwin-beta-x86_64",
-      "darwin-beta-aarch64",
-    ];
+    return ["darwin-x86_64", "darwin-aarch64"];
   }
   return ["generic"];
 }
@@ -527,7 +549,7 @@ function sha256(filePath) {
     .digest("hex");
 }
 
-function generateChecksums(files) {
+function generateChecksums(files, outputDirectory = releaseDir) {
   const buckets = new Map();
   for (const filePath of files) {
     const name = path.basename(filePath);
@@ -538,7 +560,7 @@ function generateChecksums(files) {
     }
   }
   return [...buckets.entries()].sort().map(([key, values]) => {
-    const filePath = path.join(releaseDir, `SHA256SUMS-${key}.txt`);
+    const filePath = path.join(outputDirectory, `SHA256SUMS-${key}.txt`);
     const lines = [...new Set(values)]
       .sort((left, right) =>
         path.basename(left).localeCompare(path.basename(right)),
@@ -764,11 +786,15 @@ async function findBetaManifestSyncLock(releaseId) {
   );
 }
 
-async function assertOwnsBetaManifestSyncLock(release, acquired) {
+async function assertOwnsBetaManifestSyncLock(
+  release,
+  acquired,
+  find = findBetaManifestSyncLock,
+) {
   if (!acquired || typeof acquired.id !== "number") {
     throw new Error("Beta-manifest synchronization lock was not acquired.");
   }
-  const current = await findBetaManifestSyncLock(release.id);
+  const current = await find(release.id);
   if (!current || current.id !== acquired.id) {
     throw new Error(
       "Lost the beta-manifest synchronization lock before mutating live feeds.",
@@ -919,7 +945,48 @@ async function replaceReleaseAssetsTransactionally(
   }
 }
 
-async function withBetaManifestSyncLock(release, operation) {
+const betaManifestSyncLockIo = {
+  find: findBetaManifestSyncLock,
+  remove: (asset) => deleteReleaseAssetById(REPOSITORY, asset.id),
+  upload: uploadAsset,
+};
+
+// Cleanup runs after the sync has already succeeded or failed. Its lookup or
+// delete can fail on its own, so it throws a manual-cleanup error for the caller
+// to log or surface, and it deletes only the lock this run acquired.
+async function releaseBetaManifestSyncLock(
+  release,
+  acquired,
+  io = betaManifestSyncLockIo,
+) {
+  if (!acquired || typeof acquired.id !== "number") return;
+  const manualCleanup = (detail) =>
+    new Error(
+      `Could not clean up beta-manifest sync lock asset "${BETA_SYNC_LOCK_NAME}" on the latest stable release (${detail}). Confirm no release signer is still running, then manually delete that GitHub release asset before retrying.`,
+    );
+  let current;
+  try {
+    current = await io.find(release.id);
+  } catch (error) {
+    throw manualCleanup(
+      `lookup failed: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  if (current?.id !== acquired.id) return;
+  try {
+    await io.remove(acquired);
+  } catch (error) {
+    throw manualCleanup(
+      `delete failed: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+async function withBetaManifestSyncLock(
+  release,
+  operation,
+  io = betaManifestSyncLockIo,
+) {
   const temporaryDirectory = fs.mkdtempSync(
     path.join(os.tmpdir(), "s3-sidekick-beta-sync-lock-"),
   );
@@ -937,40 +1004,57 @@ async function withBetaManifestSyncLock(release, operation) {
 
   let acquired = null;
   try {
-    for (let attempt = 1; attempt <= BETA_SYNC_LOCK_RETRIES; attempt += 1) {
-      try {
-        acquired = await uploadAsset(release, lockPath);
-        break;
-      } catch (error) {
-        if (!isGitHubConflict(error)) throw error;
-        if (attempt === BETA_SYNC_LOCK_RETRIES) {
-          const lock = await findBetaManifestSyncLock(release.id);
-          const createdAt = lock?.created_at
-            ? ` (created ${lock.created_at})`
-            : "";
-          throw new Error(
-            `Timed out waiting for another release VM to finish beta-manifest synchronization${createdAt}. If no release signer is still running, manually delete the GitHub release asset named "${BETA_SYNC_LOCK_NAME}" from the latest stable release, then retry. Never remove the lock while another signer is active.`,
-          );
+    let outcome;
+    try {
+      for (let attempt = 1; attempt <= BETA_SYNC_LOCK_RETRIES; attempt += 1) {
+        try {
+          acquired = await io.upload(release, lockPath);
+          break;
+        } catch (error) {
+          if (!isGitHubConflict(error)) throw error;
+          if (attempt === BETA_SYNC_LOCK_RETRIES) {
+            // The timeout is the error to report; a failed lookup must not replace it.
+            let lock = null;
+            try {
+              lock = await io.find(release.id);
+            } catch {
+              lock = null;
+            }
+            const createdAt = lock?.created_at
+              ? ` (created ${lock.created_at})`
+              : "";
+            throw new Error(
+              `Timed out waiting for another release VM to finish beta-manifest synchronization${createdAt}. If no release signer is still running, manually delete the GitHub release asset named "${BETA_SYNC_LOCK_NAME}" from the latest stable release, then retry. Never remove the lock while another signer is active.`,
+            );
+          }
+          await sleep(2000);
         }
-        await sleep(2000);
       }
-    }
-    if (!acquired) {
-      throw new Error(
-        "Could not acquire the beta-manifest synchronization lock.",
+      if (!acquired) {
+        throw new Error(
+          "Could not acquire the beta-manifest synchronization lock.",
+        );
+      }
+      await assertOwnsBetaManifestSyncLock(release, acquired, io.find);
+      outcome = await operation({
+        assertStillHeld: () =>
+          assertOwnsBetaManifestSyncLock(release, acquired, io.find),
+      });
+    } catch (error) {
+      // The sync failure is the one to report. A cleanup failure is logged so it
+      // cannot replace it; the message names the lock for manual removal.
+      await releaseBetaManifestSyncLock(release, acquired, io).catch(
+        (cleanupError) => {
+          console.warn(
+            `  ! ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`,
+          );
+        },
       );
+      throw error;
     }
-    await assertOwnsBetaManifestSyncLock(release, acquired);
-    return await operation({
-      assertStillHeld: () => assertOwnsBetaManifestSyncLock(release, acquired),
-    });
+    await releaseBetaManifestSyncLock(release, acquired, io);
+    return outcome;
   } finally {
-    if (acquired && typeof acquired.id === "number") {
-      const current = await findBetaManifestSyncLock(release.id);
-      if (current?.id === acquired.id) {
-        await removeAssetBestEffort(acquired, "beta-manifest sync lock");
-      }
-    }
     fs.rmSync(temporaryDirectory, { recursive: true, force: true });
   }
 }
@@ -983,15 +1067,72 @@ async function cleanupTransactionalStagingAssets(release) {
   }
 }
 
+function assertBetaSyncFileSet(files) {
+  const names = files.map((filePath) => path.basename(filePath));
+  const unique = new Set(names);
+  const duplicates = names.filter(
+    (name, index) => names.indexOf(name) !== index,
+  );
+  if (duplicates.length > 0) {
+    throw new Error(
+      `Beta manifest sync file set contains duplicate entries: ${duplicates.join(", ")}.`,
+    );
+  }
+  const expected = betaSyncAssetNames();
+  const missing = expected.filter((name) => !unique.has(name));
+  const unexpected = [...unique].filter((name) => !expected.includes(name));
+  if (missing.length > 0 || unexpected.length > 0) {
+    throw new Error(
+      `Beta manifest sync requires exactly four verified files per beta target (missing: ${missing.join(", ") || "none"}; unexpected: ${unexpected.join(", ") || "none"}).`,
+    );
+  }
+  return files;
+}
+
+function assertLatestStableSyncTarget(latestStable, currentReleaseId) {
+  if (!latestStable || !Number.isFinite(latestStable.id)) {
+    throw new Error(
+      "No latest stable release exists for beta manifest sync; publish a stable release before syncing beta manifests.",
+    );
+  }
+  if (latestStable.id === currentReleaseId) {
+    throw new Error(
+      `Latest stable resolves to the beta release ${TAG} itself; refusing to copy beta manifests onto their own release.`,
+    );
+  }
+  assertBetaAheadOfLatestStable(latestStable);
+  return latestStable;
+}
+
+// Beta versions are synced only when they have higher semver precedence than
+// the latest stable. Stable tags are strict vX.Y.Z, so comparing the numeric
+// core is exact: 0.13.1-beta.1 sorts below 0.13.1 and must not overwrite it.
+function assertBetaAheadOfLatestStable(latestStable) {
+  const tag = String(latestStable.tag_name ?? "");
+  const stableVersion = tag.startsWith("v") ? semverPrecedenceKey(tag) : null;
+  if (!stableVersion || !STABLE_VERSION.test(stableVersion)) {
+    throw new Error(
+      `Latest stable tag ${JSON.stringify(tag)} is not a vX.Y.Z release tag; refusing the beta feed sync because version order cannot be verified.`,
+    );
+  }
+  const betaCore = VERSION.split("-")[0].split(".").map(Number);
+  const stableCore = stableVersion.split(".").map(Number);
+  let order = 0;
+  for (let index = 0; index < 3 && order === 0; index += 1) {
+    order = Math.sign(betaCore[index] - stableCore[index]);
+  }
+  if (order <= 0) {
+    throw new Error(
+      `Beta ${TAG} does not have higher semver precedence than latest stable ${tag}; refusing to sync beta manifests over a newer or equal stable feed.`,
+    );
+  }
+}
+
 async function syncBetaManifestsToLatestStable(
   uploadedFiles,
   currentReleaseId,
 ) {
-  const betaManifests = uploadedFiles.filter((filePath) =>
-    /^latest-[a-z0-9]+-beta-[a-z0-9_-]+\.json$/i.test(path.basename(filePath)),
-  );
-  if (betaManifests.length === 0) return;
-
+  assertBetaSyncFileSet(uploadedFiles);
   let latestStable;
   try {
     latestStable = githubApi(
@@ -999,70 +1140,241 @@ async function syncBetaManifestsToLatestStable(
       `/repos/${REPO_OWNER}/${REPO_NAME}/releases/latest`,
     );
   } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    if (error?.statusCode === 404) {
+      throw new Error(
+        `No latest stable release exists for beta manifest sync; publish a stable release before syncing beta manifests. ${detail}`,
+      );
+    }
     throw new Error(
-      `Could not load latest stable release for beta manifest sync: ${error instanceof Error ? error.message : String(error)}`,
+      `Could not load latest stable release for beta manifest sync: ${detail}`,
     );
   }
 
-  if (!latestStable?.id) return;
-  if (latestStable.id === currentReleaseId) {
-    console.warn(
-      "  ! syncBetaManifests: latest stable is the current release; sync skipped. Publish a stable release before running beta builds.",
-    );
-    return;
-  }
-
-  await withBetaManifestSyncLock(latestStable, async ({ assertStillHeld }) => {
+  const stable = assertLatestStableSyncTarget(latestStable, currentReleaseId);
+  await withBetaManifestSyncLock(stable, async ({ assertStillHeld }) => {
     await assertStillHeld();
-    await replaceReleaseAssetsTransactionally(latestStable, betaManifests, {
+    await replaceReleaseAssetsTransactionally(stable, uploadedFiles, {
       assertStillHeld,
     });
     await assertStillHeld();
-    await cleanupTransactionalStagingAssets(latestStable);
+    await cleanupTransactionalStagingAssets(stable);
   });
-  for (const filePath of betaManifests) {
+  for (const filePath of uploadedFiles) {
     console.log(
       `  ~ synced ${path.basename(filePath)} to latest stable release`,
     );
   }
 }
 
-function verifyBetaManifestChecksums(manifestNames, checksumNames, directory) {
-  const expectedDigests = new Map();
-  for (const name of checksumNames) {
-    const seen = new Set();
-    const lines = fs
-      .readFileSync(path.join(directory, name), "utf8")
-      .split(/\r?\n/)
-      .filter(Boolean);
-    for (const line of lines) {
-      const match = line.match(/^([a-f0-9]{64}) {2}([^\r\n]+)$/i);
-      if (!match) throw new Error(`Malformed checksum entry in ${name}.`);
-      const [, expected, payload] = match;
-      if (payload !== path.posix.basename(payload)) {
-        throw new Error(`Unsafe checksum filename in ${name}.`);
-      }
-      if (seen.has(payload)) {
-        throw new Error(`Duplicate checksum entry for ${payload} in ${name}.`);
-      }
-      seen.add(payload);
-      if (!expectedDigests.has(payload))
-        expectedDigests.set(payload, new Set());
-      expectedDigests.get(payload).add(expected.toLowerCase());
-    }
+function parseBetaChecksumEntries(name, directory) {
+  const filePath = path.join(directory, name);
+  if (!fs.existsSync(filePath)) {
+    throw new Error(`Missing beta checksum ${name}.`);
   }
-  for (const name of manifestNames) {
-    const digests = expectedDigests.get(name);
-    if (!digests || digests.size === 0) {
-      throw new Error(`Beta manifest ${name} is not covered by a checksum.`);
+  const lines = fs
+    .readFileSync(filePath, "utf8")
+    .split(/\r?\n/)
+    .filter(Boolean);
+  if (lines.length === 0) {
+    throw new Error(`Beta checksum ${name} is empty.`);
+  }
+  const entries = new Map();
+  for (const line of lines) {
+    const match = line.match(/^([a-f0-9]{64}) {2}([^\r\n]+)$/i);
+    if (!match) throw new Error(`Malformed checksum entry in ${name}.`);
+    const [, expected, payload] = match;
+    if (payload !== path.posix.basename(payload)) {
+      throw new Error(`Unsafe checksum filename in ${name}.`);
     }
-    const actual = sha256FileDigest(path.join(directory, name));
-    if (digests.size !== 1 || !digests.has(actual)) {
+    if (entries.has(payload)) {
+      throw new Error(`Duplicate checksum entry for ${payload} in ${name}.`);
+    }
+    entries.set(payload, expected.toLowerCase());
+  }
+  return entries;
+}
+
+function verifyBetaManifestChecksums(manifestNames, directory) {
+  const seenChecksums = new Set();
+  for (const manifest of manifestNames) {
+    const match = manifest.match(
+      /^latest-([a-z0-9]+)-beta-([a-z0-9_-]+)\.json$/i,
+    );
+    if (!match) {
       throw new Error(
-        `Beta manifest ${name} does not match its signed checksum.`,
+        `Beta manifest checksum verification received a non-beta manifest: ${manifest}.`,
+      );
+    }
+    const target = `${match[1].toLowerCase()}-beta-${match[2].toLowerCase()}`;
+    const checksum = `SHA256SUMS-${target}.txt`;
+    if (seenChecksums.has(checksum)) {
+      throw new Error(`Duplicate beta checksum ${checksum}.`);
+    }
+    seenChecksums.add(checksum);
+    const entries = parseBetaChecksumEntries(checksum, directory);
+    if (entries.size !== 1) {
+      throw new Error(
+        `Beta checksum ${checksum} contains ${entries.size} entries; it must contain only ${manifest}. Mixed legacy checksum manifests are rejected rather than replacing stable payload hashes.`,
+      );
+    }
+    if (!entries.has(manifest)) {
+      throw new Error(
+        `Beta checksum ${checksum} must contain only ${manifest}; found ${[...entries.keys()].join(", ")}.`,
+      );
+    }
+    const actual = sha256FileDigest(path.join(directory, manifest));
+    if (entries.get(manifest) !== actual) {
+      throw new Error(
+        `Beta manifest ${manifest} does not match its signed checksum.`,
       );
     }
   }
+  return [...seenChecksums];
+}
+
+const PLATFORM_KEY_PATTERN =
+  /^(windows|darwin|linux)(-beta)?(?:-(x86_64|aarch64))?(?:-(nsis|app|appimage))?$/;
+
+function parsePlatformKey(key) {
+  const match = PLATFORM_KEY_PATTERN.exec(String(key || ""));
+  if (!match) return null;
+  return {
+    os: match[1],
+    beta: Boolean(match[2]),
+    arch: match[3] || null,
+    installer: match[4] || null,
+  };
+}
+
+function assertBetaManifestBinding(manifest, name, assetNames) {
+  if (manifest?.version !== VERSION) {
+    throw new Error(
+      `${name} reports version ${JSON.stringify(manifest?.version)}, expected ${VERSION}.`,
+    );
+  }
+  const targetMatch = name.match(
+    /^latest-([a-z0-9]+-beta-[a-z0-9_-]+)\.json$/i,
+  );
+  const target = targetMatch ? targetMatch[1].toLowerCase() : "";
+  const targetPlatform = parsePlatformKey(target);
+  if (!targetPlatform || !targetPlatform.beta || !targetPlatform.arch) {
+    throw new Error(`${name} does not name a beta platform and architecture.`);
+  }
+  const platforms = manifest?.platforms;
+  if (!platforms || Object.keys(platforms).length === 0) {
+    throw new Error(`${name} has no platform entries.`);
+  }
+  if (!platforms[target]) {
+    throw new Error(`${name} does not define its ${target} platform.`);
+  }
+  const expectedPrefix = `/${REPO_OWNER}/${REPO_NAME}/releases/download/${encodeURIComponent(TAG)}/`;
+  for (const [platform, entry] of Object.entries(platforms)) {
+    const parsed = parsePlatformKey(platform);
+    if (!parsed || !parsed.beta) {
+      throw new Error(
+        `${name} has an unsupported or non-beta platform key ${platform}.`,
+      );
+    }
+    if (
+      parsed.os !== targetPlatform.os ||
+      (parsed.arch && parsed.arch !== targetPlatform.arch)
+    ) {
+      throw new Error(
+        `${name} platform ${platform} does not match its ${target} platform and architecture.`,
+      );
+    }
+    if (
+      typeof entry?.url !== "string" ||
+      typeof entry?.signature !== "string" ||
+      entry.signature.length === 0
+    ) {
+      throw new Error(`${name} has invalid platform ${platform}.`);
+    }
+    let url;
+    try {
+      url = new URL(entry.url);
+    } catch {
+      throw new Error(`${name} platform ${platform} has an invalid URL.`);
+    }
+    if (
+      url.protocol !== "https:" ||
+      url.hostname.toLowerCase() !== "github.com" ||
+      url.port !== "" ||
+      url.username ||
+      url.password ||
+      entry.url.includes("?") ||
+      url.hash ||
+      !url.pathname.startsWith(expectedPrefix)
+    ) {
+      throw new Error(`${name} points outside this beta release: ${entry.url}`);
+    }
+    const rawFileName = url.pathname.slice(expectedPrefix.length);
+    if (!rawFileName || rawFileName.includes("/")) {
+      throw new Error(
+        `${name} platform ${platform} does not name a single artifact under ${TAG}.`,
+      );
+    }
+    let fileName;
+    try {
+      fileName = decodeURIComponent(rawFileName);
+    } catch {
+      throw new Error(
+        `${name} platform ${platform} has an unsafe artifact filename.`,
+      );
+    }
+    if (
+      !fileName ||
+      fileName !== path.posix.basename(fileName) ||
+      fileName !== path.win32.basename(fileName) ||
+      fileName.includes("/") ||
+      fileName.includes("\\") ||
+      fileName.includes(":") ||
+      fileName === "." ||
+      fileName === ".."
+    ) {
+      throw new Error(
+        `${name} platform ${platform} has an unsafe artifact filename: ${fileName}`,
+      );
+    }
+    if (!assetNames.has(fileName) || !assetNames.has(`${fileName}.sig`)) {
+      throw new Error(
+        `${name} platform ${platform} references ${fileName}, which is not an asset on ${TAG} with its .sig.`,
+      );
+    }
+    const resolved = resolveUpdaterTargets(fileName);
+    const matchesPlatform = resolved.some(
+      (candidate) =>
+        candidate.os === parsed.os &&
+        (!parsed.arch || candidate.arch === parsed.arch) &&
+        (!parsed.installer || candidate.installer === parsed.installer),
+    );
+    if (!matchesPlatform) {
+      throw new Error(
+        `${name} platform ${platform} advertises ${fileName}, which does not match its platform and architecture.`,
+      );
+    }
+  }
+  return true;
+}
+
+// Shared by draft verification and the post-publish feed sync: every beta
+// checksum must carry only its own manifest, and every manifest must bind to
+// its platform/arch, tag, and version before its bytes can reach /latest.
+function assertBetaManifestSetBinding(manifestNames, directory, assetNames) {
+  verifyBetaManifestChecksums(manifestNames, directory);
+  for (const name of manifestNames) {
+    let manifest;
+    try {
+      manifest = JSON.parse(
+        fs.readFileSync(path.join(directory, name), "utf8"),
+      );
+    } catch {
+      throw new Error(`Beta manifest ${name} is not valid JSON.`);
+    }
+    assertBetaManifestBinding(manifest, name, assetNames);
+  }
+  return true;
 }
 
 function verifyBetaManifestAssets(assets, manifestNames, destination) {
@@ -1073,18 +1385,44 @@ function verifyBetaManifestAssets(assets, manifestNames, destination) {
     }
     byName.set(asset.name, asset);
   }
-  const checksumNames = assets
-    .filter((asset) => CHECKSUM_PATTERN.test(asset?.name ?? ""))
-    .map((asset) => asset.name);
-  if (checksumNames.length === 0) {
+  const expected = [...expectedBetaManifestNames()].sort();
+  const discovered = [...manifestNames].sort();
+  const missing = expected.filter((name) => !discovered.includes(name));
+  const unexpected = discovered.filter((name) => !expected.includes(name));
+  if (missing.length > 0 || unexpected.length > 0) {
     throw new Error(
-      `Published release ${TAG} has no signed checksum manifests; refusing to recover beta manifests.`,
+      `Published beta release must contain exactly the expected beta manifest set (missing: ${missing.join(", ") || "none"}; unexpected: ${unexpected.join(", ") || "none"}).`,
     );
   }
-  const requiredNames = [
-    ...manifestNames.flatMap((name) => [name, `${name}.asc`]),
-    ...checksumNames.flatMap((name) => [name, `${name}.asc`]),
-  ].sort();
+  const betaAssetNames = assets
+    .map((asset) => asset?.name ?? "")
+    .filter((name) => /^latest-[a-z0-9]+-beta-[a-z0-9_-]+\.json$/i.test(name))
+    .sort();
+  if (
+    betaAssetNames.length !== expected.length ||
+    betaAssetNames.some((name, index) => name !== expected[index])
+  ) {
+    throw new Error(
+      `Published beta release must contain exactly the expected beta manifest assets; found ${betaAssetNames.join(", ") || "none"}.`,
+    );
+  }
+  const expectedChecksums = expectedBetaChecksumNames().sort();
+  const betaChecksumAssets = assets
+    .map((asset) => asset?.name ?? "")
+    .filter((name) =>
+      /^SHA256SUMS-[a-z0-9]+-beta-[a-z0-9_-]+\.txt$/i.test(name),
+    )
+    .sort();
+  if (
+    betaChecksumAssets.length !== expectedChecksums.length ||
+    betaChecksumAssets.some((name, index) => name !== expectedChecksums[index])
+  ) {
+    throw new Error(
+      `Published beta release must contain exactly the expected beta checksum set; found ${betaChecksumAssets.join(", ") || "none"}.`,
+    );
+  }
+
+  const requiredNames = betaSyncAssetNames();
   const fingerprint = approvedFingerprint(process.env);
   for (const name of requiredNames) {
     const asset = byName.get(name);
@@ -1109,8 +1447,12 @@ function verifyBetaManifestAssets(assets, manifestNames, destination) {
       process.env,
     );
   }
-  verifyBetaManifestChecksums(manifestNames, checksumNames, destination);
-  return manifestNames.map((name) => path.join(destination, name));
+  assertBetaManifestSetBinding(
+    expectedBetaManifestNames(),
+    destination,
+    new Set(byName.keys()),
+  );
+  return requiredNames.map((name) => path.join(destination, name));
 }
 
 async function syncBetaManifestsAfterPublish() {
@@ -1134,9 +1476,18 @@ async function syncBetaManifestsAfterPublish() {
     }
     throw error;
   }
+  if (!currentRelease || typeof currentRelease.id !== "number") {
+    throw new Error(`Could not load published release ${TAG}.`);
+  }
   if (currentRelease.draft) {
     throw new Error(
       `Release ${TAG} is still a draft. Publish it on GitHub before syncing beta manifests to /latest.`,
+    );
+  }
+  assertExpectedRelease(currentRelease, TAG, VERSION, "Beta manifest sync");
+  if (Boolean(currentRelease.prerelease) !== IS_PRERELEASE) {
+    throw new Error(
+      `Release ${TAG} has prerelease=${Boolean(currentRelease.prerelease)}, expected ${IS_PRERELEASE}; refusing the beta feed sync.`,
     );
   }
   const assets = listReleaseAssets(currentRelease.id);
@@ -1153,15 +1504,16 @@ async function syncBetaManifestsAfterPublish() {
   );
   try {
     // Recovery must not copy unverified bytes into the stable feed. Verify the
-    // detached GPG signatures and the signed checksum coverage before the
-    // transactional replacement; any mismatch aborts with the live feed intact.
+    // exact platform set, detached GPG signatures, manifest-only signed
+    // checksums, and tag/version binding before the transactional replacement;
+    // any mismatch aborts with the live feed intact.
     const files = verifyBetaManifestAssets(
       assets,
       betaManifestNames,
       temporaryDirectory,
     );
     console.log(
-      `Verified ${files.length} beta updater manifest(s) from ${TAG} before syncing…`,
+      `Verified ${files.length} beta feed file(s) from ${TAG} before syncing…`,
     );
     await syncBetaManifestsToLatestStable(files, currentRelease.id);
     console.log("Done: beta manifests synced to latest stable release.\n");
@@ -1197,16 +1549,9 @@ async function main() {
     await uploadAssetWithReplace(release, filePath);
     console.log(`uploaded ${path.basename(filePath)}`);
   }
-  if (IS_PRERELEASE) {
-    await syncBetaManifestsToLatestStable(
-      everything.filter((filePath) =>
-        /^latest-[a-z0-9]+-beta-[a-z0-9_-]+\.json$/i.test(
-          path.basename(filePath),
-        ),
-      ),
-      release.id,
-    );
-  }
+  // Draft signing writes only the draft. The live latest-stable feed is
+  // mutated after a verified beta PATCH publish (or the explicit recovery
+  // route), never while the release is still a draft.
   console.log(`Uploaded ${TAG} assets to draft.`);
 }
 
@@ -1224,11 +1569,18 @@ if (isDirectExecution(import.meta.url)) {
 
 export {
   artifactMatchesVersion,
+  assertBetaManifestBinding,
+  assertBetaManifestSetBinding,
+  assertBetaSyncFileSet,
+  assertLatestStableSyncTarget,
   assertLinuxX64PackageSet,
   assertReleaseTargetsCommit,
   assertUpdaterTrustedCommentVersion,
+  betaSyncAssetNames,
   cleanArtifactName,
   collectArtifacts,
+  expectedBetaChecksumNames,
+  expectedBetaManifestNames,
   generateChecksums,
   generateUpdaterManifests,
   inferArch,
@@ -1237,9 +1589,12 @@ export {
   isTransactionalStagingAssetName,
   normalizeUpdaterSignature,
   releaseArtifactSearchDirs,
+  releaseBetaManifestSyncLock,
   resolveUpdaterTargets,
+  syncBetaManifestsAfterPublish,
   targetKeysForArtifact,
   verifyBetaManifestAssets,
   verifyBetaManifestChecksums,
   verifyUpdaterSignature,
+  withBetaManifestSyncLock,
 };

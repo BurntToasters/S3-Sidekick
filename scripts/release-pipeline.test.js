@@ -32,8 +32,15 @@ import {
   assertLiveAssetsMatchReceipt,
   assertPublishedResponse,
   assertReceiptMatchesRelease,
+  betaSyncFailureMessage,
+  loadBetaManifestSync,
+  runPostPublishBetaSync,
+  shouldSyncBetaManifestsAfterPublish,
 } from "./publish-release.cjs";
 import {
+  betaSyncAssetNames,
+  expectedBetaManifestNames,
+  syncBetaManifestsAfterPublish,
   verifyBetaManifestAssets,
   verifyBetaManifestChecksums,
 } from "./gpg-sign.js";
@@ -491,29 +498,29 @@ test("publish receipt rejects changed release assets", () => {
   );
 });
 
-test("beta manifest recovery refuses missing integrity metadata", () => {
+test("beta manifest recovery refuses a duplicate or incomplete asset set", () => {
   const directory = fs.mkdtempSync(
     path.join(os.tmpdir(), "s3sk-beta-manifest-"),
   );
-  const manifest = "latest-windows-beta-x86_64.json";
+  const complete = betaSyncAssetNames().map((name, index) => ({
+    name,
+    id: index + 1,
+  }));
   try {
     assert.throws(
       () =>
         verifyBetaManifestAssets(
-          [{ name: manifest, id: 1 }],
-          [manifest],
+          [{ name: expectedBetaManifestNames()[0], id: 1 }],
+          [expectedBetaManifestNames()[0]],
           directory,
         ),
-      /no signed checksum manifests/,
+      /exact|missing|unexpected/i,
     );
     assert.throws(
       () =>
         verifyBetaManifestAssets(
-          [
-            { name: manifest, id: 1 },
-            { name: manifest, id: 2 },
-          ],
-          [manifest],
+          [...complete, { ...complete[0], id: 999 }],
+          expectedBetaManifestNames(),
           directory,
         ),
       /Duplicate release asset/,
@@ -541,30 +548,102 @@ test("beta manifest recovery verifies signed checksum bytes before copying", () 
       `${digest}  ${manifest}\n`,
     );
     assert.doesNotThrow(() =>
-      verifyBetaManifestChecksums([manifest], [checksum], directory),
+      verifyBetaManifestChecksums([manifest], directory),
     );
     fs.appendFileSync(manifestPath, "\n");
     assert.throws(
-      () => verifyBetaManifestChecksums([manifest], [checksum], directory),
-      /does not match its signed checksum/,
-    );
-    assert.throws(
-      () =>
-        verifyBetaManifestChecksums(
-          ["latest-linux-beta-x86_64.json"],
-          [checksum],
-          directory,
-        ),
-      /not covered by a checksum/,
+      () => verifyBetaManifestChecksums([manifest], directory),
+      /does not match/i,
     );
     fs.writeFileSync(path.join(directory, checksum), "not a checksum\n");
     assert.throws(
-      () => verifyBetaManifestChecksums([manifest], [checksum], directory),
+      () => verifyBetaManifestChecksums([manifest], directory),
       /Malformed checksum entry/,
+    );
+    fs.writeFileSync(
+      path.join(directory, checksum),
+      `${digest}  ${manifest}\n${"0".repeat(64)}  S3-Sidekick-Windows-x64.exe\n`,
+    );
+    assert.throws(
+      () => verifyBetaManifestChecksums([manifest], directory),
+      /only|mixed legacy/i,
     );
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test("stable publish never syncs beta manifests and beta publish does", async () => {
+  assert.equal(shouldSyncBetaManifestsAfterPublish("0.13.0"), false);
+  assert.equal(shouldSyncBetaManifestsAfterPublish("0.13.0-beta.2"), true);
+  let calls = 0;
+  const sync = async () => {
+    calls += 1;
+  };
+  await runPostPublishBetaSync(sync, { isPrerelease: false });
+  assert.equal(calls, 0);
+  await runPostPublishBetaSync(sync, { isPrerelease: true });
+  assert.equal(calls, 1);
+});
+
+test("publish route resolves the real gpg-sign beta sync function", async () => {
+  const loaded = await loadBetaManifestSync();
+  assert.equal(typeof loaded, "function");
+  assert.equal(loaded, syncBetaManifestsAfterPublish);
+  assert.equal(
+    await runPostPublishBetaSync(loaded, { isPrerelease: false }),
+    false,
+  );
+});
+
+test("post-publish beta sync failure names the published state and exact recovery command", async () => {
+  await assert.rejects(
+    runPostPublishBetaSync(
+      async () => {
+        throw new Error("signed checksum mismatch");
+      },
+      { isPrerelease: true, tag: "v0.13.0-beta.2" },
+    ),
+    (error) => {
+      const message = betaSyncFailureMessage(
+        new Error("signed checksum mismatch"),
+        "v0.13.0-beta.2",
+      );
+      assert.match(message, /v0\.13\.0-beta\.2/);
+      assert.match(message, /already published/i);
+      assert.match(message, /signed checksum mismatch/);
+      assert.match(message, /npm run release:sync-beta-manifests/);
+      assert.match(error.message, /already published/i);
+      assert.equal(error.message.includes(message), true);
+      return true;
+    },
+  );
+});
+
+test("draft signing never touches the live feed; beta sync follows verified publish", () => {
+  const signing = fs.readFileSync(
+    path.join(process.cwd(), "scripts", "gpg-sign.js"),
+    "utf8",
+  );
+  const mainBody = signing.slice(
+    signing.indexOf("async function main()"),
+    signing.indexOf("if (isDirectExecution(import.meta.url))"),
+  );
+  assert.doesNotMatch(mainBody, /syncBetaManifests/);
+  assert.doesNotMatch(mainBody, /withBetaManifestSyncLock/);
+
+  const publishing = fs.readFileSync(
+    path.join(process.cwd(), "scripts", "publish-release.cjs"),
+    "utf8",
+  );
+  const patch = publishing.indexOf('"PATCH"');
+  const finalReceipt = publishing.lastIndexOf(
+    "assertLiveAssetsMatchReceipt(listReleaseAssets(draft.id), receipt)",
+  );
+  const sync = publishing.indexOf("await runPostPublishBetaSync(");
+  assert.ok(patch >= 0, "publish PATCH call exists");
+  assert.ok(finalReceipt > patch, "final receipt check follows PATCH");
+  assert.ok(sync > finalReceipt, "beta sync follows the final receipt check");
 });
 
 test("updater signing binds signatures to the package version", () => {

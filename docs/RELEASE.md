@@ -59,6 +59,8 @@ fingerprint. Verification accepts that primary key's signing subkeys and does no
 need the private key or `GPG_PASSPHRASE`. Both gates verify every required installer,
 manifest, and checksum signature, recompute signed checksums against downloaded
 bytes, and require checksum coverage for every payload and updater signature.
+Beta feed sync and recovery use that same public key only; they never need the
+private key or `GPG_PASSPHRASE`.
 
 ## Run host builds
 
@@ -75,6 +77,8 @@ Each command checks branch/upstream state, bootstraps dependencies, runs
 creates or waits for the draft, builds current artifacts, signs updater
 payloads, creates checksums and GPG signatures, uploads to the draft, mirrors
 stable artifacts when configured, and cleans checkout.
+For betas, the Windows command ends by printing the `npm run release:publish`
+reminder; run it after the macOS and Linux uploads complete.
 
 `release:prepare` runs local quality and supply-chain gates. The local `test:all` gate covers typecheck,
 lint, formatting (including `scripts/*.mjs`), Cargo update policy, Tauri
@@ -113,13 +117,31 @@ retired: they are not built, signed, or uploaded, and a stale `.deb` or `.rpm`
 left in a bundle directory is ignored. ARM64 Linux build commands remain
 available for local packaging, but public release matrix is x64-only.
 
-Beta signing copies `latest-*-beta-*.json` onto the latest _stable_ GitHub
-release so native beta clients can fetch
-`/releases/latest/download/latest-{{target}}-{{arch}}.json`. If that copy is
-interrupted, recover with `npm run release:sync-beta-manifests`. Recovery
-re-downloads each manifest and its detached signature, verifies the approved
-GPG key and signed checksum coverage, and aborts before touching the stable
-feed if any byte or signature does not match.
+Beta signing uploads `latest-*-beta-*.json` and the matching beta-only
+`SHA256SUMS-*-beta-*.txt` files to the beta draft only; a draft upload never
+changes `https://github.com/BurntToasters/S3-Sidekick/releases/latest`.
+Beta `release:publish` syncs the feed only after the PATCH publish response and
+the final published-asset receipt check succeed. Before touching the stable
+feed, the sync requires the exact five beta platform manifests, verifies every
+manifest, its `.asc`, its beta checksum, and the checksum `.asc`, requires each
+beta checksum to contain only its corresponding manifest, and binds every
+manifest to the beta tag and version. It then copies all four files per beta
+target together under the existing beta-sync lock and rollback. The sync also
+refuses a beta version that does not have higher semver precedence than the
+latest stable `vX.Y.Z` tag, and an unparsable stable tag, before any live
+mutation. Stable publish never runs the beta sync, and a missing latest stable
+release is an error.
+
+Normal `SHA256SUMS-<os>-<arch>.txt` files remain the only checksum files that
+cover installers, updater payloads, and their `.sig` files. Beta checksums are
+manifest-only, so syncing them never replaces the payload checksum coverage of
+the existing stable release, including v0.13.0.
+
+If beta publication succeeds but the feed sync fails, the publish command says
+the release is already published and prints the exact recovery command:
+`npm run release:sync-beta-manifests`. Recovery repeats the exact-set,
+signature, manifest-only checksum, and tag/version checks, aborts before any
+live mutation on a mismatch, and refuses a draft or missing release.
 
 ## Updater signature version binding
 
@@ -142,7 +164,10 @@ npm run release:verify:published
 ```
 
 `release:verify:draft` checks draft identity, required S3 package matrix,
-checksums, detached signatures, updater manifests, and updater signatures.
+checksums, detached signatures, updater manifests, and updater signatures. For
+beta drafts it also applies the same manifest-only beta checksum and
+platform/arch/tag/version binding checks the feed sync uses, so a mismatch fails
+before publish.
 `release:publish` refuses a stale or incomplete draft and requires the verified
 build session and local quality-gate proof.
 `release:verify:published` checks the tagged release matrix, that
@@ -190,8 +215,10 @@ re-checked.
 
 1. **Repoint the updater feed.** Republish the previous good version's
    updater manifests (`latest-<os>-<arch>.json` and
-   `latest-<os>-beta-<arch>.json` per platform) so new installs of the
-   affected version stop receiving the bad build. Verify each repointed
+   `latest-<os>-beta-<arch>.json` per platform) together with each beta
+   manifest's signed beta checksum (`SHA256SUMS-<os>-beta-<arch>.txt` and its
+   `.asc`), so new installs of the affected version stop receiving the bad
+   build. Leave the normal platform sums untouched. Verify each repointed
    manifest against its detached GPG signature and signed checksum coverage
    before uploading, mirroring the beta-manifest recovery procedure above.
 2. **Yank the release.** Mark the GitHub release as a draft again

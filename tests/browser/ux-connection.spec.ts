@@ -1011,39 +1011,42 @@ test.describe("P6 connection switcher and remembered locations", () => {
     await expect(endpoint).not.toHaveAttribute("aria-invalid", "true");
   });
 
-  test("a visible + in the top bar is named New connection and reachable by keyboard", async ({
+  test("a visible New tab button is named New tab and reachable by keyboard, and the old + is gone", async ({
     page,
   }) => {
     await openMockListing(page, { bookmarks: savedConnections });
-    const add = page.locator("#conn-switcher-add");
-    await expect(add).toBeVisible();
-    await expect(add).toHaveAccessibleName("New connection");
-    await expect(add).not.toHaveAttribute("tabindex", "-1");
-    await add.focus();
-    await expect(add).toBeFocused();
+    await expect(page.locator("#conn-switcher-add")).toHaveCount(0);
+    const newTab = page.locator("#tab-new");
+    await expect(newTab).toBeVisible();
+    await expect(newTab).toHaveAccessibleName("New tab");
+    await expect(newTab).not.toHaveAttribute("tabindex", "-1");
+    await newTab.focus();
+    await expect(newTab).toBeFocused();
   });
 
-  test("+ starts a new connection: disconnects, shows the blank form, and focuses the endpoint", async ({
+  test("New tab while connected opens a new tab on the connect screen without disconnecting", async ({
     page,
   }) => {
     await openMockListing(page, { bookmarks: savedConnections });
-    await page.locator("#conn-switcher-add").click();
+    const baseline = countOf(await readMockCallLog(page), "disconnect");
+    await page.locator("#tab-new").click();
 
     await expect(page.locator("#connection-screen")).toBeVisible();
     await expect(page.locator("#main-layout")).toBeHidden();
+    await expect(page.locator("#tab-list .tab-strip__tab")).toHaveCount(2);
     await expect(page.locator("#conn-endpoint")).toHaveValue("");
     await expect(page.locator("#conn-endpoint")).toBeFocused();
     await expect
       .poll(async () => countOf(await readMockCallLog(page), "disconnect"))
-      .toBe(1);
+      .toBe(baseline);
   });
 
-  test("clicking + while the switcher menu is open closes the menu", async ({
+  test("clicking New tab while the switcher menu is open closes the menu", async ({
     page,
   }) => {
     await openMockListing(page, { bookmarks: savedConnections });
     await openSwitcherMenu(page);
-    await page.locator("#conn-switcher-add").click();
+    await page.locator("#tab-new").click();
     await expect(page.locator("#conn-switcher-menu")).toBeHidden();
     await expect(page.locator("#conn-switcher-btn")).toHaveAttribute(
       "aria-expanded",
@@ -1051,7 +1054,7 @@ test.describe("P6 connection switcher and remembered locations", () => {
     );
   });
 
-  test("+ does not overlap the title, the switcher, or the settings button at 820px and 700px", async ({
+  test("New tab does not overlap the title, the switcher, or the settings button at 820px and 700px", async ({
     page,
   }) => {
     await installLayoutTauriMock(page, { bookmarks: savedConnections });
@@ -1078,33 +1081,33 @@ test.describe("P6 connection switcher and remembered locations", () => {
             a.t < b.b &&
             b.t < a.b,
           );
-        const add = rect(document.getElementById("conn-switcher-add"));
+        const newTab = rect(document.getElementById("tab-new"));
         return {
-          addVisible: Boolean(add && add.w > 0),
-          addHitsTitle: hit(
-            add,
+          newTabVisible: Boolean(newTab && newTab.w > 0),
+          newTabHitsTitle: hit(
+            newTab,
             rect(document.querySelector(".header__brand")),
           ),
-          addHitsSwitcher: hit(
-            add,
+          newTabHitsSwitcher: hit(
+            newTab,
             rect(document.getElementById("conn-switcher-btn")),
           ),
-          addHitsSettings: hit(
-            add,
+          newTabHitsSettings: hit(
+            newTab,
             rect(document.getElementById("settings-btn")),
           ),
         };
       });
       expect(overlap, `width ${width}`).toEqual({
-        addVisible: true,
-        addHitsTitle: false,
-        addHitsSwitcher: false,
-        addHitsSettings: false,
+        newTabVisible: true,
+        newTabHitsTitle: false,
+        newTabHitsSwitcher: false,
+        newTabHitsSettings: false,
       });
     }
   });
 
-  test("+ and the switcher New item are disabled while a connection test is in flight", async ({
+  test("New tab and the switcher New item are disabled while a connection test is in flight", async ({
     page,
   }) => {
     await installLayoutTauriMock(page, { bookmarks: savedConnections });
@@ -1114,12 +1117,12 @@ test.describe("P6 connection switcher and remembered locations", () => {
     await page.locator("#conn-test-btn").click();
     await expect(page.locator("#conn-test-btn")).toBeDisabled();
 
-    await expect(page.locator("#conn-switcher-add")).toBeDisabled();
+    await expect(page.locator("#tab-new")).toBeDisabled();
     await openSwitcherMenu(page);
     await expect(page.locator("#conn-switcher-new")).toBeDisabled();
   });
 
-  test("+ and the switcher New item are disabled while a connect is in flight", async ({
+  test("New tab and the switcher New item are disabled while a connect is in flight", async ({
     page,
   }) => {
     await installLayoutTauriMock(page, { bookmarks: savedConnections });
@@ -1129,7 +1132,7 @@ test.describe("P6 connection switcher and remembered locations", () => {
     await page.locator("#connect-btn").click();
     await expect(page.locator("#connect-btn")).toHaveText("Cancel");
 
-    await expect(page.locator("#conn-switcher-add")).toBeDisabled();
+    await expect(page.locator("#tab-new")).toBeDisabled();
     await openSwitcherMenu(page);
     await expect(page.locator("#conn-switcher-new")).toBeDisabled();
   });

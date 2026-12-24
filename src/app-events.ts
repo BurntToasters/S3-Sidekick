@@ -1,6 +1,6 @@
 import { invoke } from "./ipc.ts";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { state, dom } from "./state.ts";
+import { isBrowserActive, state, dom } from "./state.ts";
 import { sftpKeyFromPath } from "./sftp.ts";
 import {
   displayLocation,
@@ -81,7 +81,11 @@ import {
   disposeTransferQueueUI,
   retryFailedTransfers,
 } from "./transfers.ts";
-import { openKeyboardShortcuts, wireKeyboardShortcuts } from "./keyboard.ts";
+import {
+  openKeyboardShortcuts,
+  runTabCommand,
+  wireKeyboardShortcuts,
+} from "./keyboard.ts";
 import { canPreview, openPreview, closePreview } from "./preview.ts";
 import {
   logActivity,
@@ -150,8 +154,12 @@ import {
   unlockSavedConnectionsNow,
   clearConnectionFormForLock,
   closeSwitcherMenu,
+  captureActiveTabView,
 } from "./app-connection.ts";
-import { setConnectionAccessLocked } from "./connection.ts";
+import {
+  isConnectionAccessLocked,
+  setConnectionAccessLocked,
+} from "./connection.ts";
 import {
   addSelection,
   entryFromRow,
@@ -241,7 +249,9 @@ export async function teardownLockedSession(): Promise<void> {
 export async function clearSessionAfterAutoLock(): Promise<boolean> {
   // Capture the saved connection's bucket/prefix while the session still owns
   // state. The manual lock path records this from handleDisconnect; auto-lock
-  // would otherwise clear it before that snapshot can run.
+  // would otherwise clear it before that snapshot can run. The tab's view is
+  // captured first, while the browser is still visible.
+  captureActiveTabView();
   rememberActiveConnectionLocation();
   // Cancel any connect/test UI before the access lock invalidates workflows,
   // so the connect button cannot stay stuck on "Cancel".
@@ -1368,7 +1378,7 @@ function wireDropUpload(): void {
         // Only offer a target when a drop would actually upload: connected to
         // a bucket, carrying files, and no dialog waiting for an answer.
         const canUpload =
-          state.connected &&
+          isBrowserActive() &&
           Boolean(state.currentBucket) &&
           event.payload.paths.length > 0 &&
           !document.body.classList.contains("modal-open");
@@ -1396,7 +1406,7 @@ function wireDropUpload(): void {
           );
           return;
         }
-        if (!state.connected || !state.currentBucket) {
+        if (!isBrowserActive() || !state.currentBucket) {
           setStatus(protocolLabels(sessionProtocol(state)).connectFirst, 5000);
           return;
         }
@@ -1432,7 +1442,7 @@ function wireTransferCompletion(): void {
   setTransferCompleteHandler(async (summary) => {
     if (
       (summary.hadUpload || summary.hadListingChange) &&
-      state.connected &&
+      isBrowserActive() &&
       state.currentBucket
     ) {
       const connectionId = state.connectionId;
@@ -1446,7 +1456,7 @@ function wireTransferCompletion(): void {
         });
         if (
           committed &&
-          state.connected &&
+          isBrowserActive() &&
           state.connectionId === connectionId &&
           state.currentBucket === bucket &&
           state.currentPrefix === prefix
@@ -1540,7 +1550,7 @@ function paletteCommandForAction(id: string): PaletteCommand {
       entry.run(currentActionContext());
     },
     available: () =>
-      state.connected &&
+      isBrowserActive() &&
       entry.isAvailable(currentActionContext()) &&
       !blocked(),
   };
@@ -1561,7 +1571,7 @@ function wireCommandPalette(): void {
           reportAsyncActionFailure("Upload files", err),
         );
       },
-      available: () => state.connected,
+      available: () => isBrowserActive(),
     },
     {
       id: "upload-folder",
@@ -1573,7 +1583,7 @@ function wireCommandPalette(): void {
           reportAsyncActionFailure("Upload folder", err),
         );
       },
-      available: () => state.connected,
+      available: () => isBrowserActive(),
     },
     {
       id: "create-folder",
@@ -1586,7 +1596,7 @@ function wireCommandPalette(): void {
           reportAsyncActionFailure("Create folder", err),
         );
       },
-      available: () => state.connected,
+      available: () => isBrowserActive(),
     },
     {
       id: "refresh",
@@ -1599,7 +1609,7 @@ function wireCommandPalette(): void {
           reportAsyncActionFailure("Refresh", err),
         );
       },
-      available: () => state.connected,
+      available: () => isBrowserActive(),
     },
     {
       id: "refresh-buckets",
@@ -1616,7 +1626,7 @@ function wireCommandPalette(): void {
           ),
         );
       },
-      available: () => state.connected,
+      available: () => isBrowserActive(),
     },
     // Selection commands come from the object-actions registry, so their
     // labels match the context menu and the batch More menu exactly.
@@ -1640,7 +1650,7 @@ function wireCommandPalette(): void {
       action: () => {
         handleSelectAll(true);
       },
-      available: () => state.connected,
+      available: () => isBrowserActive(),
     },
     {
       id: "filter",
@@ -1653,7 +1663,7 @@ function wireCommandPalette(): void {
         ) as HTMLInputElement | null;
         if (f) f.focus();
       },
-      available: () => state.connected,
+      available: () => isBrowserActive(),
     },
     {
       id: "go-to-home-folder",
@@ -1666,7 +1676,7 @@ function wireCommandPalette(): void {
         );
       },
       available: () =>
-        state.connected &&
+        isBrowserActive() &&
         state.protocol === "sftp" &&
         state.sftpHomePath !== "",
     },
@@ -1685,7 +1695,7 @@ function wireCommandPalette(): void {
           ),
         );
       },
-      available: () => state.connected,
+      available: () => isBrowserActive(),
     },
     {
       id: "open-last-download-folder",
@@ -1730,7 +1740,7 @@ function wireCommandPalette(): void {
       icon: "sidebar",
       shortcut: shortcutLabelFor("Toggle inspector (connected only)"),
       action: () => toggleInspector(),
-      available: () => state.connected,
+      available: () => isBrowserActive(),
     },
     {
       id: "go-up",
@@ -1741,7 +1751,7 @@ function wireCommandPalette(): void {
           reportAsyncActionFailure("Navigate up", err),
         );
       },
-      available: () => state.connected && state.currentPrefix.length > 0,
+      available: () => isBrowserActive() && state.currentPrefix.length > 0,
     },
     {
       id: "back",
@@ -1753,7 +1763,7 @@ function wireCommandPalette(): void {
           reportAsyncActionFailure("Navigate back", err),
         );
       },
-      available: () => state.connected,
+      available: () => isBrowserActive(),
     },
     {
       id: "forward",
@@ -1765,7 +1775,7 @@ function wireCommandPalette(): void {
           reportAsyncActionFailure("Navigate forward", err),
         );
       },
-      available: () => state.connected,
+      available: () => isBrowserActive(),
     },
     {
       id: "clear-filter",
@@ -1777,7 +1787,7 @@ function wireCommandPalette(): void {
         const filter = document.getElementById(
           "filter-input",
         ) as HTMLInputElement | null;
-        return state.connected && (filter?.value.length ?? 0) > 0;
+        return isBrowserActive() && (filter?.value.length ?? 0) > 0;
       },
     },
     {
@@ -1786,7 +1796,43 @@ function wireCommandPalette(): void {
       icon: "compass",
       keywords: ["address bar", "path", "url"],
       action: () => enterLocationEditMode(),
-      available: () => state.connected,
+      available: () => isBrowserActive(),
+    },
+    {
+      id: "new-tab",
+      label: "New tab",
+      icon: "plus",
+      shortcut: shortcutLabelFor("New tab"),
+      keywords: ["workspace", "tab"],
+      action: () => runTabCommand("newTab"),
+      available: () => !isConnectionAccessLocked(),
+    },
+    {
+      id: "close-tab",
+      label: "Close tab",
+      icon: "x",
+      shortcut: shortcutLabelFor("Close tab"),
+      keywords: ["workspace", "tab"],
+      action: () => runTabCommand("closeTab"),
+      available: () => !isConnectionAccessLocked(),
+    },
+    {
+      id: "next-tab",
+      label: "Next tab",
+      icon: "chevron-right",
+      shortcut: shortcutLabelFor("Next tab"),
+      keywords: ["workspace", "tab", "switch"],
+      action: () => runTabCommand("nextTab"),
+      available: () => !isConnectionAccessLocked(),
+    },
+    {
+      id: "previous-tab",
+      label: "Previous tab",
+      icon: "chevron-left",
+      shortcut: shortcutLabelFor("Previous tab"),
+      keywords: ["workspace", "tab", "switch"],
+      action: () => runTabCommand("previousTab"),
+      available: () => !isConnectionAccessLocked(),
     },
     {
       id: "keyboard-shortcuts",

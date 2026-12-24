@@ -26,6 +26,8 @@ export const state = {
   lastPersistedSettings: { ...SETTING_DEFAULTS } as UserSettings,
   settingsExtras: {} as Record<string, unknown>,
   connected: false,
+  /** True while the browser (not the connect screen) is the visible surface. */
+  browserVisible: false,
   connecting: false,
   /** The session is being torn down; queued transfers park until reconnect. */
   transfersHeldForDisconnect: false,
@@ -66,6 +68,66 @@ export const state = {
   platformName: "",
   statusTimeout: undefined as ReturnType<typeof setTimeout> | undefined,
 };
+
+/**
+ * The restore that currently owns the active tab, or null. A newer restore or
+ * a tab change replaces the token, so a stale finally cannot clear it.
+ */
+let activeTabTransition: number | null = null;
+let nextTabTransitionToken = 0;
+/**
+ * The active tab's last restore failed, so no destination is committed. It
+ * stays blocked until a retry or a committed user navigation settles it.
+ */
+let tabLocationBlocked = false;
+
+/**
+ * True only when a live session is shown in the browser, no tab restore is
+ * still deciding that tab's destination, and the last restore did not fail.
+ * Mutating actions fail closed until the tab owns a committed location.
+ */
+export function isBrowserActive(): boolean {
+  return (
+    state.connected &&
+    state.browserVisible &&
+    !isTabTransitionActive() &&
+    !isTabLocationBlocked()
+  );
+}
+
+/** Start a restore for the active tab. Returns the token its finally must pass back. */
+export function beginTabTransition(): number {
+  const token = ++nextTabTransitionToken;
+  activeTabTransition = token;
+  return token;
+}
+
+export function endTabTransition(token: number): void {
+  if (activeTabTransition === token) activeTabTransition = null;
+}
+
+/** True when this restore still owns the active tab's transition. */
+export function ownsTabTransition(token: number): boolean {
+  return activeTabTransition === token;
+}
+
+/** Clear the active tab's transition and failed-location block on leave or disconnect. */
+export function invalidateTabTransition(): void {
+  activeTabTransition = null;
+  tabLocationBlocked = false;
+}
+
+export function isTabTransitionActive(): boolean {
+  return activeTabTransition !== null;
+}
+
+export function setTabLocationBlocked(blocked: boolean): void {
+  tabLocationBlocked = blocked;
+}
+
+export function isTabLocationBlocked(): boolean {
+  return tabLocationBlocked;
+}
 
 export const dom = {
   get app() {
